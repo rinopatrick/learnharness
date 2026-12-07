@@ -17,6 +17,7 @@ import { MenuShell } from "@/components/menu-shell";
 import { HostDialog } from "@/components/host-dialog";
 import { findCurrentSurfaceBoundary, requireSurfaceBoundary } from "./plugin-surface-targets";
 import { PluginSurface } from "./plugin-surface-shell";
+import { sanitizePluginSvg } from "@/lib/sanitize-plugin-svg";
 import { isInteractionElementVisible, useInteractionLayers, type CloseOutcome, type CloseReason } from "@/components/interaction-layers";
 export { PluginSettingsRows } from "@/components/plugin-settings-rows";
 
@@ -64,7 +65,8 @@ function validateButtonColors(colors: PluginButtonProps["colors"]) {
 function validateButton({ icon, iconOnly, label, colors }: PluginButtonProps) {
 	if (icon !== undefined && typeof icon !== "string") throw new TypeError("Button icon must be SVG markup.");
 	if (iconOnly !== undefined && typeof iconOnly !== "boolean") throw new TypeError("Button iconOnly must be a boolean.");
-	if (iconOnly && (!icon?.trim() || typeof label !== "string" || !label.trim())) {
+	const sanitizedIcon = icon !== undefined ? sanitizePluginSvg(icon) : null;
+	if (iconOnly && (!sanitizedIcon || typeof label !== "string" || !label.trim())) {
 		throw new TypeError("Icon-only buttons require a nonblank label and icon.");
 	}
 	validateButtonColors(colors);
@@ -197,12 +199,15 @@ export function createPluginUiStore() {
 						dispose: () => { actions.current?.cancel(); actions.current = null; handle.dispose(); },
 					};
 				},
-				mountButton: (target, props, options) => mount(target, props, options, (props, runtime) => <Button type="button"
-					variant={props.variant} colors={props.colors} size={props.size} disabled={props.disabled} title={props.title}
-					aria-label={props.iconOnly ? props.label : undefined} onClick={() => invoke(props.onClick, runtime.report)}>
-					{props.icon && <span data-slot="button-icon" aria-hidden="true" className="inline-flex shrink-0 items-center justify-center" dangerouslySetInnerHTML={{ __html: props.icon }} />}
-					{!props.iconOnly && props.label}
-				</Button>, undefined, false, validateButton),
+				mountButton: (target, props, options) => mount(target, props, options, (props, runtime) => {
+					const sanitizedIcon = props.icon ? sanitizePluginSvg(props.icon) : null;
+					return <Button type="button"
+						variant={props.variant} colors={props.colors} size={props.size} disabled={props.disabled} title={props.title}
+						aria-label={props.iconOnly ? props.label : undefined} onClick={() => invoke(props.onClick, runtime.report)}>
+						{sanitizedIcon && <span data-slot="button-icon" aria-hidden="true" className="inline-flex shrink-0 items-center justify-center" dangerouslySetInnerHTML={{ __html: sanitizedIcon }} />}
+						{!props.iconOnly && props.label}
+					</Button>;
+				}, undefined, false, validateButton),
 				mountBadge: (target, props, options) => mount(target, props, options, props => <StatusBadge {...props} />, undefined, false, validateBadge),
 				mountSettingsRows: (target, props, options) => mount(target, props, options, (schema, runtime) => <PluginSettingsRows schema={schema} onError={runtime.report} />),
 				mountMarkdown: (target, props, options) => mount(target, props, options, props => <HostMarkdown text={props.text} />),
