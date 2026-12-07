@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld("lh", {
 	chooseAttachmentFolder: () => ipcRenderer.invoke("lh:attachment:pick", "folder"),
 	// Only the server's opaque one-use action; main resolves it and opens Google outside the window.
 	openAntigravitySignIn: (action) => ipcRenderer.invoke("lh:antigravity:sign-in-browser", action),
+	openPluginsFolder: () => ipcRenderer.invoke("lh:plugins:open-folder"),
 	...(process.argv?.includes("--lh-web-subscriptions") ? {
 		subscriptionTransport: "web",
 		openSubscriptionBrowser: (action) => ipcRenderer.invoke("lh:subscriptions:web-browser", action),
@@ -65,7 +66,7 @@ contextBridge.exposeInMainWorld("lh", {
 		logout: (id) => ipcRenderer.invoke("lh:chatgpt:control", { op: "logout", id }),
 		consent: (enabled) => ipcRenderer.invoke("lh:chatgpt:control", { op: "consent", enabled }),
 		onChange: (cb) => {
-			const listener = () => cb();
+			const listener = (_event, notifyCatalogReaders) => cb(notifyCatalogReaders);
 			ipcRenderer.on("lh:chatgpt:changed", listener);
 			return () => ipcRenderer.removeListener("lh:chatgpt:changed", listener);
 		},

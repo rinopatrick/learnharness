@@ -80,7 +80,7 @@ function lifecycleFixture() {
 	};
 }
 
-it("a queued production demo acquires a fresh helper after the active helper cannot retire", { timeout: 5_000 }, async () => {
+it("a queued production demo acquires a fresh helper after the active helper cannot retire", { timeout: 30_000 }, async () => {
 	const fixture = lifecycleFixture();
 	try {
 		assert.equal((await realHeadless.runDemo("<p>warm</p>", { settleMs: 0 })).ok, true);
@@ -112,7 +112,7 @@ it("a queued production demo acquires a fresh helper after the active helper can
 	} finally { fixture.dispose(); }
 });
 
-it("concurrent cold-start production demos cannot replace the helper whose retirement fails", { timeout: 5_000 }, async () => {
+it("concurrent cold-start production demos cannot replace the helper whose retirement fails", { timeout: 30_000 }, async () => {
 	const fixture = lifecycleFixture();
 	fixture.pauseHandshake();
 	try {

@@ -35,6 +35,12 @@ jobs:
       - run: npm run plugins:setup
       - run: npm run typecheck
       - run: npm test
+      - name: Run Python skill tests (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s tests/skills -v
+      - name: Run Python skill tests (Windows)
+        if: runner.os == 'Windows'
+        run: python -B -m unittest discover -s tests/skills -v
       - run: npm run lint
 
   standalone:
