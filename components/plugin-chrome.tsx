@@ -9,6 +9,7 @@ import { useSidebar } from "@/components/sidebar";
 import { useInteractionLayers } from "@/components/interaction-layers";
 import { MenuShell } from "@/components/menu-shell";
 import { Hint } from "@/components/ui/hint";
+import { sanitizePluginSvg } from "@/lib/sanitize-plugin-svg";
 
 export interface PlacedPluginAction {
 	key: string;
@@ -41,8 +42,9 @@ export function pluginActionDisabled(action: PluginAction, context: PluginAction
 }
 
 function ActionIcon({ action }: { action: PluginAction }) {
-	return action.icon
-		? <span aria-hidden="true" className="inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-full" dangerouslySetInnerHTML={{ __html: action.icon }} />
+	const sanitized = action.icon ? sanitizePluginSvg(action.icon) : null;
+	return sanitized
+		? <span aria-hidden="true" className="inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-full" dangerouslySetInnerHTML={{ __html: sanitized }} />
 		: <PuzzleIcon aria-hidden="true" className="size-4 shrink-0" />;
 }
 

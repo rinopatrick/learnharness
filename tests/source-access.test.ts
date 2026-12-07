@@ -367,6 +367,62 @@ describe("source access: path spelling", () => {
 		}
 	});
 
+	it("covers extended CLI, DB, package manager, shell history, and OS keyring/vault locations", () => {
+		const extendedLocations = [
+			".config/gh",
+			"AppData/Roaming/GitHub CLI",
+			".pgpass",
+			"AppData/Roaming/postgresql/pgpass.conf",
+			".my.cnf",
+			".cargo/credentials",
+			".cargo/credentials.toml",
+			".terraform.d",
+			".m2/settings.xml",
+			".gradle/gradle.properties",
+			".yarnrc.yml",
+			".gem/credentials",
+			".bash_history",
+			".zsh_history",
+			".local/share/fish/fish_history",
+			".python_history",
+			".node_repl_history",
+			"AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
+			".local/share/keyrings",
+			".local/share/kwalletd",
+			"AppData/Roaming/Microsoft/Credentials",
+			"AppData/Local/Microsoft/Credentials",
+			"AppData/Roaming/Microsoft/Protect",
+			"AppData/Roaming/Microsoft/Vault",
+			"AppData/Local/Microsoft/Vault",
+		];
+		for (const location of extendedLocations) {
+			assert.equal(isSensitivePath(path.join(home, location), home), true, location);
+			assert.equal(isSensitivePath(path.join(home, location.toUpperCase(), "child"), home), true, location);
+			assert.equal(isSensitivePath(path.join(home, `${location}-lookalike`, "child"), home), false, location);
+		}
+		assert.equal(isSensitivePath(path.join(home, ".config", "gh", "hosts.yml"), home), true);
+		assert.equal(isSensitivePath(path.join(home, ".config", "nvim", "init.lua"), home), false);
+
+		const reads = new Map<string, number>();
+		const listings = new Map<string, string[]>([
+			[home, [".local", "AppData"]],
+			[path.join(home, ".local"), ["share"]],
+			[path.join(home, ".local", "share"), ["keyrings", "kwalletd", "fish"]],
+			[path.join(home, ".local", "share", "fish"), ["fish_history"]],
+			[path.join(home, "AppData"), ["Roaming", "Local"]],
+			[path.join(home, "AppData", "Roaming"), ["Microsoft"]],
+			[path.join(home, "AppData", "Roaming", "Microsoft"), ["Credentials", "Protect", "Vault", "Windows"]],
+		]);
+		const expanded = sensitiveHomeLocations(home, (directory) => {
+			reads.set(directory, (reads.get(directory) ?? 0) + 1);
+			return listings.get(directory) ?? [];
+		});
+		assert.ok(expanded.includes(path.join(home, ".local", "share", "keyrings")));
+		assert.ok(expanded.includes(path.join(home, ".local", "share", "fish", "fish_history")));
+		assert.ok(expanded.includes(path.join(home, "AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine")));
+		assert.ok([...reads.values()].every((count) => count === 1), "extended parent listings remain cached once per directory");
+	});
+
 	it("Windows drive/UNC namespaces and credential/dotenv streams cannot bypass matching", { skip: process.platform !== "win32" }, () => {
 		for (const winHome of ["C:\\Users\\Learner", "\\\\server\\share\\Learner"]) {
 			const winAuth = path.join(winHome, "app", "auth.json");
