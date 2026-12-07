@@ -373,7 +373,19 @@ describe("AppImage rename keeps the menu entry launching", () => {
 			const { entry } = dataHomeWithEntry(path.join(home, ".local", "share"));
 			const other = dataHomeWithEntry();
 			const before = readFileSync(other.entry, "utf8");
-			emitRename(relative ? path.relative(process.cwd(), other.dataHome) : undefined, home);
+			if (relative) {
+				const prevCwd = process.cwd();
+				process.chdir(path.dirname(other.dataHome));
+				try {
+					const relativeDataHome = path.basename(other.dataHome);
+					assert.equal(path.isAbsolute(relativeDataHome), false);
+					emitRename(relativeDataHome, home);
+				} finally {
+					process.chdir(prevCwd);
+				}
+			} else {
+				emitRename(undefined, home);
+			}
 			assert.equal(readFileSync(entry, "utf8"), `[Desktop Entry]\nExec="${newPath}" %U\nTryExec=${newPath}\n`);
 			assert.equal(readFileSync(other.entry, "utf8"), before);
 		});
