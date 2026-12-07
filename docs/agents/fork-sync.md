@@ -6,6 +6,7 @@ Rules and repeatable commands for keeping `rinopatrick/learnharness` synced with
 
 - `origin` -> `rinopatrick/learnharness` (writable fork; all fork issues, sync PRs, and branches go here).
 - `upstream` -> `amosblomqvist/learnharness` (read-only for agents; never push branches, comments, issues, or PRs here).
+- **Creating fork PRs:** Always pass `--repo rinopatrick/learnharness` to `gh pr create` (and never use PR creation wrappers that omit an explicit repository argument, such as `pull_request_create`, because GitHub forks default to the upstream parent repo).
 
 ## Syncing fork `main` from `upstream/main`
 
