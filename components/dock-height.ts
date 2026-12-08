@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 
 const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
@@ -168,6 +168,7 @@ export function useDockHeight({
 	/** Constraints are applied before notifying an active opening morph. */
 	onLayout?: () => void;
 }) {
+	const lastInsetRef = useRef<{ cb: (inset: number) => void; value: number } | null>(null);
 	const measure = useCallback(() => {
 		const column = scrollRef.current;
 		const block = blockRef.current;
@@ -176,7 +177,11 @@ export function useDockHeight({
 		const shell = shellRef.current;
 		const content = contentRef.current;
 		if (!column || !block || !viewport || !body || !shell || !content) return;
-		onScrollbarInset(Math.round((column.offsetWidth - column.clientWidth) / 2));
+		const inset = Math.round((column.offsetWidth - column.clientWidth) / 2);
+		if (lastInsetRef.current?.cb !== onScrollbarInset || lastInsetRef.current.value !== inset) {
+			lastInsetRef.current = { cb: onScrollbarInset, value: inset };
+			onScrollbarInset(inset);
+		}
 		if (enabled) syncDockHeight({ column, block, viewport, body, shell, content }, expanded);
 		else {
 			block.style.removeProperty("--dock-max-h");

@@ -38,7 +38,7 @@ import type { AssistantMessage, ImageContent, Message, TextContent, ToolResultMe
 import type { PluginSubmissionImages, PluginSubmissionOccurrence } from "./plugin-submissions.ts";
 import { ImmutableReadCache } from "./immutable-data.ts";
 import { QUESTION_TOOLS, type PendingQuestion } from "./pending.ts";
-import { pluginProblemForCall, readPluginProblemSubmission, type PluginProblemSnapshot } from "./plugin-problems.ts";
+import { pluginProblemForCall, readPluginProblemSnapshot, readPluginProblemSubmission, type PluginProblemSnapshot } from "./plugin-problems.ts";
 import { CLAUDE_CODE_PROVIDER } from "./contracts/claude-code.ts";
 import { ANTIGRAVITY_PROVIDER } from "./contracts/antigravity.ts";
 import {
@@ -569,10 +569,25 @@ function activeProblemCallOf(messages: readonly LhMessage[]): { occurrence: Plug
 					if (cleanCallIds.has(block.id)) return null; // a CLEAN conclude frees
 					continue; // errored/dangling conclude: the free never happened
 				}
+				if (!cleanCallIds.has(block.id)) continue;
 				const occurrence = { messageId: m.id, contentIndex: bi, toolCallId: block.id, toolName: block.name };
-				const problem = practiceProblemForCall(messages, occurrence);
-				if (problem && cleanCallIds.has(block.id)) return { occurrence, ...problem };
-				// errored/dangling pose — it did not go through; keep scanning
+				if (block.name === PRACTICE_PROBLEM_TOOL) return { occurrence, input: block.arguments };
+				for (let index = mi + 1; index < messages.length; index++) {
+					const result = messages[index] as LhMessage & {
+						toolCallId?: string;
+						toolName?: string;
+						isError?: boolean;
+						details?: { pluginProblem?: unknown };
+					};
+					if (result.role === "assistant") break;
+					if (result.role === "toolResult" && result.toolCallId === block.id && result.toolName === block.name) {
+						const pluginProblem = result.isError || result.details?.pluginProblem === undefined
+							? null
+							: readPluginProblemSnapshot(result.details.pluginProblem);
+						if (pluginProblem) return { occurrence, input: pluginProblem.input, pluginProblem };
+						break;
+					}
+				}
 			}
 			continue;
 		}
