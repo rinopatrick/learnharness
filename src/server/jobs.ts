@@ -133,6 +133,8 @@ interface WakeState {
 	pumping: Set<string>;
 	/** Throttle bookkeeping for the stale-job sweep. */
 	lastSweepAt: number;
+	/** Ensures startup job recovery runs at most once per process. */
+	startupRecovered?: boolean;
 	stopConnectionWatch?: () => void;
 	automaticDeferred: WeakSet<Agent>;
 }
@@ -765,10 +767,10 @@ const SWEEP_THROTTLE_MS = 30_000;
  */
 /** Re-run a job's sub-agent loop — exposed for the sweep's tests (the
  *  /api/jobs poll is its only production caller, disabled under NODE_ENV=test). */
-export function recoverStaleJobs(): void {
+export function recoverStaleJobs(options?: { bypassThrottle?: boolean }): void {
 	const s = state();
 	const now = Date.now();
-	if (now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
+	if (!options?.bypassThrottle && now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
 	s.lastSweepAt = now;
 	try {
 		for (const chat of stores.chatStore.listChats()) {
@@ -817,6 +819,35 @@ function restoreProbeHandoff(chatId: string, messages: LhMessage[]): QueuedSteer
 	const entry = queueSteer(chatId, steer, true);
 	void entry.promise.catch(error => console.error(`[chat ${chatId}] probe handoff recovery failed:`, error));
 	return entry;
+}
+
+/** Run one-time job & probe-handoff recovery at server boot, without waiting
+ *  for a client /api/jobs poll. Idempotent per server process; skipped under
+ *  NODE_ENV=test unless `force` is true. */
+export function recoverJobsAtStartup(options?: { force?: boolean }): boolean {
+	if (process.env.NODE_ENV === "test" && !options?.force) return false;
+	const s = state();
+	if (s.startupRecovered && !options?.force) return false;
+	s.startupRecovered = true;
+	try {
+		for (const summary of stores.chatStore.listChats()) {
+			const record = stores.chatStore.getChat(summary.id);
+			if (record && restoreProbeHandoff(summary.id, record.messages)) {
+				restorePendingDeliveries(summary.id);
+				void pump(summary.id);
+			}
+		}
+		recoverStaleJobs({ bypassThrottle: true });
+		return true;
+	} catch (err) {
+		console.error("[jobs] startup job recovery failed:", err);
+		return false;
+	}
+}
+
+/** Reset startup-recovery one-shot latch (test teardown only). */
+export function resetStartupRecoveryForTest(): void {
+	state().startupRecovered = false;
 }
 
 /** The /api/jobs entry: job list for the client poll (+ lazy recovery). */

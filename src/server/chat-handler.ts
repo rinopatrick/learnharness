@@ -27,7 +27,7 @@ import {
 	steerLiveChat,
 	unregisterLiveAgent,
 } from "./jobs.ts";
-import { runPiTurn } from "./pi/ui-stream.ts";
+import { resolveStreamStallTimeoutMs, runPiTurn } from "./pi/ui-stream.ts";
 import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
@@ -840,9 +840,11 @@ export async function handleChatInput(
 		const turnAgent = !buildAgent && conversation.provider === ANTIGRAVITY_PROVIDER
 			? createAcpFrontendAgent(constructed, { chatId, onUsage: collectUsage })
 			: constructed;
+		const stallTimeoutMs = resolveStreamStallTimeoutMs();
 		const handle = runPiTurn({
 			agent: turnAgent,
 			requestCycle,
+			...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
 			// The next-turn SDK hook covers internal calls. The steering poll
 			// supplies the same fresh cargo on the first/recovery call, with
 			// normal lifecycle events and no extra provider request.
