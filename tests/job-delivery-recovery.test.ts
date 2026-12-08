@@ -329,3 +329,15 @@ test("deleting a session discards its pending deliveries without starting a turn
 	assert.equal(stores.chatStore.getChat(owner.id), null);
 	assert.equal(wakes, 0);
 });
+
+test("recovery scans all job files once without enumerating chats when multiple chats have pending deliveries", (t) => {
+	const first = pending(chat(true).id);
+	const second = pending(chat(true).id);
+	const readJobs = t.mock.method(stores.jobStore, "listJobs");
+	const readChats = t.mock.method(stores.chatStore, "listChats");
+	sweep();
+	assert.deepEqual(readJobs.mock.calls.map((call) => call.arguments), [[]]);
+	assert.equal(readChats.mock.callCount(), 0);
+	assert.equal(stores.jobStore.getJob(first.job.id)?.delivery?.status, "pending");
+	assert.equal(stores.jobStore.getJob(second.job.id)?.delivery?.status, "pending");
+});

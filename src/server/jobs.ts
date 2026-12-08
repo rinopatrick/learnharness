@@ -699,11 +699,11 @@ function normalizeLegacyResult(job: JobRecord): JobRecord {
 }
 
 /** Restore known obligations only; old terminal records are never replayed. */
-function restorePendingDeliveries(chatId: string): void {
+function restorePendingDeliveries(chatId: string, jobs?: JobRecord[]): void {
 	const record = stores.chatStore.getChat(chatId);
 	if (!record) return;
 	noteSteersDurable(chatId, record.messages);
-	for (const stored of stores.jobStore.listJobs(chatId)) {
+	for (const stored of jobs ?? stores.jobStore.listJobs(chatId)) {
 		const live = isJobLive(stored.id);
 		// Plugin result preparation persists an honest generic fallback before
 		// awaiting the author formatter. Do not deliver that fallback early
@@ -773,15 +773,29 @@ export function recoverStaleJobs(options?: { bypassThrottle?: boolean }): void {
 	if (!options?.bypassThrottle && now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
 	s.lastSweepAt = now;
 	try {
-		for (const chat of stores.chatStore.listChats()) {
-			for (const job of stores.jobStore.listJobs(chat.id)) {
+		const jobsByChat = new Map<string, JobRecord[]>();
+		for (const job of stores.jobStore.listJobs()) {
+			const jobs = jobsByChat.get(job.chatId);
+			if (jobs) jobs.push(job);
+			else jobsByChat.set(job.chatId, [job]);
+		}
+		for (const [chatId, jobs] of jobsByChat) {
+			if (isTurnRunning(chatId)) continue;
+			let chatChecked = false;
+			let chatExists = false;
+			let hasPending = false;
+			for (const [index, job] of jobs.entries()) {
 				if (isJobLive(job.id)) continue; // never re-run beside live computation
-				if (!stores.chatStore.getChat(job.chatId)) continue;
-				if (isTurnRunning(job.chatId)) continue;
+				if (job.status !== "running" && job.delivery?.status !== "pending") continue;
+				if (!chatChecked) {
+					chatChecked = true;
+					chatExists = stores.chatStore.getChat(chatId) !== null;
+				}
+				if (!chatExists) break;
 				const recovered = normalizeLegacyResult(job);
+				jobs[index] = recovered;
 				if (recovered.delivery?.status === "pending") {
-					restorePendingDeliveries(job.chatId);
-					void pump(job.chatId);
+					hasPending = true;
 				} else if (job.status === "running" && !job.result) {
 					if (job.kind === "plugin") {
 						// Canonical task reads only; never respawn plugin tools/code.
@@ -798,6 +812,10 @@ export function recoverStaleJobs(options?: { bypassThrottle?: boolean }): void {
 					stores.jobStore.updateJob(job.id, { activity: "recovering: re-running" });
 					s.respawn(job.id);
 				}
+			}
+			if (hasPending) {
+				restorePendingDeliveries(chatId, jobs);
+				void pump(chatId);
 			}
 		}
 	} catch (err) {
@@ -851,11 +869,13 @@ export function resetStartupRecoveryForTest(): void {
 }
 
 /** The /api/jobs entry: job list for the client poll (+ lazy recovery). */
-export function listJobs(chatId: string): JobRecord[] {
-	const record = stores.chatStore.getChat(chatId);
-	if (record && restoreProbeHandoff(chatId, record.messages)) {
-		restorePendingDeliveries(chatId);
-		void pump(chatId);
+export function listJobs(chatId?: string): JobRecord[] {
+	if (chatId !== undefined) {
+		const record = stores.chatStore.getChat(chatId);
+		if (record && restoreProbeHandoff(chatId, record.messages)) {
+			restorePendingDeliveries(chatId);
+			void pump(chatId);
+		}
 	}
 	if (process.env.NODE_ENV !== "test") recoverStaleJobs();
 	return stores.jobStore.listJobs(chatId);
