@@ -28,16 +28,30 @@ export function subscriptionLabels(models: readonly (string | undefined)[]): str
 /** Absent stays absent. Long-cache precision is unknown if any write-bearing
  * step lacks the split; never silently turn that missing detail into zero. */
 export function sumSteps(steps: readonly CallUsage[]): CallUsage {
-	const sumIfAny = (vals: (number | undefined)[]): number | undefined =>
-		vals.every((v) => v === undefined) ? undefined : vals.reduce<number>((a, v) => a + (v ?? 0), 0);
+	let inputTokens: number | undefined;
+	let outputTokens: number | undefined;
+	let cacheReadTokens: number | undefined;
+	let cacheWriteTokens: number | undefined;
+	let cacheWrite1hTokens: number | undefined;
+	let reasoningTokens: number | undefined;
+	let missing1hSplit = false;
+	for (let i = 0; i < steps.length; i++) {
+		const s = steps[i]!;
+		if (s.inputTokens !== undefined) inputTokens = (inputTokens ?? 0) + s.inputTokens;
+		if (s.outputTokens !== undefined) outputTokens = (outputTokens ?? 0) + s.outputTokens;
+		if (s.cacheReadTokens !== undefined) cacheReadTokens = (cacheReadTokens ?? 0) + s.cacheReadTokens;
+		if (s.cacheWriteTokens !== undefined) cacheWriteTokens = (cacheWriteTokens ?? 0) + s.cacheWriteTokens;
+		if ((s.cacheWriteTokens ?? 0) > 0 && s.cacheWrite1hTokens === undefined) missing1hSplit = true;
+		else if (!missing1hSplit && s.cacheWrite1hTokens !== undefined) cacheWrite1hTokens = (cacheWrite1hTokens ?? 0) + s.cacheWrite1hTokens;
+		if (s.reasoningTokens !== undefined) reasoningTokens = (reasoningTokens ?? 0) + s.reasoningTokens;
+	}
 	return {
-		inputTokens: sumIfAny(steps.map((s) => s.inputTokens)),
-		outputTokens: sumIfAny(steps.map((s) => s.outputTokens)),
-		cacheReadTokens: sumIfAny(steps.map((s) => s.cacheReadTokens)),
-		cacheWriteTokens: sumIfAny(steps.map((s) => s.cacheWriteTokens)),
-		cacheWrite1hTokens: steps.some((s) => (s.cacheWriteTokens ?? 0) > 0 && s.cacheWrite1hTokens === undefined)
-			? undefined : sumIfAny(steps.map((s) => s.cacheWrite1hTokens)),
-		reasoningTokens: sumIfAny(steps.map((s) => s.reasoningTokens)),
+		inputTokens,
+		outputTokens,
+		cacheReadTokens,
+		cacheWriteTokens,
+		cacheWrite1hTokens: missing1hSplit ? undefined : cacheWrite1hTokens,
+		reasoningTokens,
 	};
 }
 

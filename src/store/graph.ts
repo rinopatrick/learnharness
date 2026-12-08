@@ -57,23 +57,148 @@ import type {
 } from "../core/contracts.ts";
 import type { GraphStore } from "../core/ports.ts";
 
+interface CachedLedger<T> {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	records: T[];
+	corruptCount: number;
+}
+
+interface CachedPositions {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	positions: Record<string, Position>;
+}
+
+interface CachedSources {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	map: Record<string, NotesSource>;
+}
+
+interface GraphCacheState {
+	ledgers: Map<string, CachedLedger<unknown>>;
+	positions: CachedPositions | null;
+	sources: CachedSources | null;
+	graphWriteGen: number;
+	positionsWriteGen: number;
+	sourcesWriteGen: number;
+}
+
+interface GlobalWithGraphCache {
+	__lhGraphStoreCaches?: Map<string, GraphCacheState>;
+}
+
+function cacheState(): GraphCacheState {
+	const g = globalThis as typeof globalThis & GlobalWithGraphCache;
+	const caches = (g.__lhGraphStoreCaches ??= new Map());
+	const key = path.dirname(LEDGER_FILES.nodes);
+	let state = caches.get(key);
+	if (!state) {
+		state = {
+			ledgers: new Map(),
+			positions: null,
+			sources: null,
+			graphWriteGen: 0,
+			positionsWriteGen: 0,
+			sourcesWriteGen: 0,
+		};
+		caches.set(key, state);
+	}
+	return state;
+}
+
+function statToken(file: string): string {
+	try {
+		const s = fs.statSync(/* turbopackIgnore: true */ file);
+		return `${s.mtimeMs}:${s.size}:${s.ino}`;
+	} catch {
+		return "missing";
+	}
+}
+
+const clonePoint = (pt: ProvenancePoint): ProvenancePoint => ({ chatId: pt.chatId, messageId: pt.messageId });
+const cloneNode = (node: GraphNode): GraphNode => ({
+	...node,
+	aliases: [...node.aliases],
+	provenance: node.provenance.map(clonePoint),
+});
+const cloneChain = (chain: GraphChain): GraphChain => ({
+	...chain,
+	premises: [...chain.premises],
+	provenance: chain.provenance.map(clonePoint),
+});
+const cloneCheckpoint = (cp: SessionCheckpoint): SessionCheckpoint => ({ ...cp });
+const cloneCoverage = (entry: CoverageEntry): CoverageEntry => ({ ...entry });
+
+function cloneExtractionRun(run: ExtractionRunUsage): ExtractionRunUsage {
+	const stages = run.stages
+		? {
+				extractor: {
+					model: run.stages.extractor.model,
+					steps: run.stages.extractor.steps.map((s) => ({ ...s })),
+				},
+				auditor: {
+					model: run.stages.auditor.model,
+					steps: run.stages.auditor.steps.map((s) => ({ ...s })),
+				},
+			}
+		: run.stages;
+	return {
+		...run,
+		...(run.stats ? { stats: { ...run.stats } } : {}),
+		stages,
+	};
+}
+
+function cloneNotesSource(source: NotesSource): NotesSource {
+	return {
+		...source,
+		...(source.extractions ? { extractions: source.extractions.map(cloneExtractionRun) } : {}),
+	};
+}
+
+function cloneSourceMap(map: Record<string, NotesSource>): Record<string, NotesSource> {
+	const out: Record<string, NotesSource> = {};
+	for (const [id, source] of Object.entries(map)) {
+		out[id] = cloneNotesSource(source);
+	}
+	return out;
+}
+
+function clonePositionMap(map: Record<string, Position>): Record<string, Position> {
+	const out: Record<string, Position> = {};
+	for (const [id, value] of Object.entries(map)) {
+		if (isPosition(value)) out[id] = { x: value.x, y: value.y };
+	}
+	return out;
+}
+
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
 function appendLine<T>(file: string, record: T): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	ensureGraphFormat(); // the lazy format stamp (graph-format.ts)
 	fs.appendFileSync(file, `${JSON.stringify(record)}\n`, "utf-8");
+	const cache = cacheState();
+	cache.ledgers.delete(file);
+	if (file === LEDGER_FILES.nodes || file === LEDGER_FILES.chains) {
+		cache.graphWriteGen++;
+	}
 }
 
-function readRawLines(file: string): unknown[] {
+function readRawLines(file: string): { records: unknown[]; corruptCount: number; ok: boolean } {
 	let raw: string;
 	const fileName = path.basename(file);
 	try {
-		raw = fs.readFileSync(file, "utf-8");
+		raw = fs.readFileSync(/* turbopackIgnore: true */ file, "utf-8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 			clearStorageIncident("graph-ledger", fileName, ["corrupt_lines", "unreadable"]);
-			return []; // no ledger yet — nothing has ever been emitted
+			return { records: [], corruptCount: 0, ok: false }; // no ledger yet — nothing has ever been emitted
 		}
 		recordStorageIncident({
 			store: "graph-ledger",
@@ -82,7 +207,7 @@ function readRawLines(file: string): unknown[] {
 			message: `Could not read ${fileName}.`,
 		});
 		console.error(`[graph-store] could not read ${fileName}:`, error);
-		return [];
+		return { records: [], corruptCount: 0, ok: false };
 	}
 	const out: unknown[] = [];
 	let corruptCount = 0;
@@ -109,7 +234,7 @@ function readRawLines(file: string): unknown[] {
 	} else {
 		clearStorageIncident("graph-ledger", fileName, ["corrupt_lines", "unreadable"]);
 	}
-	return out;
+	return { records: out, corruptCount, ok: true };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -119,9 +244,64 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 const isString = (v: unknown): v is string => typeof v === "string";
 
 /** Strict shape guards — anything not matching a W4 ledger shape is skipped. */
-function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
+function readValid<T>(file: string, isValid: (v: unknown) => v is T, cloneItem: (item: T) => T): T[] {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
-	return readRawLines(file).filter(isValid);
+	const cache = cacheState();
+	const fileName = path.basename(file);
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(/* turbopackIgnore: true */ file);
+	} catch (error) {
+		cache.ledgers.delete(file);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			clearStorageIncident("graph-ledger", fileName, ["corrupt_lines", "unreadable"]);
+			return [];
+		}
+		recordStorageIncident({
+			store: "graph-ledger",
+			fileName,
+			kind: "unreadable",
+			message: `Could not read ${fileName}.`,
+		});
+		console.error(`[graph-store] could not read ${fileName}:`, error);
+		return [];
+	}
+
+	const cached = cache.ledgers.get(file);
+	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+		if (cached.corruptCount > 0) {
+			recordStorageIncident({
+				store: "graph-ledger",
+				fileName,
+				kind: "corrupt_lines",
+				corruptLineCount: cached.corruptCount,
+				message: `${fileName} skipped ${cached.corruptCount} corrupt line${cached.corruptCount === 1 ? "" : "s"}.`,
+			});
+		} else {
+			clearStorageIncident("graph-ledger", fileName, ["corrupt_lines", "unreadable"]);
+		}
+		return (cached.records as T[]).map(cloneItem);
+	}
+
+	const parsed = readRawLines(file);
+	if (!parsed.ok) {
+		cache.ledgers.delete(file);
+		return [];
+	}
+	const records = parsed.records.filter(isValid);
+	try {
+		const postStat = fs.statSync(/* turbopackIgnore: true */ file);
+		cache.ledgers.set(file, {
+			mtimeMs: postStat.mtimeMs,
+			size: postStat.size,
+			ino: postStat.ino,
+			records,
+			corruptCount: parsed.corruptCount,
+		});
+	} catch {
+		cache.ledgers.delete(file);
+	}
+	return records.map(cloneItem);
 }
 
 /** Provenance points are (chatId, messageId) pairs — message-granular. */
@@ -171,7 +351,7 @@ export const graphStore: GraphStore = {
 	 *  one line (a later session's LINK-append: phrasings + provenance); the
 	 *  derivation (core/graph.ts getGraph) merges lines by id. */
 	readNodes(): GraphNode[] {
-		return readValid(LEDGER_FILES.nodes, isGraphNode);
+		return readValid(LEDGER_FILES.nodes, isGraphNode, cloneNode);
 	},
 
 	/** Append one chain ASSERTION; readers merge lines by (premises,
@@ -180,21 +360,21 @@ export const graphStore: GraphStore = {
 		appendLine(LEDGER_FILES.chains, assertion);
 	},
 	readChains(): GraphChain[] {
-		return readValid(LEDGER_FILES.chains, isGraphChain);
+		return readValid(LEDGER_FILES.chains, isGraphChain, cloneChain);
 	},
 
 	appendCheckpoint(checkpoint: SessionCheckpoint): void {
 		appendLine(LEDGER_FILES.sessions, checkpoint);
 	},
 	readCheckpoints(): SessionCheckpoint[] {
-		return readValid(LEDGER_FILES.sessions, isCheckpoint);
+		return readValid(LEDGER_FILES.sessions, isCheckpoint, cloneCheckpoint);
 	},
 
 	appendCoverage(entry: CoverageEntry): void {
 		appendLine(LEDGER_FILES.coverage, entry);
 	},
 	readCoverage(): CoverageEntry[] {
-		return readValid(LEDGER_FILES.coverage, isCoverageEntry);
+		return readValid(LEDGER_FILES.coverage, isCoverageEntry, cloneCoverage);
 	},
 
 	// ── imported-notes bookkeeping (config.SOURCES_FILE — a JSON map) ──
@@ -219,6 +399,14 @@ export const graphStore: GraphStore = {
 		removeBackupSync(SOURCES_FILE);
 		removeLeftoverTemps(SOURCES_FILE); // crash leftovers would still hold the deleted sources
 		clearStorageIncident("sources", path.basename(SOURCES_FILE), ["quarantined", "unreadable"]);
+		const cache = cacheState();
+		cache.sourcesWriteGen++;
+		try {
+			const stat = fs.statSync(/* turbopackIgnore: true */ SOURCES_FILE);
+			cache.sources = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, map: cloneSourceMap(all) };
+		} catch {
+			cache.sources = null;
+		}
 		return removed;
 	},
 	/** Idempotent per startedAt — same discipline as chats.appendExtractionUsage. */
@@ -257,7 +445,9 @@ export const graphStore: GraphStore = {
 			coverage: LEDGER_FILES.coverage,
 			checkpoints: LEDGER_FILES.sessions,
 		} as const;
-		for (const [key, records] of Object.entries(next) as [keyof typeof files, unknown[]][]) {
+		const cache = cacheState();
+		for (const [key, records] of Object.entries(next) as [keyof typeof files, unknown[] | undefined][]) {
+			if (records === undefined) continue;
 			const file = files[key];
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			// JSONL: one record per line, trailing newline — the reader
@@ -265,9 +455,30 @@ export const graphStore: GraphStore = {
 			const body = records.map((record) => JSON.stringify(record)).join("\n") + (records.length > 0 ? "\n" : "");
 			writeFileAtomicSync(file, body);
 			removeLeftoverTemps(file); // crash leftovers would still hold the purged records
+			cache.ledgers.delete(file);
+			if (key === "nodes" || key === "chains") {
+				cache.graphWriteGen++;
+			}
 		}
 	},
+
+	graphRevision(): string | null {
+		// Do not memoize spread wrappers that override node/chain readers with fakes.
+		if (this !== graphStore && (this.readNodes !== graphStore.readNodes || this.readChains !== graphStore.readChains)) {
+			return null;
+		}
+		assertGraphFormat();
+		const cache = cacheState();
+		return `${cache.graphWriteGen}|${statToken(LEDGER_FILES.nodes)}|${statToken(LEDGER_FILES.chains)}`;
+	},
 };
+
+/** Internal revision token covering every input read by graphSnapshot(). */
+export function graphSnapshotRevision(): string {
+	assertGraphFormat();
+	const cache = cacheState();
+	return `${cache.graphWriteGen}|${cache.sourcesWriteGen}|${cache.positionsWriteGen}|${statToken(LEDGER_FILES.nodes)}|${statToken(LEDGER_FILES.chains)}|${statToken(SOURCES_FILE)}|${statToken(POSITIONS_FILE)}`;
+}
 
 /** positions.json — { positions, updatedAt }. Read-modify-write, NOT
  *  append-only: the settle is a full-graph computation, so it replaces the
@@ -275,21 +486,53 @@ export const graphStore: GraphStore = {
  *  handling (a browser commit must be able to detect "the graph changed
  *  underneath me"); reads just return the map. */
 function readPositionMap(): Record<string, Position> {
+	const cache = cacheState();
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(/* turbopackIgnore: true */ POSITIONS_FILE);
+	} catch {
+		cache.positions = null;
+		return {}; // no ledger yet — nothing has ever settled
+	}
+	if (
+		cache.positions &&
+		cache.positions.mtimeMs === stat.mtimeMs &&
+		cache.positions.size === stat.size &&
+		cache.positions.ino === stat.ino
+	) {
+		return clonePositionMap(cache.positions.positions);
+	}
 	let raw: string;
 	try {
-		raw = fs.readFileSync(POSITIONS_FILE, "utf-8");
+		raw = fs.readFileSync(/* turbopackIgnore: true */ POSITIONS_FILE, "utf-8");
 	} catch {
+		cache.positions = null;
 		return {}; // no ledger yet — nothing has ever settled
 	}
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed) || !isRecord(parsed.positions)) return {};
+		if (!isRecord(parsed) || !isRecord(parsed.positions)) {
+			cache.positions = null;
+			return {};
+		}
 		const out: Record<string, Position> = {};
 		for (const [id, value] of Object.entries(parsed.positions)) {
 			if (isPosition(value)) out[id] = { x: value.x, y: value.y };
 		}
+		try {
+			const postStat = fs.statSync(/* turbopackIgnore: true */ POSITIONS_FILE);
+			cache.positions = {
+				mtimeMs: postStat.mtimeMs,
+				size: postStat.size,
+				ino: postStat.ino,
+				positions: clonePositionMap(out),
+			};
+		} catch {
+			cache.positions = null;
+		}
 		return out;
 	} catch {
+		cache.positions = null;
 		return {};
 	}
 }
@@ -297,6 +540,19 @@ function readPositionMap(): Record<string, Position> {
 function writePositionMap(positions: Record<string, Position>): void {
 	fs.mkdirSync(path.dirname(POSITIONS_FILE), { recursive: true });
 	writeFileAtomicSync(POSITIONS_FILE, JSON.stringify({ positions, updatedAt: new Date().toISOString() }, null, "\t"));
+	const cache = cacheState();
+	cache.positionsWriteGen++;
+	try {
+		const stat = fs.statSync(/* turbopackIgnore: true */ POSITIONS_FILE);
+		cache.positions = {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			ino: stat.ino,
+			positions: clonePositionMap(positions),
+		};
+	} catch {
+		cache.positions = null;
+	}
 }
 
 const isPosition = (v: unknown): v is Position =>
@@ -315,11 +571,39 @@ function parseSourceMapObject(parsed: unknown): { valid: true; value: Record<str
  *  the usage log lives inside the record (like a chat's JSON file). */
 function readSourceMap(strictWrite = false): Record<string, NotesSource> {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
+	const cache = cacheState();
 	const fileName = path.basename(SOURCES_FILE);
+	if (!strictWrite) {
+		let stat: fs.Stats;
+		try {
+			stat = fs.statSync(/* turbopackIgnore: true */ SOURCES_FILE);
+		} catch (error) {
+			cache.sources = null;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+			recordStorageIncident({
+				store: "sources",
+				fileName,
+				kind: "unreadable",
+				message: `Could not read ${fileName}.`,
+			});
+			return {};
+		}
+		if (
+			cache.sources &&
+			cache.sources.mtimeMs === stat.mtimeMs &&
+			cache.sources.size === stat.size &&
+			cache.sources.ino === stat.ino
+		) {
+			clearStorageIncident("sources", fileName, ["quarantined", "unreadable"]);
+			return cloneSourceMap(cache.sources.map);
+		}
+	}
+
 	let raw: string;
 	try {
-		raw = fs.readFileSync(SOURCES_FILE, "utf-8");
+		raw = fs.readFileSync(/* turbopackIgnore: true */ SOURCES_FILE, "utf-8");
 	} catch (error) {
+		cache.sources = null;
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 		recordStorageIncident({
 			store: "sources",
@@ -337,6 +621,17 @@ function readSourceMap(strictWrite = false): Record<string, NotesSource> {
 		const checked = parseSourceMapObject(parsed);
 		if (checked.valid) {
 			clearStorageIncident("sources", fileName, ["quarantined", "unreadable"]);
+			try {
+				const postStat = fs.statSync(/* turbopackIgnore: true */ SOURCES_FILE);
+				cache.sources = {
+					mtimeMs: postStat.mtimeMs,
+					size: postStat.size,
+					ino: postStat.ino,
+					map: cloneSourceMap(checked.value),
+				};
+			} catch {
+				cache.sources = null;
+			}
 			return checked.value;
 		}
 	} catch {
@@ -346,7 +641,21 @@ function readSourceMap(strictWrite = false): Record<string, NotesSource> {
 		store: "sources",
 		allowInPlaceFallback: true,
 	});
-	if (recovery.recovered) return recovery.value;
+	if (recovery.recovered) {
+		try {
+			const postStat = fs.statSync(/* turbopackIgnore: true */ SOURCES_FILE);
+			cache.sources = {
+				mtimeMs: postStat.mtimeMs,
+				size: postStat.size,
+				ino: postStat.ino,
+				map: cloneSourceMap(recovery.value),
+			};
+		} catch {
+			cache.sources = null;
+		}
+		return recovery.value;
+	}
+	cache.sources = null;
 	if (strictWrite) {
 		throw new CorruptStoreError(
 			"sources",
@@ -364,6 +673,19 @@ function writeSourceMap(map: Record<string, NotesSource>): void {
 	writeRollingBackupSync(SOURCES_FILE, { validate: (parsed) => parseSourceMapObject(parsed).valid });
 	writeFileAtomicSync(SOURCES_FILE, JSON.stringify(map, null, "\t"), { allowInPlaceFallback: true });
 	clearStorageIncident("sources", path.basename(SOURCES_FILE), ["quarantined", "unreadable"]);
+	const cache = cacheState();
+	cache.sourcesWriteGen++;
+	try {
+		const stat = fs.statSync(/* turbopackIgnore: true */ SOURCES_FILE);
+		cache.sources = {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			ino: stat.ino,
+			map: cloneSourceMap(map),
+		};
+	} catch {
+		cache.sources = null;
+	}
 }
 
 // ─── one-way purges at adapter load: dead ledgers are exactly the confusion

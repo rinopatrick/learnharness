@@ -116,13 +116,13 @@ export function attachImpToCommunities(
 	propositions: ReadonlyArray<Pick<GraphNode, "id" | "provenance">>,
 	chains: ReadonlyArray<Pick<GraphChain, "id" | "premises" | "conclusion" | "provenance">>,
 ): void {
+	const communityById = new Map(communities.map((c) => [c.id, c]));
 	const birthById = new Map(propositions.map((node) => [node.id, birthSessionOf(node)]));
-	const live = new Set(propositions.map((node) => node.id));
 	for (const chain of chains) {
 		if (chain.premises.length < 2) continue;
-		if (!live.has(chain.conclusion) || !chain.premises.every((p) => live.has(p))) continue;
+		if (!birthById.has(chain.conclusion) || !chain.premises.every((p) => birthById.has(p))) continue;
 		const key = impClusterKey(chain, (id) => birthById.get(id) ?? null);
-		const community = key === null ? undefined : communities.find((c) => c.id === key);
+		const community = key === null ? undefined : communityById.get(key);
 		if (!community) continue;
 		community.members.push(chain.id);
 	}
