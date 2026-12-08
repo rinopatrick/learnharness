@@ -103,6 +103,39 @@ export interface PiTurnSpec {
 	/** The coalescing window for update fan-out (COMPACTION LAW above).
 	 *  Defaults to 100ms; tests tighten it. */
 	updateFlushMs?: number;
+	/** Inactivity watchdog (ms) while waiting for foreground model output;
+	 *  reset on every stream event and paused while tools execute.
+	 *  Omitted or <= 0 disables. */
+	stallTimeoutMs?: number;
+	/** Grace period (ms) before forcing settlement if a provider ignores abort. */
+	stallGraceMs?: number;
+}
+
+export const DEFAULT_STREAM_STALL_TIMEOUT_MS = 120_000;
+const DEFAULT_STALL_GRACE_MS = 5_000;
+
+/** Resolve the foreground model stream inactivity timeout from env
+ *  (LH_STREAM_STALL_TIMEOUT_MS; "0" disables). */
+export function resolveStreamStallTimeoutMs(env: Record<string, string | undefined> = process.env): number | undefined {
+	const raw = env.LH_STREAM_STALL_TIMEOUT_MS?.trim();
+	if (!raw) return DEFAULT_STREAM_STALL_TIMEOUT_MS;
+	if (!/^\d+$/.test(raw)) return DEFAULT_STREAM_STALL_TIMEOUT_MS;
+	const parsed = Number(raw);
+	if (parsed === 0) return undefined;
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_STREAM_STALL_TIMEOUT_MS;
+}
+
+/** Learner-facing error copy for stalled foreground turns (Retry-compatible). */
+export function formatStreamStallTimeoutMessage(timeoutMs: number): string {
+	if (timeoutMs >= 60_000 && timeoutMs % 60_000 === 0) {
+		const mins = timeoutMs / 60_000;
+		return `The model stopped responding (no output for ${mins} ${mins === 1 ? "minute" : "minutes"}). Click Retry to try again.`;
+	}
+	if (timeoutMs >= 1_000 && timeoutMs % 1_000 === 0) {
+		const secs = timeoutMs / 1_000;
+		return `The model stopped responding (no output for ${secs} ${secs === 1 ? "second" : "seconds"}). Click Retry to try again.`;
+	}
+	return `The model stopped responding (no output for ${timeoutMs}ms). Click Retry to try again.`;
 }
 
 /** One view onto a running turn: push() replays/streams an event, done()
@@ -128,12 +161,29 @@ export interface PiTurnHandle {
 }
 
 export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
-	const { agent, onError, onFinish, onSettleError, onSettleFailure, usedToolCallIds, updateFlushMs = 100, requestCycle } = spec;
+	const {
+		agent,
+		onError,
+		onFinish,
+		onSettleError,
+		onSettleFailure,
+		usedToolCallIds,
+		updateFlushMs = 100,
+		requestCycle,
+		stallTimeoutMs,
+		stallGraceMs = DEFAULT_STALL_GRACE_MS,
+	} = spec;
 	const uniquifier = usedToolCallIds ? new ToolCallIdUniquifier(usedToolCallIds) : undefined;
 	const questions = pluginQuestionLedgerFor(agent);
 
 	let settled = false;
 	let sawAbort = false;
+	let timedOut = false;
+	let stallTimeoutMessage: string | undefined;
+	let emittedTimeoutMessageEnd = false;
+	let activeTools = 0;
+	let stallTimer: ReturnType<typeof setTimeout> | undefined;
+	let stallGraceTimer: ReturnType<typeof setTimeout> | undefined;
 	let reportedErrorText: string | undefined;
 
 	// THE PER-TURN STATE LOG (memory-only — the settle-only disk writes
@@ -213,8 +263,100 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		// Never holds the process (or the test runner) open for a straggler.
 		(flushTimer as { unref?: () => void }).unref?.();
 	};
+	const clearStallTimers = () => {
+		if (stallTimer !== undefined) {
+			clearTimeout(stallTimer);
+			stallTimer = undefined;
+		}
+		if (stallGraceTimer !== undefined) {
+			clearTimeout(stallGraceTimer);
+			stallGraceTimer = undefined;
+		}
+	};
+	const synthesizeTimeoutAssistantMessage = (errorMessage: string): AgentMessage => {
+		const modelInfo = (agent.state as { model?: { api?: string; provider?: string; id?: string } } | undefined)?.model;
+		return {
+			role: "assistant",
+			content: [],
+			api: modelInfo?.api ?? "openai-completions",
+			provider: modelInfo?.provider ?? "unknown",
+			model: modelInfo?.id ?? "unknown",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage,
+			timestamp: Date.now(),
+		} as AgentMessage;
+	};
+	const ensureTimeoutErrorMessage = () => {
+		if (!timedOut || !stallTimeoutMessage) return;
+		const messages = agent.state.messages;
+		const last = messages.at(-1) as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+		if (last?.role === "assistant" && last.stopReason === "error") {
+			const finalMsg = (last.errorMessage ? last : { ...last, errorMessage: stallTimeoutMessage }) as AgentMessage;
+			if (!last.errorMessage) {
+				agent.state.messages = [...messages.slice(0, -1), finalMsg];
+			}
+			if (!emittedTimeoutMessageEnd) {
+				send({ type: "message_end", message: finalMsg });
+				emittedTimeoutMessageEnd = true;
+			}
+			return;
+		}
+		if (last?.role === "assistant" && last.stopReason === "aborted") {
+			const updated = { ...last, stopReason: "error", errorMessage: stallTimeoutMessage } as AgentMessage;
+			agent.state.messages = [...messages.slice(0, -1), updated];
+			if (!emittedTimeoutMessageEnd) {
+				send({ type: "message_end", message: updated });
+				emittedTimeoutMessageEnd = true;
+			}
+			return;
+		}
+		const synthesized = synthesizeTimeoutAssistantMessage(stallTimeoutMessage);
+		agent.state.messages = [...messages, synthesized];
+		if (!emittedTimeoutMessageEnd) {
+			send({ type: "message_end", message: synthesized });
+			emittedTimeoutMessageEnd = true;
+		}
+	};
+	const armStallTimer = () => {
+		if (stallTimer !== undefined) {
+			clearTimeout(stallTimer);
+			stallTimer = undefined;
+		}
+		if (!stallTimeoutMs || stallTimeoutMs <= 0 || settled || sawAbort || timedOut || activeTools > 0) return;
+		stallTimer = setTimeout(() => {
+			stallTimer = undefined;
+			if (settled || sawAbort || timedOut || activeTools > 0) return;
+			timedOut = true;
+			stallTimeoutMessage = formatStreamStallTimeoutMessage(stallTimeoutMs);
+			console.warn(`[turn] foreground model stream stalled for ${stallTimeoutMs}ms; aborting stalled call`);
+			requestCycle?.abort();
+			try {
+				agent.abort();
+			} catch (err) {
+				console.error("[turn] abort on stall timeout failed:", err);
+			}
+			stallGraceTimer = setTimeout(() => {
+				stallGraceTimer = undefined;
+				if (settled) return;
+				ensureTimeoutErrorMessage();
+				settleWith();
+				closeAll();
+			}, stallGraceMs);
+			(stallGraceTimer as { unref?: () => void }).unref?.();
+		}, stallTimeoutMs);
+		(stallTimer as { unref?: () => void }).unref?.();
+	};
 	const closeAll = () => {
 		if (settled) return;
+		clearStallTimers();
 		// Order to the very end: the last pending snapshot precedes [DONE].
 		flushPending();
 		settled = true;
@@ -249,10 +391,33 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 
 	const handle = (event: AgentEvent) => {
 		if (settled) return;
+		let effectiveEvent = event;
+		if (event.type === "message_end") {
+			const m = event.message as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+			if (timedOut && stallTimeoutMessage && m?.role === "assistant" && m.stopReason === "aborted") {
+				const rewritten = { ...m, stopReason: "error", errorMessage: stallTimeoutMessage } as AgentMessage;
+				effectiveEvent = { ...event, message: rewritten };
+				const idx = agent.state.messages.findLastIndex((cand) => {
+					const c = cand as { role?: string; stopReason?: string };
+					return c.role === "assistant" && c.stopReason === "aborted";
+				});
+				if (idx !== -1) {
+					agent.state.messages = agent.state.messages.with(idx, rewritten);
+				}
+				emittedTimeoutMessageEnd = true;
+			} else if (m?.role === "assistant" && m.stopReason === "aborted") {
+				sawAbort = true;
+			} else if (timedOut && m?.role === "assistant" && m.stopReason === "error") {
+				emittedTimeoutMessageEnd = true;
+			}
+		}
+		if (effectiveEvent.type === "agent_end") {
+			ensureTimeoutErrorMessage();
+		}
 		// THE LACAN FIX: ids uniquify HERE, before any view — the one seam
 		// every consumer downstream shares. No uniquifier → verbatim.
-		const mapped = uniquifier ? uniquifier.event(event) : event;
-		const uniqued = questions ? questions.wire(event, mapped) : mapped;
+		const mapped = uniquifier ? uniquifier.event(effectiveEvent) : effectiveEvent;
+		const uniqued = questions ? questions.wire(effectiveEvent, mapped) : mapped;
 		// WIRE DIET: slim the one event pi double-stuffs — our views read
 		// `message`, never `assistantMessageEvent` (same full partial twice).
 		if (uniqued) {
@@ -260,11 +425,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 				? { type: "message_update", message: uniqued.message } : uniqued;
 			send(wire);
 		}
-		if (event.type === "message_end") {
-			const m = event.message as { role?: string; stopReason?: string } | undefined;
-			if (m?.role === "assistant" && m.stopReason === "aborted") sawAbort = true;
-		}
-		if (event.type === "agent_end") {
+		if (effectiveEvent.type === "agent_end") {
 			// Persist/report before the terminal closes every view to new frames.
 			settleWith();
 			closeAll();
@@ -272,14 +433,30 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 	};
 	requestCycle?.bindRelease(handle);
 	agent.subscribe((event) => {
+		if (event.type === "tool_execution_start") {
+			activeTools++;
+			if (stallTimer !== undefined) {
+				clearTimeout(stallTimer);
+				stallTimer = undefined;
+			}
+		} else if (event.type === "tool_execution_end") {
+			activeTools = Math.max(0, activeTools - 1);
+			if (activeTools === 0) armStallTimer();
+		} else if (event.type === "agent_end") {
+			clearStallTimers();
+		} else {
+			armStallTimer();
+		}
 		if (!requestCycle?.hold(event)) handle(event);
 	});
 
 	void (async () => {
 		try {
+			armStallTimer();
 			do {
 				spec.beforeCycle?.();
 				await agent.continue();
+				if (settled) break;
 				if (!requestCycle) break;
 				const denied = requestCycle.deniedBeforeDispatch;
 				const locallyRejected = requestCycle.locallyRejected;
@@ -289,14 +466,22 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 					handle({ type: "agent_end", messages: [...agent.state.messages] });
 					break;
 				}
-			} while (!sawAbort);
+			} while (!sawAbort && !timedOut);
 		} catch (err) {
 			// A loop-level failure (not a provider error — those ride the
 			// stream as stopReason "error"): surface, close, persist. If the
 			// agent already settled (agent_end reached before the throw),
 			// the seam has run — never settle twice.
 			if (settled) {
-				console.error("[turn] error after settlement:", err);
+				if (!timedOut) console.error("[turn] error after settlement:", err);
+				return;
+			}
+			clearStallTimers();
+			if (timedOut && stallTimeoutMessage) {
+				ensureTimeoutErrorMessage();
+				reportedErrorText = stallTimeoutMessage;
+				settleWith();
+				closeAll();
 				return;
 			}
 			console.error("[turn] agent loop failed:", err);
@@ -358,6 +543,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		},
 		abort() {
 			if (settled) return;
+			clearStallTimers();
 			sawAbort = true;
 			requestCycle?.abort();
 			agent.abort();
