@@ -24,6 +24,7 @@
  * leaked server holds its port against the next run (learned the hard
  * way, same day).
  */
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { probeEnv, verifyDemoRuntime } from "./smoke-demo-runtime.mjs";
 import { verifyProviderRuntime } from "./smoke-provider-runtime.mjs";
@@ -46,7 +47,7 @@ const ELECTRON_MODE = process.argv.includes("--electron");
 const RUNTIME = ELECTRON_MODE ? createRequire(import.meta.url)("electron") : process.execPath;
 
 const POLL_MS = 500;
-const BOOT_TIMEOUT_MS = 30_000;
+const BOOT_TIMEOUT_MS = 45_000;
 /** GET-only probes — the routes that exercised today's failure class. */
 const PROBES = ["/api/graph", "/api/models", "/api/settings", "/api/plugins"];
 
@@ -67,17 +68,18 @@ function freePort() {
 	});
 }
 
-/** One GET; resolves the status code (0 = connection refused/failed). */
-function get(url) {
-	return new Promise((resolve) => {
+/** Fetch full HTTP response text + headers for CSP and HTML assertions. */
+function fetchText(url, timeoutMs = 10_000) {
+	return new Promise((resolve, reject) => {
 		const req = http.get(url, (res) => {
-			res.resume();
-			resolve(res.statusCode ?? 0);
+			let body = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk) => { body += chunk; });
+			res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
 		});
-		req.on("error", () => resolve(0));
-		req.setTimeout(5000, () => {
-			req.destroy();
-			resolve(0);
+		req.on("error", reject);
+		req.setTimeout(timeoutMs, () => {
+			req.destroy(new Error(`timeout fetching ${url}`));
 		});
 	});
 }
@@ -175,22 +177,84 @@ registerHooks({resolve(specifier,context,next){ const result=next(specifier,cont
 
 	let failed = null;
 	try {
-		// 1) Boot: poll GET / until 200 (or timeout / early exit).
-		let boot = 0;
+		// 1) Boot & enforcing CSP: GET / must carry enforcing CSP and attach the nonce to every <script>.
+		let boot = { status: 0, headers: {}, body: "" };
+		let lastBootError = "";
 		const deadline = Date.now() + BOOT_TIMEOUT_MS;
 		while (Date.now() < deadline) {
 			if (exited) throw new Error(`server exited before answering on ${url}`);
-			boot = await get(url);
-			if (boot === 200) break;
+			try {
+				boot = await fetchText(url, 15_000);
+				if (boot.status === 200) break;
+				lastBootError = `HTTP ${boot.status}`;
+			} catch (err) {
+				lastBootError = err instanceof Error ? err.message : String(err);
+			}
 			await new Promise((r) => setTimeout(r, POLL_MS));
 		}
-		if (boot !== 200) throw new Error(`server never answered 200 on ${url} (last status: ${boot})`);
-		console.log(`[smoke-server] boot ok: GET / → 200 (${url})`);
+		if (boot.status !== 200) throw new Error(`server never answered 200 on ${url} (last status: ${boot.status}${lastBootError ? `, ${lastBootError}` : ""})`);
+		const csp = boot.headers["content-security-policy"];
+		assert.ok(typeof csp === "string" && csp.length > 0, "GET / must send enforcing Content-Security-Policy");
+		assert.equal(boot.headers["content-security-policy-report-only"], undefined, "GET / must not send Report-Only CSP");
+		const nonceMatch = csp.match(/script-src[^;]*'nonce-([^']+)'/);
+		assert.ok(nonceMatch, `expected script-src nonce in CSP header: ${csp}`);
+		const nonce = nonceMatch[1];
+		const scriptTags = [...boot.body.matchAll(/<script\b([^>]*)>/gi)];
+		assert.ok(scriptTags.length > 0, "GET / must render at least one <script> tag");
+		for (const [, attrs] of scriptTags) {
+			assert.ok(
+				attrs.includes(`nonce="${nonce}"`) || attrs.includes(`nonce='${nonce}'`),
+				`every rendered <script> must carry request nonce ${nonce}: <script${attrs}>`,
+			);
+		}
+		console.log(`[smoke-server] boot ok: GET / → 200 with enforcing CSP (${scriptTags.length} nonced scripts, ${url})`);
+
+		// 1b) Standalone /demos/[chatId]/[messageId] document route: sandbox CSP + bridge, no app nonce.
+		const chatsDir = path.join(dataDir, "chats");
+		fs.mkdirSync(chatsDir, { recursive: true });
+		const demoChatId = "chat_smoke_demo";
+		const demoMsgId = "steer_job_smoke_demo";
+		const now = new Date().toISOString();
+		fs.writeFileSync(path.join(chatsDir, `${demoChatId}.json`), JSON.stringify({
+			version: 2,
+			id: demoChatId,
+			title: "Smoke demo",
+			createdAt: now,
+			updatedAt: now,
+			messages: [{
+				id: demoMsgId,
+				role: "custom",
+				customType: "subagent-steer",
+				content: "Demo ready",
+				display: true,
+				details: {
+					jobId: "job_smoke_demo",
+					kind: "demo",
+					toolCallId: "tc_smoke_demo",
+					result: { title: "Smoke demo", html: "<!doctype html><html><body><p>smoke-demo-ok</p></body></html>", tested: true },
+				},
+				timestamp: Date.now(),
+			}],
+		}), "utf-8");
+		const demoRes = await fetchText(`${url}/demos/${demoChatId}/${demoMsgId}`);
+		assert.equal(demoRes.status, 200, "GET /demos/<chatId>/<messageId> must return 200");
+		const demoCsp = demoRes.headers["content-security-policy"] ?? "";
+		assert.match(demoCsp, /sandbox allow-scripts/);
+		assert.match(demoCsp, /connect-src 'none'/);
+		assert.match(demoCsp, /frame-ancestors 'self'/);
+		assert.match(demoCsp, /https:\/\/cdn\.jsdelivr\.net/);
+		assert.equal(demoRes.headers["content-security-policy-report-only"], undefined);
+		assert.match(demoRes.headers["cache-control"] ?? "", /no-store/);
+		assert.match(demoRes.body, /smoke-demo-ok/);
+		assert.match(demoRes.body, /demo-resize/);
+		const missingDemo = await fetchText(`${url}/demos/missing_chat/nope`);
+		assert.equal(missingDemo.status, 404, "unknown demo route must return 404");
+		console.log(`[smoke-server] GET /demos/${demoChatId}/${demoMsgId} → 200 (sandbox CSP + bridge ok)`);
 
 		// 2) API surface: every probe must be 200.
 		for (const route of PROBES) {
-			const status = await get(url + route);
-			if (status !== 200) throw new Error(`GET ${route} → ${status} (expected 200)`);
+			const res = await fetchText(url + route);
+			if (res.status !== 200) throw new Error(`GET ${route} → ${res.status} (expected 200)`);
 			console.log(`[smoke-server] GET ${route} → 200`);
 		}
 		await verifyCorePlugins({ root: ROOT, standalone, dataDirectory: dataDir, url });

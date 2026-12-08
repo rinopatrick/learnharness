@@ -208,10 +208,15 @@ async function browserProbe(puppeteer) {
 		try {
 			const url = `http://127.0.0.1:${cdn.address().port}/owned.js`;
 			const good = () => runDemoOnPage(page, `<script src="${url}"></script><button id="owned">owned</button>`, {
-				settleMs: 20, probe: '({ origin: location.origin, dependency: window.ownedDependency, button: !!document.querySelector("#owned"), previous: typeof window.previous })',
+				settleMs: 20,
+				extraAllowedOrigins: [new URL(url).origin],
+				probe: '({ origin: location.origin, dependency: window.ownedDependency, button: !!document.querySelector("#owned"), previous: typeof window.previous })',
 			});
 			assert.deepEqual(await good(), { consoleErrors: [], pageErrors: [], failedRequests: [], ok: true,
 				probeResult: { origin: "null", dependency: 42, button: true, previous: "undefined" } });
+			const unapprovedCdn = await runDemoOnPage(page, `<script src="${url}"></script><p>blocked</p>`, { settleMs: 20 });
+			assert.equal(unapprovedCdn.ok, false, "unlisted local/HTTP script origins must be blocked");
+			assert.ok(unapprovedCdn.failedRequests.length > 0, "blocked script load must surface in failedRequests");
 			const broken = await runDemoOnPage(page, '<script>window.previous = 1; console.error("owned console failure"); throw new Error("owned page failure")</script>', { settleMs: 20, probe: '(() => { throw new Error("owned probe failure") })()' });
 			assert.equal(broken.ok, false);
 			assert.ok(broken.consoleErrors.some(value => value.includes("owned console failure")));

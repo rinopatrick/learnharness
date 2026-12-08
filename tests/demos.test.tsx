@@ -45,6 +45,7 @@ import { svgNaturalWidth, VisualCard, VisualOutputCard } from "../components/art
 import { slugFilename } from "../components/artifacts/download.ts";
 import { chartSize } from "../components/session-overlay.tsx";
 import { SubagentSteerCard } from "../components/artifacts/steer-card.tsx";
+import { ChatActionsContext } from "../components/chat.tsx";
 import { DispatchCard } from "../components/artifacts/dispatch-card.tsx";
 import { JobCard, PdfJobCard } from "../components/artifacts/job-card.tsx";
 import { ToolCallCard } from "../components/artifacts/tool-call-card.tsx";
@@ -351,21 +352,44 @@ describe("dispatch card rendering (the tool-call ack box)", () => {
 	});
 });
 
+function withChatActions(node: React.ReactElement, chatId = "chat_demo_fixture") {
+	return (
+		<ChatActionsContext.Provider
+			value={{ chatId, syncFromServer: async () => {}, sendText() {}, openSetup() {} }}
+		>
+			{node}
+		</ChatActionsContext.Provider>
+	);
+}
+
 describe("steer card rendering (the delivered artifact)", () => {
-	it("renders a sandboxed demo iframe (allow-scripts, NO allow-same-origin) with the bridge injected", () => {
+	it("renders a sandboxed demo iframe (allow-scripts, NO allow-same-origin) pointing to the standalone /demos route", () => {
 		const steer = buildSubagentSteer(
 			{ id: "jd", kind: "demo", toolCallId: "cd" },
 			{ title: "Damped oscillator", html: DEMO_HTML, tested: true },
 		);
-		const html = renderToStaticMarkup(<SubagentSteerCard message={projectNative([steer])[0] as never} />);
+		const html = renderToStaticMarkup(withChatActions(<SubagentSteerCard message={projectNative([steer])[0] as never} />));
 		assert.match(html, /sandbox="allow-scripts"/);
+		assert.match(html, /src="\/demos\/chat_demo_fixture\/steer_jd"/);
+		assert.match(html, /referrerpolicy="no-referrer"/i);
 		assert.ok(!html.includes("allow-same-origin"), "never allow-same-origin");
-		assert.match(html, /demo-resize/);
-		assert.match(html, /demo-error/);
+		assert.ok(!html.includes("srcdoc="), "must not inline untrusted HTML via srcDoc");
+		assert.ok(!html.includes("demo-resize"), "bridge script lives on the standalone demo route");
 		assert.match(html, /Damped oscillator/);
 		assert.match(html, /interactive demo/i);
 		// the model-facing protocol text never renders for the learner
 		assert.ok(!html.includes("do NOT wait"), "no protocol glue in the bubble");
+	});
+
+	it("renders an explicit unavailable fallback (never srcDoc) when a demo card renders outside ChatActionsContext", () => {
+		const steer = buildSubagentSteer(
+			{ id: "jd_no_ctx", kind: "demo", toolCallId: "cd_no_ctx" },
+			{ title: "Detached", html: DEMO_HTML, tested: true },
+		);
+		const html = renderToStaticMarkup(<SubagentSteerCard message={projectNative([steer])[0] as never} />);
+		assert.match(html, /data-testid="demo-unavailable"/);
+		assert.ok(!html.includes("<iframe"), "no iframe without session context");
+		assert.ok(!html.includes("srcdoc="), "never fall back to srcDoc");
 	});
 
 	it("renders the demo failure note with no iframe when the build FAILED", () => {
@@ -493,7 +517,7 @@ describe("artifact chrome — scrollbar, invert toggles, downloads (release poli
 			{ id: "jd3", kind: "demo", toolCallId: "cd3" },
 			{ title: "Wave interference", html: DEMO_HTML, tested: true },
 		);
-		const html = renderToStaticMarkup(<SubagentSteerCard message={projectNative([steer])[0] as never} />);
+		const html = renderToStaticMarkup(withChatActions(<SubagentSteerCard message={projectNative([steer])[0] as never} />));
 		assert.match(html, /scrolling="no"/, "no internal scrollbar — the wheel chains to the session");
 		assert.match(html, /toggle-invert-demo-brightness/, "the invert switch (house Toggle)");
 		assert.match(html, /data-testid="demo-download"/);

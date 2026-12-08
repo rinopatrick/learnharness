@@ -6,6 +6,7 @@ import type { PiEngine } from "../models.ts";
 import { runSubagent } from "./pi-run.ts";
 import type { DemoResult } from "../../core/contracts.ts";
 import { getHeadless, type DemoRunResult, type HeadlessApi } from "./headless.ts";
+import { DEMO_CDN_ORIGINS } from "../../../lib/demo-sandbox.ts";
 import { healToolRecord } from "../tools/heal.ts";
 
 /**
@@ -50,10 +51,13 @@ const INSTRUCTIONS = `You are a demo builder — a specialist sub-agent inside a
 receive a brief for ONE interactive teaching instrument and deliver a single self-contained HTML document
 that runs it. You never see the lesson; the brief is everything you know.
 
-Runtime contract (the document runs in a sandboxed iframe, sandbox="allow-scripts", opaque origin):
-- Single file. Vanilla JS + Canvas 2D or SVG. CDN imports (e.g. a plotting or math library) are allowed
-  when they genuinely help — but prefer dependency-free; you own the failure if a CDN import fails.
-- NO localStorage, sessionStorage, or document.cookie — the sandbox makes them throw.
+Runtime contract (the document runs in a sandboxed iframe served from an isolated route, sandbox="allow-scripts", opaque origin):
+- Single file. Vanilla JS + Canvas 2D or SVG. Prefer dependency-free code. If a third-party library genuinely
+  helps, ONLY these HTTPS CDN origins are permitted by the runtime CSP:
+  ${DEMO_CDN_ORIGINS.join(", ")}.
+  You own the failure if a CDN import fails.
+- NO network requests from script execution (connect-src 'none': fetch, XMLHttpRequest, WebSocket, and
+  EventSource are all blocked) and NO localStorage, sessionStorage, or document.cookie (sandbox opaque origin).
 - The parent sizes the iframe to the document height automatically; just build normal flowing layout.
   Make the demo fill the width and size its own height sensibly.
 

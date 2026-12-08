@@ -13,8 +13,8 @@
    - Pure allowlist SVG sanitization for plugin icon HTML sinks (`lib/sanitize-plugin-svg.ts`, wired into `components/plugin-chrome.tsx` and `components/plugin-ui-host.tsx`).
    - Expanded `SENSITIVE_HOME_PATHS` denylist for learner file tools (`src/agent/tools/fs-shared.ts`).
    - Console-only `Content-Security-Policy-Report-Only` with per-request nonce in `proxy.ts`.
-2. **Wave 2 (follow-up ticket):**
-   - Move the interactive demo iframe (`components/artifacts/demo-card.tsx`) off `srcDoc` to a standalone document route outside `/api`, validate Electron 44 runtime behavior (`AudioWorklet` under `'strict-dynamic'`, dev `ws:`, `frame-src`), and promote CSP from Report-Only to enforcing.
+2. **Wave 2 (shipped via [#33](https://github.com/rinopatrick/learnharness/issues/33)):**
+   - Moved the interactive demo iframe (`components/artifacts/demo-card.tsx`) off `srcDoc` to a standalone document route (`/demos/[chatId]/[messageId]`, outside `/api`) with `sandbox allow-scripts` CSP, curated 4-CDN allowlist, and `connect-src 'none'`; validated Electron 44 runtime behaviors (`AudioWorklet`, dynamic `/plugin-loader.js` imports, `rich-code-blocks` TeX worker WASM under `'strict-dynamic'`, and `drawing-pad` `data:` fonts requiring `font-src 'self' data:`); promoted `proxy.ts` to enforcing `Content-Security-Policy`; and added a second nonce-free Electron `onHeadersReceived` CSP layer (`electron/csp-headers.cjs`).
 3. **Deferred (tracked follow-up ticket):**
    - Encrypting API keys (`auth.json`) and subscription tokens at rest, pending upstream direction on `#141` / `#641`.
 
@@ -40,15 +40,17 @@
    - Preserve upstream UX (`Absence means OFF`): when `fileAccess` is unset in `settings.json`, read-only learner file tools (`ls`, `find`, `grep`, `read`) may browse home outside `SENSITIVE_HOME_PATHS`, `.env*`, and LearnHarness credential files.
    - Learners who want strict folder boundaries opt in via `Settings → Agent → Tools → File access`.
 
-5. **Content-Security-Policy (`#11`) — staged Report-Only first, console-only**
-   - In `proxy.ts`, cover non-`/api`, non-static, non-prefetch page routes and generate a fresh cryptographic base64 nonce per request, setting `x-nonce` and `Content-Security-Policy-Report-Only` (while stripping any client-supplied `content-security-policy` request header so Next 16 always uses the generated Report-Only nonce).
-   - Policy:
-     `default-src 'self'; script-src 'nonce-{N}' 'strict-dynamic' 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://api.deepgram.com; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+5. **Content-Security-Policy (`#11`, `#33`) — Wave 1 Report-Only -> Wave 2 enforcing + standalone `/demos` route**
+   - In `proxy.ts`, cover non-`/api`, non-`/demos`, non-static, non-prefetch page routes and generate a fresh cryptographic base64 nonce per request, setting `x-nonce` and enforcing `Content-Security-Policy` (while stripping any client-supplied `content-security-policy-report-only` header).
+   - App policy (`buildAppCsp`):
+     `default-src 'self'; script-src 'nonce-{N}' 'strict-dynamic' 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' wss://api.deepgram.com; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
      (adding `'unsafe-eval'` to `script-src` and `ws:` to `connect-src` only when `NODE_ENV === "development"`).
+   - Keep `font-src 'self' data:` (empirical Electron 44.9.3 validation showed `drawing-pad` loads embedded `data:font/...` URLs via `new FontFace()`, whereas `AudioWorklet` `/worklets/pcm-capture.js`, `/plugin-loader.js` + `import()`, and `rich-code-blocks` TeX worker WASM all work cleanly under `'strict-dynamic'` without `'wasm-unsafe-eval'`).
    - Keep `style-src 'self' 'unsafe-inline'` with **no** style nonce (a nonce disables `'unsafe-inline'` and breaks theme variables, KaTeX, Temml, Pele, and `RemoveScroll` runtime styles).
-   - Omit `upgrade-insecure-requests` (local loopback HTTP) and omit `report-uri` (console/`securitypolicyviolation`-only, avoiding an unauthenticated POST endpoint outside `/api`).
-   - Keep `/api` desktop-capability and browser-only origin checks unchanged, and keep `/api/plugins/<id>/documents/markdown` excluded from the proxy matcher so large multipart uploads are never body-cloned/truncated.
-   - Enforcing CSP waits for Wave 2 (moving demo `srcDoc` iframes to their own sandboxed route outside `/api`).
+   - Omit `upgrade-insecure-requests` (local loopback HTTP) and omit `report-uri`.
+   - Keep `/api` desktop-capability and browser-only origin checks unchanged, keep `/api/plugins/<id>/documents/markdown` excluded from the proxy matcher so large multipart uploads are never body-cloned/truncated, and exclude `/demos` from the page CSP matcher so the demo route owns its sandbox policy.
+   - Serve demos from `/demos/[chatId]/[messageId]` (`app/demos/[chatId]/[messageId]/route.ts`, shared contract in `lib/demo-sandbox.ts`) with `browserHostAllowed` Host checking, strict `kind === "demo"` lookup, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://esm.sh; style-src 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://esm.sh; img-src data: blob: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://esm.sh; font-src data: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://esm.sh; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`. Headless demo verification (`src/agent/subagents/headless.ts`) and `demo-builder` instructions enforce the exact same curated CDN allowlist and `connect-src 'none'`.
+   - Layer an additional nonce-free Electron `session.webRequest.onHeadersReceived` policy (`electron/csp-headers.cjs`, `electron/main.cjs`) onto `mainFrame` app-origin responses outside `/api` and `/demos` (`object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src 'self' wss://api.deepgram.com` + `ws:` in dev) without overwriting Next's nonce header.
 
 6. **Key & subscription token encryption at rest (`#12`) — deferred; honest local-file threat model**
    - Keep upstream's plaintext JSON storage (`auth.json` including `LH_CUSTOM_STT_AUTH`, `chatgpt-credentials.json`, `github-copilot-credentials.json`, `xai-credentials.json`) for now rather than adopting a fork-specific `safeStorage` + IPC lease protocol before upstream resolves `#141` / `#641`. This preserves storage compatibility and hand-editable `auth.json`.

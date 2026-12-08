@@ -1,22 +1,23 @@
 "use client";
 
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { DownloadIcon } from "lucide-react";
 import { Toggle } from "@/components/settings/controls";
 import { InvertDiscIcon } from "@/components/artifacts/invert-disc";
 import { ChatActionsContext } from "@/components/chat";
 import { downloadFile, slugFilename } from "@/components/artifacts/download";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
+import { buildDemoDocument, buildDemoRoutePath, DEMO_BRIDGE_SCRIPT } from "@/lib/demo-sandbox";
 import type { ArtifactPartProps, DemoResult } from "@/src/core";
 
 /**
  * Demo artifact card (W6): while the part is input-available, a job activity
  * card (the chat view's jobs feed — the job-card idiom); when output-available, the demo
- * runs in a SANDBOXED iframe (sandbox="allow-scripts", no allow-same-origin →
- * no access to app storage/cookies/DOM).
+ * runs in a SANDBOXED standalone document iframe (/demos/<chatId>/<messageId>,
+ * sandbox="allow-scripts", no allow-same-origin → no access to app storage/cookies/DOM).
  *
- * The bridge script (contracts.ts "Demo iframe bridge") is auto-injected into
- * every demo by buildDemoSrcDoc — never the model's job: ResizeObserver →
+ * The bridge script (contracts.ts "Demo iframe bridge", defined in lib/demo-sandbox.ts)
+ * is auto-injected into every served demo document — never the model's job: ResizeObserver →
  * postMessage {type:"demo-resize",height} (parent sizes the iframe) and
  * window.onerror → {type:"demo-error",message} (error chip on the card, with
  * a "Send to teacher" button that feeds the error back into the lesson — the
@@ -26,31 +27,9 @@ import type { ArtifactPartProps, DemoResult } from "@/src/core";
  * tests cover it without a DOM.
  */
 
-// ─── bridge injection + message handling (pure, testable) ───────────────────
+// ─── bridge exports + message handling (pure, testable) ──────────────────────
 
-export const DEMO_BRIDGE_SCRIPT = `<script>(function(){
-var send=function(m){try{parent.postMessage(m,"*")}catch(e){}};
-var post=function(){
-var b=document.body;
-if(!b){send({type:"demo-resize",height:document.documentElement.scrollHeight});return}
-var h=Math.max(b.scrollHeight,b.getBoundingClientRect().height);
-var cs=getComputedStyle(b);
-h+=(parseFloat(cs.marginTop)||0)+(parseFloat(cs.marginBottom)||0);
-send({type:"demo-resize",height:Math.ceil(h)})
-};
-if(typeof ResizeObserver!=="undefined"){new ResizeObserver(post).observe(document.documentElement)}
-window.addEventListener("resize",post);
-window.addEventListener("load",post);
-window.addEventListener("error",function(e){send({type:"demo-error",message:e.message||String(e)})});
-setTimeout(post,50);
-setTimeout(post,400);
-})();</script>`;
-
-/** Inject the bridge before </body> (or at the end of a body-less document). */
-export function buildDemoSrcDoc(html: string): string {
-	if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${DEMO_BRIDGE_SCRIPT}</body>`);
-	return `${html}${DEMO_BRIDGE_SCRIPT}`;
-}
+export { DEMO_BRIDGE_SCRIPT, buildDemoDocument, buildDemoDocument as buildDemoSrcDoc };
 
 export interface DemoBridgeState {
 	height: number | null;
@@ -156,7 +135,7 @@ function DemoFrame({
 			body: JSON.stringify({ input: { messageId, inverted: next } }),
 		}).catch(() => {});
 	};
-	const srcDoc = useMemo(() => buildDemoSrcDoc(html), [html]);
+	const demoSrc = actions?.chatId && messageId ? buildDemoRoutePath(actions.chatId, messageId) : null;
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
@@ -208,30 +187,41 @@ function DemoFrame({
 					onSend={actions ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
 				/>
 			)}
-			<iframe
-				ref={iframeRef}
-				title={title}
-				// allow-scripts ONLY — no allow-same-origin: the demo can run code
-				// but never touch the app's storage, cookies, or DOM.
-				sandbox="allow-scripts"
-				srcDoc={srcDoc}
-				// scrolling OFF (owner, 2026-10-07): the bridge auto-sizes the
-				// iframe to its content, so an internal scrollbar can only appear
-				// before the first resize lands — and a scrollable iframe TRAPS
-				// the wheel (session scrolling stalls over the demo). With
-				// scrolling disabled the wheel chains straight to the session.
-				scrolling="no"
-				className="mt-2 w-full rounded-lg border bg-white"
-				// content-box: the bridge reports the CONTENT height — with the
-				// preflight's border-box the 2px border would eat into it and clip
-				// the bottom of the demo (smoke finding, 2026-10-07).
-				style={{
-					height: state.height ?? 360,
-					boxSizing: "content-box",
-					filter: inverted ? "invert(1) hue-rotate(180deg)" : undefined,
-				}}
-				data-testid="demo-iframe"
-			/>
+			{demoSrc ? (
+				<iframe
+					ref={iframeRef}
+					title={title}
+					// allow-scripts ONLY — no allow-same-origin: the demo can run code
+					// from its own standalone /demos document route, never touch app
+					// storage, cookies, or DOM.
+					sandbox="allow-scripts"
+					src={demoSrc}
+					referrerPolicy="no-referrer"
+					// scrolling OFF (owner, 2026-10-07): the bridge auto-sizes the
+					// iframe to its content, so an internal scrollbar can only appear
+					// before the first resize lands — and a scrollable iframe TRAPS
+					// the wheel (session scrolling stalls over the demo). With
+					// scrolling disabled the wheel chains straight to the session.
+					scrolling="no"
+					className="mt-2 w-full rounded-lg border bg-white"
+					// content-box: the bridge reports the CONTENT height — with the
+					// preflight's border-box the 2px border would eat into it and clip
+					// the bottom of the demo (smoke finding, 2026-10-07).
+					style={{
+						height: state.height ?? 360,
+						boxSizing: "content-box",
+						filter: inverted ? "invert(1) hue-rotate(180deg)" : undefined,
+					}}
+					data-testid="demo-iframe"
+				/>
+			) : (
+				<div
+					className="mt-2 rounded-lg border bg-muted/40 p-4 text-sm text-muted-foreground"
+					data-testid="demo-unavailable"
+				>
+					Demo preview is only available inside a chat session.
+				</div>
+			)}
 		</div>
 	);
 }
