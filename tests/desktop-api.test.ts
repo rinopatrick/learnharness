@@ -9,6 +9,7 @@ import { proxy, config } from "../proxy.ts";
 import { browserServiceSpawnEnv } from "../src/agent/subagents/headless.ts";
 const require = createRequire(import.meta.url);
 const { desktopAPIHeaders, HEADER } = require("../electron/desktop-api.cjs");
+const { buildElectronFallbackCsp, electronCspHeaders } = require("../electron/csp-headers.cjs");
 const { trustedSender, chatGPTControl } = require("../electron/chatgpt-ipc.cjs");
 const secret = "a".repeat(64);
 const origin = "http://127.0.0.1:12345";
@@ -28,6 +29,7 @@ test("desktop capability injects only trusted app mainframe exact-origin API req
 		{ url: "https://thirdparty.invalid/api/settings" },
 		{ url: "http://127.0.0.1:12346/api/settings" },
 		{ url: `${origin}/chat/new` },
+		{ url: `${origin}/demos/chat_1/steer_1` },
 		{ frame: { url: `${origin}/chat/new` } }, // forged frame identity
 		{ frame: { url: "about:srcdoc", parent: mainFrame } },
 		{ frame: null },
@@ -53,7 +55,7 @@ test("all methods fail closed for desktop missing/wrong secret; API-only matcher
 	}
 	assert(desktopAPIAuthorized(new Headers({ [HEADER]: secret }), { LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret }));
 	for (const pathname of ["/api/events", "/api/chat", "/api/settings/models", "/api/chats/scratch/markdown"]) assert(unstable_doesProxyMatch({ config, nextConfig: {}, url: origin + pathname }));
-	assert(unstable_doesProxyMatch({ config, nextConfig: {}, url: origin + "/chat/new" }), "page routes match proxy for Report-Only CSP");
+	assert(unstable_doesProxyMatch({ config, nextConfig: {}, url: origin + "/chat/new" }), "page routes match proxy for enforcing CSP");
 	const originalMarker = process.env.LH_DESKTOP_SERVER;
 	const originalSecret = process.env.LH_DESKTOP_API_SECRET;
 	try {
@@ -66,7 +68,8 @@ test("all methods fail closed for desktop missing/wrong secret; API-only matcher
 		const page = proxy(new NextRequest(origin + "/chat/new"));
 		assert.equal(page.status, 200);
 		assert.equal(page.headers.get("x-middleware-next"), "1");
-		assert.ok(page.headers.get("Content-Security-Policy-Report-Only"));
+		assert.ok(page.headers.get("Content-Security-Policy"));
+		assert.equal(page.headers.get("Content-Security-Policy-Report-Only"), null);
 	} finally {
 		if (originalMarker === undefined) delete process.env.LH_DESKTOP_SERVER; else process.env.LH_DESKTOP_SERVER = originalMarker;
 		if (originalSecret === undefined) delete process.env.LH_DESKTOP_API_SECRET; else process.env.LH_DESKTOP_API_SECRET = originalSecret;
@@ -95,4 +98,39 @@ test("renderer controls have no lease or general token bridge, and require the t
 	mainFrame.url = "https://thirdparty.invalid/";
 	assert(!trustedSender({ sender: contents, senderFrame: mainFrame }, origin, BrowserWindow));
 	assert.equal(browserServiceSpawnEnv({ LH_DESKTOP_API_SECRET: secret, LH_DESKTOP_SERVER: "1" }).LH_DESKTOP_API_SECRET, undefined);
+});
+
+test("electron onHeadersReceived appends a nonce-free second CSP layer on app mainFrame responses only", () => {
+	const appCsp = "default-src 'self'; script-src 'nonce-abc' 'strict-dynamic' 'self'";
+	const original = { "content-security-policy": [appCsp], "X-Custom": ["1"] };
+	const updated = electronCspHeaders(
+		{ url: `${origin}/chat/new`, resourceType: "mainFrame", responseHeaders: original },
+		origin,
+		{ isDev: false },
+	);
+	assert.deepEqual(original["content-security-policy"], [appCsp], "must not mutate original headers");
+	assert.deepEqual(updated["content-security-policy"], [appCsp, buildElectronFallbackCsp(false)]);
+	assert.match(buildElectronFallbackCsp(false), /frame-ancestors 'none'/);
+	assert.equal(buildElectronFallbackCsp(false).includes(" ws:"), false);
+	assert.match(buildElectronFallbackCsp(true), / ws:/);
+
+	// When a mainFrame response lacks a header, Electron creates Content-Security-Policy.
+	const missingHeader = electronCspHeaders(
+		{ url: `${origin}/`, resourceType: "mainFrame", responseHeaders: {} },
+		origin,
+		{ isDev: true },
+	);
+	assert.deepEqual(missingHeader["Content-Security-Policy"], [buildElectronFallbackCsp(true)]);
+
+	// Skip /demos, /api, subframes, and foreign origins so their own policies remain intact.
+	const demoHeaders = { "Content-Security-Policy": ["sandbox allow-scripts; frame-ancestors 'self'"] };
+	for (const ignored of [
+		{ url: `${origin}/demos/c1/m1`, resourceType: "subFrame", responseHeaders: demoHeaders },
+		{ url: `${origin}/demos/c1/m1`, resourceType: "mainFrame", responseHeaders: demoHeaders },
+		{ url: `${origin}/demos`, resourceType: "mainFrame", responseHeaders: demoHeaders },
+		{ url: `${origin}/api/events`, resourceType: "xhr", responseHeaders: {} },
+		{ url: "http://127.0.0.1:9999/chat/new", resourceType: "mainFrame", responseHeaders: {} },
+	]) {
+		assert.deepEqual(electronCspHeaders(ignored, origin, { isDev: false }), ignored.responseHeaders);
+	}
 });

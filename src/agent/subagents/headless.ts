@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PDFPageProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { pdfWasmDir, standardFontsDir } from "./pdf-ops";
+import { isDemoRequestAllowed } from "../../../lib/demo-sandbox";
 import { svgImageSource } from "../../../lib/svg-image-source";
 
 /**
@@ -39,6 +40,8 @@ export interface RunDemoOptions {
 	/** Optional JS expression evaluated in the page after settling; its value
 	 * is returned to the builder so it can assert on internal state. */
 	probe?: string;
+	/** Internal smoke-test seam for local mock CDN servers; never expose as a tool parameter. */
+	extraAllowedOrigins?: readonly string[];
 }
 
 export interface RenderSvgOptions {
@@ -311,18 +314,17 @@ async function withBrowserPage<T>(fn: (page: import("puppeteer-core").Page) => P
 // Demo HTML is model output, so it is untrusted.
 // They load in memory on about:blank, which gives the document an opaque
 // origin like the learner's sandboxed iframe. A file:// document could read
-// any local file. As a second layer, requests for any other scheme (file:
-// included) are aborted while the page is loaded.
-
-const ISOLATED_PAGE_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
+// any local file. Request interception mirrors the standalone demo route CSP:
+// only curated HTTPS CDNs (and data:/blob:/about:) are permitted, while
+// fetch/XHR/WebSocket/EventSource and arbitrary hosts/schemes are aborted.
 
 /** Request filter for isolated pages (pure; exported for tests). */
-export function isIsolatedPageRequestAllowed(url: string): boolean {
-	try {
-		return ISOLATED_PAGE_SCHEMES.has(new URL(url).protocol);
-	} catch {
-		return false;
-	}
+export function isIsolatedPageRequestAllowed(
+	url: string,
+	resourceType?: string,
+	extraAllowedOrigins?: readonly string[],
+): boolean {
+	return isDemoRequestAllowed(url, resourceType, extraAllowedOrigins);
 }
 
 type IsolatedPage = Pick<
@@ -335,9 +337,18 @@ class IsolatedPageCleanupError extends Error {}
 /** Load untrusted markup in memory with the request filter on. Cleanup first
  * retires the document under that same guard, then disables interception.
  * If retirement fails, leave the guard installed and discard the helper. */
-export async function loadIsolatedPage(page: IsolatedPage, html: string): Promise<() => Promise<void>> {
+export async function loadIsolatedPage(
+	page: IsolatedPage,
+	html: string,
+	opts?: { extraAllowedOrigins?: readonly string[] },
+): Promise<() => Promise<void>> {
 	const onRequest = (request: import("puppeteer-core").HTTPRequest) => {
-		const decision = isIsolatedPageRequestAllowed(request.url()) ? request.continue() : request.abort("accessdenied");
+		const resourceType = typeof (request as { resourceType?: unknown }).resourceType === "function"
+			? request.resourceType()
+			: undefined;
+		const decision = isIsolatedPageRequestAllowed(request.url(), resourceType, opts?.extraAllowedOrigins)
+			? request.continue()
+			: request.abort("accessdenied");
 		void decision.catch(() => {});
 	};
 	let retirement: Promise<void> | undefined;
@@ -390,7 +401,7 @@ export async function runDemoOnPage(page: import("puppeteer-core").Page, html: s
 	try {
 		let cleanup: (() => Promise<void>) | undefined;
 		try {
-			cleanup = await loadIsolatedPage(page, html);
+			cleanup = await loadIsolatedPage(page, html, { extraAllowedOrigins: opts.extraAllowedOrigins });
 			await new Promise((resolve) => setTimeout(resolve, settleMs));
 			if (opts.probe) {
 				try {

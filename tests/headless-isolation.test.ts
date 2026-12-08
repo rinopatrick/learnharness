@@ -41,10 +41,11 @@ function fakePage(opts: { url?: string; setContentError?: Error; resetError?: Er
 		},
 	};
 	/** Send one request through every registered handler; returns what they decided. */
-	const request = (url: string) => {
+	const request = (url: string, resourceType?: string) => {
 		const decisions: string[] = [];
 		const req = {
 			url: () => url,
+			resourceType: () => resourceType ?? "script",
 			continue: async () => void decisions.push("continue"),
 			abort: async (reason: string) => void decisions.push(`abort ${reason}`),
 		};
@@ -55,20 +56,37 @@ function fakePage(opts: { url?: string; setContentError?: Error; resetError?: Er
 }
 
 describe("isolated page request filter", () => {
-	it("allows web, data, blob and about URLs", () => {
+	it("allows curated HTTPS CDN origins plus data, blob, and about URLs for non-connect resource types", () => {
 		for (const url of [
 			"https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js",
-			"http://example.com/x.js",
+			"https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js",
+			"https://unpkg.com/preact/dist/preact.mjs",
+			"https://esm.sh/katex@0.16.9",
 			"data:image/png;base64,AAAA",
 			"blob:null/1b4e28ba-2fa1-11d2-883f-0016d3cca427",
 			"about:blank",
 		]) {
-			assert.equal(isIsolatedPageRequestAllowed(url), true, url);
+			assert.equal(isIsolatedPageRequestAllowed(url, "script"), true, url);
 		}
 	});
 
-	it("rejects file and browser-internal URLs, whatever their case", () => {
+	it("blocks fetch/XHR/WebSocket/EventSource (connect-src 'none') even to curated CDN origins", () => {
+		for (const resourceType of ["fetch", "xhr", "websocket", "eventsource", "Fetch"]) {
+			assert.equal(
+				isIsolatedPageRequestAllowed("https://cdn.jsdelivr.net/npm/d3@7/package.json", resourceType),
+				false,
+				resourceType,
+			);
+		}
+	});
+
+	it("rejects unapproved HTTP/HTTPS hosts, embedded credentials, file, and browser-internal URLs", () => {
 		for (const url of [
+			"http://example.com/x.js",
+			"https://evil.example/payload.js",
+			"https://cdn.jsdelivr.net.evil.example/d3.js",
+			"https://user:pass@cdn.jsdelivr.net/npm/d3@7",
+			"http://127.0.0.1:3000/api/settings",
 			"file:///etc/passwd",
 			"FILE:///Users/someone/.ssh/id_ed25519",
 			"file://localhost/C:/Users/someone/auth.json",
@@ -77,19 +95,31 @@ describe("isolated page request filter", () => {
 			"chrome-extension://abc/x.js",
 			"not a url",
 		]) {
-			assert.equal(isIsolatedPageRequestAllowed(url), false, url);
+			assert.equal(isIsolatedPageRequestAllowed(url, "script"), false, url);
 		}
+		assert.equal(
+			isIsolatedPageRequestAllowed("http://127.0.0.1:4567/owned.js", "script", ["http://127.0.0.1:4567"]),
+			true,
+			"internal smoke seam explicitly allows its local mock CDN",
+		);
+		assert.equal(
+			isIsolatedPageRequestAllowed("http://127.0.0.1:4567/api/data", "fetch", ["http://127.0.0.1:4567"]),
+			false,
+			"connect resource types stay blocked even on extraAllowedOrigins",
+		);
 	});
 });
 
 describe("loadIsolatedPage", () => {
-	it("writes the markup into about:blank with the filter on, never navigating to a file", async () => {
+	it("writes the markup into about:blank with curated CDN + connect filtering, never navigating to a file", async () => {
 		const fake = fakePage();
 		const cleanup = await loadIsolatedPage(fake.page, "<p>demo</p>");
 		assert.deepEqual(fake.calls, ["on request", "interception true", "setContent <p>demo</p> load"]);
 		assert.ok(!fake.calls.some((call) => call.includes("file:")));
-		assert.deepEqual(fake.request("https://cdn.example/lib.js"), ["continue"]);
-		assert.deepEqual(fake.request("file:///etc/passwd"), ["abort accessdenied"]);
+		assert.deepEqual(fake.request("https://cdn.jsdelivr.net/npm/d3@7", "script"), ["continue"]);
+		assert.deepEqual(fake.request("https://cdn.jsdelivr.net/npm/d3@7", "fetch"), ["abort accessdenied"]);
+		assert.deepEqual(fake.request("https://cdn.example/lib.js", "script"), ["abort accessdenied"]);
+		assert.deepEqual(fake.request("file:///etc/passwd", "xhr"), ["abort accessdenied"]);
 		await cleanup();
 	});
 
