@@ -24,19 +24,61 @@ import { GRAPH_FORMAT_FILE } from "../../config.ts";
 import { CURRENT_GRAPH_FORMAT_VERSION } from "../core/contracts/graph.ts";
 import { writeFileAtomicSync } from "./atomic-write.ts";
 
+interface CachedFormatStamp {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	version: number | null;
+}
+
+interface GlobalWithGraphFormatCache {
+	__lhGraphFormatCaches?: Map<string, CachedFormatStamp>;
+}
+
+function formatCache(): Map<string, CachedFormatStamp> {
+	const g = globalThis as typeof globalThis & GlobalWithGraphFormatCache;
+	return (g.__lhGraphFormatCaches ??= new Map());
+}
+
 function stampedVersion(): number | null {
+	const cache = formatCache();
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(/* turbopackIgnore: true */ GRAPH_FORMAT_FILE);
+	} catch {
+		cache.delete(GRAPH_FORMAT_FILE);
+		return null; // no sidecar — the lazy-v1 pre-stamp world
+	}
+	const cached = cache.get(GRAPH_FORMAT_FILE);
+	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+		return cached.version;
+	}
 	let raw: string;
 	try {
 		raw = fs.readFileSync(GRAPH_FORMAT_FILE, "utf-8");
 	} catch {
+		cache.delete(GRAPH_FORMAT_FILE);
 		return null; // no sidecar — the lazy-v1 pre-stamp world
 	}
+	let version: number | null;
 	try {
 		const parsed = JSON.parse(raw) as { version?: unknown };
-		return typeof parsed.version === "number" && Number.isInteger(parsed.version) ? parsed.version : null;
+		version = typeof parsed.version === "number" && Number.isInteger(parsed.version) ? parsed.version : null;
 	} catch {
-		return null; // corrupt sidecar reads as unstamped (v1), not fatal
+		version = null; // corrupt sidecar reads as unstamped (v1), not fatal
 	}
+	try {
+		const postStat = fs.statSync(/* turbopackIgnore: true */ GRAPH_FORMAT_FILE);
+		cache.set(GRAPH_FORMAT_FILE, {
+			mtimeMs: postStat.mtimeMs,
+			size: postStat.size,
+			ino: postStat.ino,
+			version,
+		});
+	} catch {
+		cache.delete(GRAPH_FORMAT_FILE);
+	}
+	return version;
 }
 
 /** READ-SIDE GUARD: throws when the data dir was written by a NEWER build.
@@ -58,4 +100,16 @@ export function ensureGraphFormat(): void {
 	if (stampedVersion() !== null) return;
 	fs.mkdirSync(path.dirname(GRAPH_FORMAT_FILE), { recursive: true });
 	writeFileAtomicSync(GRAPH_FORMAT_FILE, JSON.stringify({ version: CURRENT_GRAPH_FORMAT_VERSION }, null, "\t") + "\n", { allowInPlaceFallback: true });
+	const cache = formatCache();
+	try {
+		const stat = fs.statSync(/* turbopackIgnore: true */ GRAPH_FORMAT_FILE);
+		cache.set(GRAPH_FORMAT_FILE, {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			ino: stat.ino,
+			version: CURRENT_GRAPH_FORMAT_VERSION,
+		});
+	} catch {
+		cache.delete(GRAPH_FORMAT_FILE);
+	}
 }

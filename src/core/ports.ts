@@ -160,6 +160,12 @@ export interface GraphStore {
 		coverage?: CoverageEntry[];
 		checkpoints?: SessionCheckpoint[];
 	}): void;
+
+	/** Optional revision token for read-side memoization (core/graph.ts getGraph).
+	 *  Must change whenever nodes or chains change (including same-tick writes,
+	 *  rewrites, deletions, or external edits) and validate graph format.
+	 *  Absent or null skips memoization (e.g. in-memory test fakes). */
+	graphRevision?(): string | number | null;
 }
 
 /** Separate from graph ledgers and source identity, for future shared views. */

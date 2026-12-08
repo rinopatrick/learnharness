@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { LEDGER_FILES, POSITIONS_FILE } from "../../config.ts";
+import { LEDGER_FILES, PATHS, POSITIONS_FILE, SOURCE_ORGANIZATION_FILE } from "../../config.ts";
 import type { GraphSnapshot } from "../core/contracts.ts";
 import type { GraphCostSummary } from "../core/cost-summary.ts";
 import { graphCostSummary } from "../core/cost-summary.ts";
@@ -10,8 +10,55 @@ import {
 	type NodeDeletionStats,
 } from "../core/graph-deletion.ts";
 import { extractionStatuses } from "../agent/subagents/extraction.ts";
+import { chatsCacheRevision, readCachedChatExtractions } from "../store/chats.ts";
+import { graphSnapshotRevision } from "../store/graph.ts";
+import { sourceOrganizationRevision } from "../store/source-organization.ts";
 import { stores } from "./stores.ts";
-import { callCost } from "./pricing.ts";
+import { createCallPricer } from "./pricing.ts";
+
+interface CachedGraphView {
+	rev: string;
+	snapshot: GraphSnapshot;
+}
+
+interface GlobalWithGraphViewCache {
+	__lhGraphViewCaches?: Map<string, CachedGraphView>;
+}
+
+function graphViewCaches(): Map<string, CachedGraphView> {
+	const g = globalThis as typeof globalThis & GlobalWithGraphViewCache;
+	return (g.__lhGraphViewCaches ??= new Map());
+}
+
+function freezeReadOnlyDictionaries(snap: GraphSnapshot): GraphSnapshot {
+	for (const arr of Object.values(snap.nodeSessions)) {
+		Object.freeze(arr);
+	}
+	Object.freeze(snap.nodeSessions);
+	if (snap.positions) {
+		for (const pos of Object.values(snap.positions)) {
+			Object.freeze(pos);
+		}
+		Object.freeze(snap.positions);
+	}
+	return snap;
+}
+
+function copyCachedGraphView(snap: GraphSnapshot): GraphSnapshot {
+	return {
+		nodes: [...snap.nodes],
+		propositions: [...snap.propositions],
+		edges: [...snap.edges],
+		logicalEdges: [...snap.logicalEdges],
+		impLinks: [...snap.impLinks],
+		chains: [...snap.chains],
+		sessions: { ...snap.sessions },
+		fileSources: { ...snap.fileSources },
+		nodeSessions: snap.nodeSessions,
+		clusters: snap.clusters.map((cluster) => ({ ...cluster, members: [...cluster.members] })),
+		...(snap.positions ? { positions: snap.positions } : {}),
+	};
+}
 
 /**
  * Server-side graph entry for the home view (GET /api/graph). A PURE READ:
@@ -20,9 +67,18 @@ import { callCost } from "./pricing.ts";
  * reflects whatever the pipeline has merged so far.
  */
 export function graphView(): GraphSnapshot {
+	const rev = `${graphSnapshotRevision()}#${chatsCacheRevision()}#${sourceOrganizationRevision()}`;
+	const cacheKey = `${PATHS.graph}|${PATHS.chats}|${SOURCE_ORGANIZATION_FILE}`;
+	const caches = graphViewCaches();
+	const cached = caches.get(cacheKey);
+	if (cached && cached.rev === rev) {
+		return copyCachedGraphView(cached.snapshot);
+	}
 	const organization = stores.sourceOrganizationStore.read();
 	const names = Object.fromEntries(Object.entries(organization.placements).flatMap(([id, p]) => p.name === undefined ? [] : [[id, p.name]]));
-	return graphSnapshot(stores, names);
+	const snap = freezeReadOnlyDictionaries(graphSnapshot(stores, names));
+	caches.set(cacheKey, { rev, snapshot: snap });
+	return copyCachedGraphView(snap);
 }
 
 /** The graph view's cost surface (GET /api/graph/costs — the 2026-09 cost
@@ -32,19 +88,12 @@ export function graphView(): GraphSnapshot {
  *  dollars are inferred by the pure core fold (core/cost-summary.ts +
  *  prices.ts) — nothing here stores or caches money. */
 export function graphCosts(): GraphCostSummary {
-	const chats = stores.chatStore
-		.listChats()
-		.flatMap((summary) => {
-			const record = stores.chatStore.getChat(summary.id);
-			return record?.extractions?.length
-				? [{ title: record.title ?? summary.id, extractions: record.extractions }]
-				: [];
-		});
+	const chats = readCachedChatExtractions();
 	const sources = stores.graphStore
 		.readSources()
 		.filter((s) => s.extractions?.length)
 		.map((s) => ({ filePath: s.filePath, extractions: s.extractions! }));
-	return graphCostSummary({ chats, sources }, callCost);
+	return graphCostSummary({ chats, sources }, createCallPricer());
 }
 
 /** The graph's version stamp (session-deletion wave 6): the max mtime

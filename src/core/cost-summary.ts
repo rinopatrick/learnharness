@@ -77,9 +77,9 @@ export interface GraphCostSummary {
 /** What the fold reads: already-collected run records, front-door-tagged. */
 export interface CostSummaryInput {
 	/** Chat-front-door runs: chat title + the record's usage log. */
-	chats: { title: string; extractions: ExtractionRunUsage[] }[];
+	chats: ReadonlyArray<{ readonly title: string; readonly extractions: readonly ExtractionRunUsage[] }>;
 	/** Notes-front-door runs: imported file path + the source's usage log. */
-	sources: { filePath: string; extractions: ExtractionRunUsage[] }[];
+	sources: ReadonlyArray<{ readonly filePath: string; readonly extractions: readonly ExtractionRunUsage[] }>;
 	recentCap?: number;
 }
 
@@ -95,8 +95,8 @@ const emptyStage = (): StageCost => ({ dollars: 0, unpricedRuns: 0, runs: 0, tok
 
 /** One stage's dollars over its steps; null when the model is unpriced
  *  (all-or-nothing: a stage runs one model). */
-function stageDollars(model: string, steps: readonly CallUsage[], price: CallPricer): number | null {
-	if (isSubscriptionModel(model) || steps.length === 0) return null;
+function stageDollars(model: string, steps: readonly CallUsage[], price: CallPricer, isSub: boolean): number | null {
+	if (isSub || steps.length === 0) return null;
 	let total = 0;
 	for (const step of steps) {
 		const c = price(step, model);
@@ -106,12 +106,18 @@ function stageDollars(model: string, steps: readonly CallUsage[], price: CallPri
 	return total;
 }
 
-/** Merge one step-set's tokens into an accumulating CallUsage. */
-function mergeTokens(into: CallUsage, steps: readonly CallUsage[]): void {
-	const summed = sumSteps(steps);
-	// Fold this before updating total writes, so an older write-bearing
+/** Merge an already-summed CallUsage into an accumulating CallUsage. */
+function mergeSummedTokens(into: CallUsage, summed: CallUsage): void {
+	// Fold 1h split before updating total writes, so an older write-bearing
 	// aggregate with a missing split remains unknown even after fresh data.
-	into.cacheWrite1hTokens = sumSteps([into, summed]).cacheWrite1hTokens;
+	const missing1hSplit =
+		((into.cacheWriteTokens ?? 0) > 0 && into.cacheWrite1hTokens === undefined) ||
+		((summed.cacheWriteTokens ?? 0) > 0 && summed.cacheWrite1hTokens === undefined);
+	if (missing1hSplit) {
+		into.cacheWrite1hTokens = undefined;
+	} else if (into.cacheWrite1hTokens !== undefined || summed.cacheWrite1hTokens !== undefined) {
+		into.cacheWrite1hTokens = (into.cacheWrite1hTokens ?? 0) + (summed.cacheWrite1hTokens ?? 0);
+	}
 	into.inputTokens = (into.inputTokens ?? 0) + (summed.inputTokens ?? 0);
 	into.outputTokens = (into.outputTokens ?? 0) + (summed.outputTokens ?? 0);
 	into.cacheReadTokens = (into.cacheReadTokens ?? 0) + (summed.cacheReadTokens ?? 0);
@@ -125,46 +131,59 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 	const extraction = emptyStage();
 	const audit = emptyStage();
 	const runs: RecentRun[] = [];
+	let unpricedRuns = 0;
 
 	const foldExtractionRun = (run: ExtractionRunUsage, title: string) => {
 		const stages = run.stages ?? { extractor: { model: "unknown", steps: [] }, auditor: { model: "unknown", steps: [] } };
+		const extModel = stages.extractor.model;
+		const audModel = stages.auditor.model;
+		const extSub = isSubscriptionModel(extModel);
+		const audSub = isSubscriptionModel(audModel);
+		const extSum = sumSteps(stages.extractor.steps);
+		const audSum = sumSteps(stages.auditor.steps);
+
 		// Per-stage: tokens always count; dollars only when priced.
 		extraction.runs++;
-		mergeTokens(extraction.tokens, stages.extractor.steps);
-		const extDollars = stageDollars(stages.extractor.model, stages.extractor.steps, price);
-		if (isSubscriptionModel(stages.extractor.model)) {
+		mergeSummedTokens(extraction.tokens, extSum);
+		const extDollars = stageDollars(extModel, stages.extractor.steps, price, extSub);
+		if (extSub) {
 			extraction.subscriptionRuns = (extraction.subscriptionRuns ?? 0) + 1;
-			extraction.subscriptionProviders = [...new Set([...(extraction.subscriptionProviders ?? []), ...subscriptionLabels([stages.extractor.model])])];
+			extraction.subscriptionProviders = [...new Set([...(extraction.subscriptionProviders ?? []), ...subscriptionLabels([extModel])])];
 		}
 		else if (extDollars === null) extraction.unpricedRuns++;
 		else extraction.dollars += extDollars;
 
 		audit.runs++;
-		mergeTokens(audit.tokens, stages.auditor.steps);
-		const audDollars = stageDollars(stages.auditor.model, stages.auditor.steps, price);
-		if (isSubscriptionModel(stages.auditor.model)) {
+		mergeSummedTokens(audit.tokens, audSum);
+		const audDollars = stageDollars(audModel, stages.auditor.steps, price, audSub);
+		if (audSub) {
 			audit.subscriptionRuns = (audit.subscriptionRuns ?? 0) + 1;
-			audit.subscriptionProviders = [...new Set([...(audit.subscriptionProviders ?? []), ...subscriptionLabels([stages.auditor.model])])];
+			audit.subscriptionProviders = [...new Set([...(audit.subscriptionProviders ?? []), ...subscriptionLabels([audModel])])];
 		}
 		else if (audDollars === null) audit.unpricedRuns++;
 		else audit.dollars += audDollars;
 
 		// Run-level: null only when EVERY stage is unpriced.
-		const allStages: Array<number | null> = [extDollars, audDollars];
-		const runDollars = allStages.every((d) => d === null)
+		const runDollars = extDollars === null && audDollars === null
 			? null
-			: allStages.reduce<number>((a, d) => a + (d ?? 0), 0);
-		const subscriptionRuns = [stages.extractor, stages.auditor].filter((stage) => isSubscriptionModel(stage.model)).length;
-		const allSteps = [...stages.extractor.steps, ...stages.auditor.steps];
+			: (extDollars ?? 0) + (audDollars ?? 0);
+		const subscriptionRuns = (extSub ? 1 : 0) + (audSub ? 1 : 0);
+		if (runDollars === null && subscriptionRuns < 2) unpricedRuns++;
+
 		runs.push({
-			...(subscriptionRuns ? { subscriptionRuns, subscriptionProviders: subscriptionLabels([stages.extractor.model, stages.auditor.model]) } : {}),
+			...(subscriptionRuns ? {
+				subscriptionRuns,
+				subscriptionProviders: subscriptionLabels(
+					extSub && audSub ? [extModel, audModel] : extSub ? [extModel] : [audModel],
+				),
+			} : {}),
 			startedAt: run.startedAt,
 			at: run.at,
 			durationMs: run.durationMs,
 			kind: "extraction",
 			title,
 			dollars: runDollars,
-			tokens: sumSteps(allSteps),
+			tokens: sumSteps([extSum, audSum]),
 			...(run.stats ? { merged: run.stats } : {}),
 		});
 	};
@@ -180,7 +199,6 @@ export function graphCostSummary(input: CostSummaryInput, price: CallPricer): Gr
 	const capped = runs.slice(0, input.recentCap ?? 10);
 
 	// A run is "unpriced" when it billed nothing countable at all.
-	const unpricedRuns = runs.filter((r) => r.dollars === null && (r.subscriptionRuns ?? 0) < 2).length;
 	const subscriptionRuns = (extraction.subscriptionRuns ?? 0) + (audit.subscriptionRuns ?? 0);
 	return {
 		...(subscriptionRuns ? { subscriptionRuns, subscriptionProviders: [...new Set([...(extraction.subscriptionProviders ?? []), ...(audit.subscriptionProviders ?? [])])] } : {}),

@@ -14,6 +14,59 @@ import {
 	writeRollingBackupSync,
 } from "./storage-safety.ts";
 
+interface CachedSourceOrg {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	value: SourceOrganization;
+}
+
+interface SourceOrgCacheState {
+	entry: CachedSourceOrg | null;
+	writeGen: number;
+}
+
+interface GlobalWithSourceOrgCache {
+	__lhSourceOrgCaches?: Map<string, SourceOrgCacheState>;
+}
+
+function cacheState(): SourceOrgCacheState {
+	const g = globalThis as typeof globalThis & GlobalWithSourceOrgCache;
+	const caches = (g.__lhSourceOrgCaches ??= new Map());
+	let state = caches.get(SOURCE_ORGANIZATION_FILE);
+	if (!state) {
+		state = { entry: null, writeGen: 0 };
+		caches.set(SOURCE_ORGANIZATION_FILE, state);
+	}
+	return state;
+}
+
+function cloneSourceOrganization(org: SourceOrganization): SourceOrganization {
+	const placements: SourceOrganization["placements"] = {};
+	for (const [id, placement] of Object.entries(org.placements)) {
+		placements[id] = { ...placement };
+	}
+	return {
+		version: org.version,
+		folders: org.folders.map((folder) => ({ ...folder })),
+		placements,
+	};
+}
+
+function updateOrgCache(cache: SourceOrgCacheState, value: SourceOrganization): void {
+	try {
+		const stat = fs.statSync(/* turbopackIgnore: true */ SOURCE_ORGANIZATION_FILE);
+		cache.entry = {
+			mtimeMs: stat.mtimeMs,
+			size: stat.size,
+			ino: stat.ino,
+			value: cloneSourceOrganization(value),
+		};
+	} catch {
+		cache.entry = null;
+	}
+}
+
 function validateOrgBackup(parsed: unknown): { valid: true; value: SourceOrganization } | { valid: false } {
 	try {
 		return { valid: true, value: parseSourceOrganization(parsed) };
@@ -25,11 +78,37 @@ function validateOrgBackup(parsed: unknown): { valid: true; value: SourceOrganiz
 export const sourceOrganizationStore: SourceOrganizationStore = {
 	read() {
 		assertGraphFormat();
+		const cache = cacheState();
 		const fileName = path.basename(SOURCE_ORGANIZATION_FILE);
+		let stat: fs.Stats;
+		try {
+			stat = fs.statSync(/* turbopackIgnore: true */ SOURCE_ORGANIZATION_FILE);
+		} catch (error) {
+			cache.entry = null;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptySourceOrganization();
+			recordStorageIncident({
+				store: "source-organization",
+				fileName,
+				kind: "unreadable",
+				message: `Could not read ${fileName}.`,
+			});
+			throw error;
+		}
+		if (
+			cache.entry &&
+			cache.entry.mtimeMs === stat.mtimeMs &&
+			cache.entry.size === stat.size &&
+			cache.entry.ino === stat.ino
+		) {
+			clearStorageIncident("source-organization", fileName, ["quarantined", "unreadable"]);
+			return cloneSourceOrganization(cache.entry.value);
+		}
+
 		let raw: string;
 		try {
-			raw = fs.readFileSync(SOURCE_ORGANIZATION_FILE, "utf8");
+			raw = fs.readFileSync(/* turbopackIgnore: true */ SOURCE_ORGANIZATION_FILE, "utf8");
 		} catch (error) {
+			cache.entry = null;
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptySourceOrganization();
 			recordStorageIncident({
 				store: "source-organization",
@@ -49,7 +128,11 @@ export const sourceOrganizationStore: SourceOrganizationStore = {
 				validateOrgBackup,
 				{ store: "source-organization", trailingNewline: true },
 			);
-			if (recovery.recovered) return recovery.value;
+			if (recovery.recovered) {
+				updateOrgCache(cache, recovery.value);
+				return recovery.value;
+			}
+			cache.entry = null;
 			throw new CorruptStoreError(
 				"source-organization",
 				fileName,
@@ -66,12 +149,14 @@ export const sourceOrganizationStore: SourceOrganizationStore = {
 			typeof (parsed as { version?: unknown }).version === "number" &&
 			(parsed as { version: number }).version > 1
 		) {
+			cache.entry = null;
 			return parseSourceOrganization(parsed);
 		}
 
 		try {
 			const result = parseSourceOrganization(parsed);
 			clearStorageIncident("source-organization", fileName, ["quarantined", "unreadable"]);
+			updateOrgCache(cache, result);
 			return result;
 		} catch {
 			const recovery = recoverJsonFromBackupSync(
@@ -80,7 +165,11 @@ export const sourceOrganizationStore: SourceOrganizationStore = {
 				validateOrgBackup,
 				{ store: "source-organization", trailingNewline: true },
 			);
-			if (recovery.recovered) return recovery.value;
+			if (recovery.recovered) {
+				updateOrgCache(cache, recovery.value);
+				return recovery.value;
+			}
+			cache.entry = null;
 			throw new CorruptStoreError(
 				"source-organization",
 				fileName,
@@ -100,6 +189,23 @@ export const sourceOrganizationStore: SourceOrganizationStore = {
 		writeFileAtomicSync(SOURCE_ORGANIZATION_FILE, JSON.stringify(valid, null, "\t") + "\n");
 		removeLeftoverTemps(SOURCE_ORGANIZATION_FILE); // crash leftovers could still place deleted sources
 		clearStorageIncident("source-organization", path.basename(SOURCE_ORGANIZATION_FILE), ["quarantined", "unreadable"]);
+		const cache = cacheState();
+		cache.writeGen++;
+		updateOrgCache(cache, valid);
 		emit("sources-changed", {});
 	},
 };
+
+/** Internal revision token for composite server read caches (e.g. graphView). */
+export function sourceOrganizationRevision(): string {
+	assertGraphFormat();
+	const cache = cacheState();
+	let token = "missing";
+	try {
+		const s = fs.statSync(/* turbopackIgnore: true */ SOURCE_ORGANIZATION_FILE);
+		token = `${s.mtimeMs}:${s.size}:${s.ino}`;
+	} catch {
+		// Absent or unreadable; read() owns error reporting.
+	}
+	return `${cache.writeGen}|${token}`;
+}

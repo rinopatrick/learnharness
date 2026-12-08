@@ -18,8 +18,7 @@ function catalogModel(id: string) {
 	return piModels().getModel(id.slice(0, colon), id.slice(colon + 1));
 }
 
-export function callCost(call: Partial<CallUsage>, modelId: string): number | null {
-	const model = catalogModel(modelId);
+function priceWithModel(call: Partial<CallUsage>, model: ReturnType<typeof catalogModel>): number | null {
 	if (!model || call.inputTokens === undefined || call.outputTokens === undefined) return null;
 	const input = call.inputTokens;
 	const output = call.outputTokens;
@@ -38,6 +37,23 @@ export function callCost(call: Partial<CallUsage>, modelId: string): number | nu
 	};
 	const total = calculateCost(model, usage).total;
 	return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+export function callCost(call: Partial<CallUsage>, modelId: string): number | null {
+	return priceWithModel(call, catalogModel(modelId));
+}
+
+/** Per-invocation pricer memoizing catalogModel lookups across runs within a fold. */
+export function createCallPricer(): (call: Partial<CallUsage>, modelId: string) => number | null {
+	const models = new Map<string, ReturnType<typeof catalogModel>>();
+	return (call, modelId) => {
+		let model = models.get(modelId);
+		if (model === undefined && !models.has(modelId)) {
+			model = catalogModel(modelId);
+			models.set(modelId, model);
+		}
+		return priceWithModel(call, model);
+	};
 }
 
 export function turnCost(turn: TurnUsage): number | null {

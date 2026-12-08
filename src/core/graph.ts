@@ -394,6 +394,23 @@ export interface DerivedGraph {
 	chains: GraphChain[];
 }
 
+function cloneDerivedGraph(graph: DerivedGraph): DerivedGraph {
+	return {
+		nodes: graph.nodes.map((node) => ({
+			...node,
+			aliases: [...node.aliases],
+			provenance: node.provenance.map((pt) => ({ chatId: pt.chatId, messageId: pt.messageId })),
+		})),
+		chains: graph.chains.map((chain) => ({
+			...chain,
+			premises: [...chain.premises],
+			provenance: chain.provenance.map((pt) => ({ chatId: pt.chatId, messageId: pt.messageId })),
+		})),
+	};
+}
+
+const derivedGraphCache = new WeakMap<object, { rev: string | number; graph: DerivedGraph }>();
+
 /**
  * The whole graph from the ledgers. Node LINES may repeat an id (link-
  * appends): the FIRST line defines name/statement/createdAt; later
@@ -403,7 +420,15 @@ export interface DerivedGraph {
  * arg_ id / premises / createdAt are the chain's identity.
  * `store events, derive state` — this is the only reader that matters.
  */
-export function getGraph(graphStore: Pick<GraphStore, "readNodes" | "readChains">): DerivedGraph {
+export function getGraph(graphStore: Pick<GraphStore, "readNodes" | "readChains" | "graphRevision">): DerivedGraph {
+	const rev = typeof graphStore.graphRevision === "function" ? graphStore.graphRevision() : null;
+	if (rev !== null && rev !== undefined) {
+		const cached = derivedGraphCache.get(graphStore);
+		if (cached && cached.rev === rev) {
+			return cloneDerivedGraph(cached.graph);
+		}
+	}
+
 	// Merge node lines by id (first line defines; later lines add phrasings).
 	const byId = new Map<string, GraphNode>();
 	for (const line of graphStore.readNodes()) {
@@ -438,7 +463,12 @@ export function getGraph(graphStore: Pick<GraphStore, "readNodes" | "readChains"
 			chains.push(chain);
 		}
 	}
-	return { nodes: [...byId.values()], chains };
+	const derived: DerivedGraph = { nodes: [...byId.values()], chains };
+	if (rev !== null && rev !== undefined) {
+		derivedGraphCache.set(graphStore, { rev, graph: derived });
+		return cloneDerivedGraph(derived);
+	}
+	return derived;
 }
 
 /** The DERIVED view — what the canvas renders. A SINGLE-premise chain
@@ -540,11 +570,21 @@ export function graphSnapshot(deps: GraphDeps, sourceNames: Readonly<Record<stri
 	// One read of the sources map per snapshot: readSources() re-reads and
 	// re-parses sources.json on every call.
 	const sourcePaths = new Map(deps.graphStore.readSources().map((s) => [s.id, s.filePath]));
+	const chatSummaries = sourceIds.size > 0
+		? new Map(deps.chatStore.listChats().map((c) => [c.id, c]))
+		: new Map<string, { id: string; title?: string }>();
 	for (const id of sourceIds) {
-		const chat = deps.chatStore.getChat(id);
-		if (chat) {
-			sessions[id] = chat.title;
-			continue;
+		const summary = chatSummaries.get(id);
+		if (summary) {
+			if (typeof summary.title === "string") {
+				sessions[id] = summary.title;
+				continue;
+			}
+			const chat = deps.chatStore.getChat(id);
+			if (chat) {
+				sessions[id] = chat.title;
+				continue;
+			}
 		}
 		const filePath = sourcePaths.get(id);
 		if (filePath !== undefined) fileSources[id] = filePath;
