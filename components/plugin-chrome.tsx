@@ -1,6 +1,6 @@
 "use client";
 
-import { Children, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Children, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { EllipsisIcon, PuzzleIcon } from "lucide-react";
 import type { PluginAction, PluginActionContext } from "@/src/core";
 import type { FrontendPlugin } from "@/components/plugin-manager";
@@ -114,26 +114,52 @@ export function fitPluginTopBarActions(widths: readonly number[], available: num
 	return count;
 }
 
+export function hasTopBarSessionPlacement(plugins: readonly FrontendPlugin[]): boolean {
+	for (const plugin of plugins) {
+		if (!plugin.info.enabled || plugin.phase !== "active") continue;
+		for (const placement of plugin.placements) {
+			if (
+				placement.location === "top-bar" &&
+				(placement.sessions?.length ?? 0) > 0 &&
+				plugin.actions.some(action => action.id === placement.actionId)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 /** Draft notifications refresh action predicates, not the owning session transcript. */
 export function PluginSessionTopBarActions({ readContext, captureContext, refreshRef }: {
 	readContext: () => Extract<PluginActionContext, { placement: "top-bar"; surface: "session" }> | undefined;
 	captureContext: () => PluginActionContext | undefined;
 	refreshRef: RefObject<(() => void) | null>;
 }) {
+	const { snapshot } = usePlugins();
 	const [, refresh] = useState(0);
 	useLayoutEffect(() => {
 		const notify = () => refresh(value => value + 1);
 		refreshRef.current = notify;
 		return () => { if (refreshRef.current === notify) refreshRef.current = null; };
 	}, [refreshRef]);
-	// Each render needs a new context: its lazy view getter caches a snapshot.
-	const context = readContext();
-	return context ? <PluginTopBarActions context={context} captureContext={captureContext} /> : null;
+	if (!hasTopBarSessionPlacement(snapshot.plugins)) return null;
+	// Avoid passing `{ get view() }` directly as a React prop to prevent React dev
+	// prop-diffing from eagerly invoking capturePluginSessionView when unnecessary.
+	return <PluginTopBarActionsBody readContext={readContext} captureContext={captureContext} />;
 }
 
 export function PluginTopBarActions({ context, captureContext }: { context: Extract<PluginActionContext, { placement: "top-bar" }>; captureContext?: () => PluginActionContext | undefined }) {
+	const contextRef = useRef(context);
+	contextRef.current = context;
+	const readContext = useCallback(() => contextRef.current, []);
+	return <PluginTopBarActionsBody readContext={readContext} captureContext={captureContext} />;
+}
+
+function PluginTopBarActionsBody({ readContext, captureContext }: { readContext: () => Extract<PluginActionContext, { placement: "top-bar" }> | undefined; captureContext?: () => PluginActionContext | undefined }) {
 	const { snapshot } = usePlugins();
-	const actions = placedPluginActions(snapshot.plugins, context);
+	const context = readContext();
+	const actions = context ? placedPluginActions(snapshot.plugins, context) : [];
 	const root = useRef<HTMLDivElement>(null);
 	const probes = useRef<HTMLDivElement>(null);
 	const trigger = useRef<HTMLButtonElement>(null);
@@ -192,7 +218,7 @@ export function PluginTopBarActions({ context, captureContext }: { context: Extr
 		return () => { document.removeEventListener("pointerdown", dismiss); };
 	}, [menuOpen, interactions]);
 
-	if (!actions.length) return null;
+	if (!context || !actions.length) return null;
 	return <div ref={root} data-testid="plugin-top-bar-actions" className="lh-no-drag relative flex shrink-0 items-center gap-1">
 		{/* Off-flow intrinsic probes never create focus targets or drag-mask holes. */}
 		<div ref={probes} aria-hidden="true" className="pointer-events-none invisible fixed left-0 top-0 flex w-max gap-1">

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2Icon, MicIcon } from "lucide-react";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
 import { Hint } from "@/components/ui/hint";
@@ -326,7 +326,11 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const toggle = useCallback(() => toggleFor(), [toggleFor]);
 	useEffect(() => () => cleanup("", undefined, false), [cleanup]);
 	useEffect(() => registerController(owner, { primary, toggle, cancel }), [owner, primary, toggle, cancel]);
-	return { phase, destinationId, toggleFor, finishFor, error, setupRow, levelRef, active: phase !== "idle", toggle, stop, finish, cancel, clearError: () => { setError(null); setSetupRow(null); } };
+	const clearError = useCallback(() => { setError(null); setSetupRow(null); }, []);
+	return useMemo(
+		() => ({ phase, destinationId, toggleFor, finishFor, error, setupRow, levelRef, active: phase !== "idle", toggle, stop, finish, cancel, clearError }),
+		[phase, destinationId, toggleFor, finishFor, error, setupRow, levelRef, toggle, stop, finish, cancel, clearError],
+	);
 }
 
 /** The meter is the only live recording feedback. */

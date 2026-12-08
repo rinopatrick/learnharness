@@ -659,6 +659,11 @@ export class PluginFrontendManager {
 		return Object.freeze([...this.lives.values()].filter(life => this.current(life)).flatMap(life => [...life.submissionInterceptors.values()]).sort(orderSubmissionInterceptors));
 	}
 	hasPendingSubmissionInput(target: PluginSubmissionTarget): boolean {
+		let hasInterceptor = false;
+		for (const life of this.lives.values()) {
+			if (this.current(life) && life.submissionInterceptors.size > 0) { hasInterceptor = true; break; }
+		}
+		if (!hasInterceptor) return false;
 		let pending = false;
 		const frozen = copyPluginSubmissionTarget(target);
 		for (const owner of this.captureSubmissionInterceptors()) {
