@@ -7,19 +7,20 @@
  * transform — the React global shim below provides React.
  */
 
-import React from "react";
+import React, { act, useRef } from "react";
 (globalThis as Record<string, unknown>).React = React;
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup as renderMarkup } from "react-dom/server";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
 const renderToStaticMarkup = (node: React.ReactNode) => renderMarkup(<InteractionLayersProvider>{node}</InteractionLayersProvider>);
 import { parseHTML } from "linkedom";
 import { MessageResponse, ToolContentResponse } from "../components/ai-elements/message.tsx";
 import { ThinkingBlock } from "@/components/thinking-block";
-import { MermaidOverlay, SessionMermaidContext, chartSize } from "../components/session-overlay.tsx";
+import { MermaidOverlay, SessionMermaidContext, chartSize, useChartFont } from "../components/session-overlay.tsx";
 import { renderMermaid, resolvedChartFont } from "../components/mermaid-render.ts";
 import { PlanPopup } from "../components/plan-block.tsx";
 import { MarkdownCode, codeSource } from "../components/md-blocks.tsx";
@@ -384,5 +385,99 @@ describe("ThinkingBlock — the document band (owner rounds, 2026-10-07)", () =>
 		const html = renderToStaticMarkup(<ThinkingBlock text="in card" inCard />);
 		assert.ok(!html.includes("bg-accent") && !html.includes("bg-card"), "transparent on the card");
 		assert.ok(html.includes("border-l-[calc(3ch-14px)]"), "rail only, same geometry");
+	});
+});
+
+describe("useChartFont and streamed MermaidInline font resolution (#945)", () => {
+	it("re-measures the diagram's own container font on transition and never falls back to the first .lh-prose on stream settle", () => {
+		const dom = parseHTML('<!doctype html><html><head></head><body><div class="lh-prose" data-font="first"></div><div id="root"></div></body></html>');
+		const sampledElements: string[] = [];
+		const styleFn = (el: Element) => {
+			if (el.closest?.('[data-font="first"]') || el.getAttribute?.("data-font") === "first") {
+				sampledElements.push("first");
+				return { fontFamily: "FirstProse, sans-serif" };
+			}
+			if (el.closest?.('[data-testid="chart-scope"]')) {
+				sampledElements.push("chart-scope");
+				return { fontFamily: "ChartContainerFont, serif" };
+			}
+			sampledElements.push("other");
+			return { fontFamily: "FallbackProse, sans-serif" };
+		};
+		const globals: Record<string, unknown> = {
+			React,
+			window: dom.window,
+			self: dom.window,
+			document: dom.document,
+			Element: dom.window.Element,
+			HTMLElement: dom.window.HTMLElement,
+			Node: dom.window.Node,
+			getComputedStyle: styleFn,
+			IS_REACT_ACT_ENVIRONMENT: true,
+		};
+		const saved = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+		for (const [key, value] of Object.entries(globals)) {
+			Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+		}
+		Object.assign(dom.window, { getComputedStyle: styleFn });
+
+		const container = dom.document.getElementById("root")!;
+		const root = createRoot(container);
+		let latestFont: string | undefined;
+
+		function FontProbe({ ready }: { ready: boolean }) {
+			const holderRef = useRef<HTMLDivElement>(null);
+			const { fontFamily } = useChartFont(holderRef, ready);
+			latestFont = fontFamily;
+			return ready ? <div ref={holderRef} data-testid="chart-scope" className="lh-prose" /> : <span>skeleton</span>;
+		}
+
+		try {
+			act(() => {
+				root.render(<FontProbe ready={false} />);
+			});
+			assert.equal(latestFont, "FirstProse, sans-serif");
+
+			act(() => {
+				root.render(<FontProbe ready={true} />);
+			});
+			assert.equal(latestFont, "ChartContainerFont, serif", "useChartFont must re-read when target attaches on transition");
+
+			sampledElements.length = 0;
+			act(() => {
+				root.render(
+					<InteractionLayersProvider>
+						<div data-testid="chart-scope">
+							<MessageResponse streaming isAnimating>{"```mermaid\ngraph TD\nA --> B"}</MessageResponse>
+						</div>
+					</InteractionLayersProvider>,
+				);
+			});
+			assert.ok(dom.document.querySelector('[data-testid="md-mermaid"][aria-busy="true"]'), "streaming frame mounts skeleton with holderRef");
+			assert.ok(!sampledElements.includes("first"), `streaming skeleton must not fall back to first .lh-prose (${sampledElements.join(", ")})`);
+			assert.ok(sampledElements.includes("chart-scope"), "streaming skeleton reads its own chart container font");
+
+			sampledElements.length = 0;
+			act(() => {
+				root.render(
+					<InteractionLayersProvider>
+						<div data-testid="chart-scope">
+							<MessageResponse streaming={false} isAnimating={false}>{"```mermaid\ngraph TD\nA[\"$$x^2$$\"] --> B\n```"}</MessageResponse>
+						</div>
+					</InteractionLayersProvider>,
+				);
+			});
+			assert.ok(dom.document.querySelector('[data-testid="md-mermaid"] .pele-flowchart'), "completed fence renders Pele SVG");
+			assert.ok(!sampledElements.includes("first"), `settled chart must not fall back to first .lh-prose (${sampledElements.join(", ")})`);
+			assert.ok(sampledElements.includes("chart-scope"), "settled chart measures its own chart container font");
+		} finally {
+			act(() => {
+				root.unmount();
+			});
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+				else Reflect.deleteProperty(globalThis, key);
+			}
+		}
 	});
 });

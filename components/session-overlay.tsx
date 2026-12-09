@@ -76,7 +76,7 @@ export function chartSize(svg: string): { w: number; h: number } {
 /** Resolved reading font stack after mount plus a font-load epoch counter, so
  *  Pele measures the chart's own container font and re-measures when webfonts
  *  finish loading even if the CSS font-family string did not change. */
-export function useChartFont(targetRef?: RefObject<Element | null>): { fontFamily: string | undefined; fontEpoch: number } {
+export function useChartFont(targetRef?: RefObject<Element | null>, watch?: unknown): { fontFamily: string | undefined; fontEpoch: number } {
 	const [state, setState] = useState<{ fontFamily: string | undefined; fontEpoch: number }>({
 		fontFamily: undefined,
 		fontEpoch: 0,
@@ -104,6 +104,10 @@ export function useChartFont(targetRef?: RefObject<Element | null>): { fontFamil
 			observer?.disconnect();
 		};
 	}, [targetRef]);
+	useEffect(() => {
+		const next = resolvedChartFont(targetRef?.current);
+		setState((prev) => (prev.fontFamily === next ? prev : { fontFamily: next, fontEpoch: prev.fontEpoch }));
+	}, [targetRef, watch]);
 	return state;
 }
 

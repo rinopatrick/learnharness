@@ -151,7 +151,7 @@ function MermaidInline({ chart }: { chart: string }) {
 	const overlay = useSessionMermaid();
 	const figureCtx = useSessionFigure();
 	const incomplete = useIsCodeFenceIncomplete();
-	const { fontFamily: chartFont, fontEpoch } = useChartFont(holderRef);
+	const { fontFamily: chartFont, fontEpoch } = useChartFont(holderRef, incomplete);
 	const rendered = useMemo(() => {
 		if (incomplete) return null;
 		void attempt;
@@ -169,7 +169,7 @@ function MermaidInline({ chart }: { chart: string }) {
 
 	if (incomplete) {
 		return (
-			<div data-testid="md-mermaid" className="my-4 flex justify-center p-4" aria-busy="true">
+			<div ref={holderRef} data-testid="md-mermaid" className="my-4 flex justify-center p-4" aria-busy="true">
 				<span className="inline-block size-4 animate-spin rounded-full border border-current border-b-2 text-muted-foreground" />
 			</div>
 		);
