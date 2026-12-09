@@ -35,6 +35,7 @@ const { electronCspHeaders } = require("./csp-headers.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { openAntigravityBrowser } = require("./antigravity-browser.cjs");
+const { formatRejectionReason, waitForPackagedServer, promptStartupFailure } = require("./startup-recovery.cjs");
 const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -58,6 +59,8 @@ const PRODUCT_NAME = "LearnHarness";
 app.setName(PRODUCT_NAME);
 const AUTH_FILE = () => path.join(app.getPath("userData"), "auth.json");
 const DATA_DIR = () => path.join(app.getPath("userData"), "data");
+const LOGS_DIR = () => path.join(app.getPath("userData"), "logs");
+const LOG_FILE = () => path.join(LOGS_DIR(), "main.log");
 
 // Resolve the saved palette before window creation; renderer reports keep
 // it current after live saves. This helper needs no compiled server bundle.
@@ -147,7 +150,7 @@ if (process.argv.includes("--browser-service")) {
 				win.focus();
 			}
 		});
-		main();
+		main().catch(handleFatalStartupError);
 	}
 }
 
@@ -156,10 +159,40 @@ let chatgpt = null;
 let chatgptChild = null;
 let subscriptions = null;
 let subscriptionChild = null;
+let startupRetrying = false;
 // Per-launch request capability, never OAuth tokens and never renderer state.
 let desktopAPISecret = null;
 let reopenWindow = null;
 const trustedAppWindows = new Set();
+
+async function handleFatalStartupError(err) {
+	try {
+		log(`fatal startup error: ${formatRejectionReason(err)}`);
+	} catch {
+		/* nothing left to write to */
+	}
+	killServer();
+	try {
+		await promptStartupFailure({
+			dialog,
+			shell,
+			fsModule: fs,
+			logsDir: LOGS_DIR(),
+			logFilePath: LOG_FILE(),
+			error: err,
+			log,
+			isReady: typeof app.isReady === "function" ? app.isReady() : false,
+			allowRetry: false,
+		});
+	} catch (promptErr) {
+		try {
+			log(`startup error dialog failed: ${formatRejectionReason(promptErr)}`);
+		} catch {
+			/* best effort */
+		}
+	}
+	app.exit(1);
+}
 
 // A GUI shell must never die to a stray exception (EPIPE dialogs, a race
 // in an event handler): the window + child server are the product, and
@@ -167,6 +200,13 @@ const trustedAppWindows = new Set();
 process.on("uncaughtException", (err) => {
 	try {
 		log(`uncaught: ${err?.stack ?? err}`);
+	} catch {
+		/* nothing left to write to */
+	}
+});
+process.on("unhandledRejection", (reason) => {
+	try {
+		log(`unhandledRejection: ${formatRejectionReason(reason)}`);
 	} catch {
 		/* nothing left to write to */
 	}
@@ -207,9 +247,9 @@ function log(line) {
 	// Belt and braces: also append to userData/logs so a misbehaving child
 	// can be diagnosed after the window is gone. Best effort only.
 	try {
-		const dir = path.join(app.getPath("userData"), "logs");
+		const dir = LOGS_DIR();
 		fs.mkdirSync(dir, { recursive: true });
-		fs.appendFileSync(path.join(dir, "main.log"), `[${stamp}] ${line}\n`);
+		fs.appendFileSync(LOG_FILE(), `[${stamp}] ${line}\n`);
 	} catch {
 		/* best effort */
 	}
@@ -244,56 +284,74 @@ function startServer(port) {
 			},
 		);
 		serverProcess = child;
-		chatgptChild = attachChatGPTChild(child, chatgpt);
-		subscriptionChild = attachSubscriptionChild(child, subscriptions);
+		const attachedChatgpt = attachChatGPTChild(child, chatgpt);
+		const attachedSubscription = attachSubscriptionChild(child, subscriptions);
+		chatgptChild = attachedChatgpt;
+		subscriptionChild = attachedSubscription;
 		const fwd = (buf) => buf.toString().trimEnd().split("\n").forEach((l) => l && log(`server: ${l}`));
-		child.stdout.on("data", fwd);
-		child.stderr.on("data", fwd);
+		child.stdout?.on("data", fwd);
+		child.stderr?.on("data", fwd);
+		child.on("error", (err) => {
+			log(`server error: ${formatRejectionReason(err)}`);
+			child.__lhStartupError = err instanceof Error ? err : new Error(formatRejectionReason(err));
+			attachedChatgpt?.dispose();
+			attachedSubscription?.dispose();
+			if (serverProcess === child) {
+				serverProcess = null;
+				if (chatgptChild === attachedChatgpt) chatgptChild = null;
+				if (subscriptionChild === attachedSubscription) subscriptionChild = null;
+				if (!startupRetrying) {
+					chatgpt?.close();
+					subscriptions?.close();
+				}
+			}
+		});
 		child.on("exit", (code, signal) => {
 			log(`server exited (code=${code} signal=${signal})`);
-			serverProcess = null;
-			chatgptChild?.dispose();
-			chatgptChild = null;
-			subscriptionChild?.dispose();
-			subscriptionChild = null;
-			chatgpt?.close();
-			subscriptions?.close();
+			attachedChatgpt?.dispose();
+			attachedSubscription?.dispose();
+			if (serverProcess === child) {
+				serverProcess = null;
+				if (chatgptChild === attachedChatgpt) chatgptChild = null;
+				if (subscriptionChild === attachedSubscription) subscriptionChild = null;
+				if (!startupRetrying) {
+					chatgpt?.close();
+					subscriptions?.close();
+				}
+			}
 		});
 		resolve(child);
 	});
 }
 
-/** No "ready" event exists — poll until the server answers (docs-confirmed). */
-function waitUntilUp(url, tries = 150) {
-	return new Promise((resolve, reject) => {
-		const attempt = (n) => {
-			const req = http.get(url, (res) => {
-				res.resume();
-				resolve(res.statusCode !== undefined);
-			});
-			req.on("error", () => {
-				if (n <= 0) reject(new Error(`server never answered on ${url}`));
-				else setTimeout(() => attempt(n - 1), 200);
-			});
-		};
-		attempt(tries);
-	});
-}
-
-function killServer() {
-	chatgpt?.close();
-	subscriptions?.close();
+function terminateServerChild() {
+	chatgptChild?.dispose();
+	chatgptChild = null;
+	subscriptionChild?.dispose();
+	subscriptionChild = null;
 	if (!serverProcess) return;
 	const child = serverProcess;
 	serverProcess = null;
-	child.kill("SIGTERM");
-	setTimeout(() => {
+	try {
+		child.kill("SIGTERM");
+	} catch {
+		/* already gone */
+	}
+	const forceKillTimer = setTimeout(() => {
 		try {
 			child.kill("SIGKILL");
 		} catch {
 			/* already gone */
 		}
 	}, 3000);
+	forceKillTimer.unref?.();
+	child.once?.("exit", () => clearTimeout(forceKillTimer));
+}
+
+function killServer() {
+	chatgpt?.close();
+	subscriptions?.close();
+	terminateServerChild();
 }
 
 /** Links leaving the app window may open only in a browser or mail client:
@@ -742,11 +800,56 @@ async function main() {
 			},
 		});
 		await subscriptions.ready;
-		log(`starting server: ${serverEntry()}`);
-		log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
-		await startServer(new URL(url).port);
-		await waitUntilUp(url);
-		log(`server up: ${url}`);
+		const startup = new AbortController();
+		const cancelStartup = () => startup.abort(new Error("Packaged startup cancelled by application quit"));
+		app.once("before-quit", cancelStartup);
+		startupRetrying = true;
+		try {
+			while (!startup.signal.aborted) {
+				log(`starting server: ${serverEntry()}`);
+				log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
+				try {
+					const child = await startServer(new URL(url).port);
+					await waitForPackagedServer(url, child, { signal: startup.signal });
+					if (startup.signal.aborted) return;
+					startupRetrying = false;
+					log(`server up: ${url}`);
+					break;
+				} catch (error) {
+					if (startup.signal.aborted) {
+						terminateServerChild();
+						return;
+					}
+					log(`packaged server startup failed: ${formatRejectionReason(error)}`);
+					terminateServerChild();
+					const action = await promptStartupFailure({
+						dialog,
+						shell,
+						fsModule: fs,
+						logsDir: LOGS_DIR(),
+						logFilePath: LOG_FILE(),
+						error,
+						log,
+						isReady: typeof app.isReady === "function" ? app.isReady() : true,
+						allowRetry: true,
+					});
+					if (startup.signal.aborted) {
+						killServer();
+						return;
+					}
+					if (action !== "retry") {
+						killServer();
+						app.exit(1);
+						return;
+					}
+					log("retrying packaged server startup");
+				}
+			}
+			if (startup.signal.aborted) return;
+		} finally {
+			startupRetrying = false;
+			app.removeListener("before-quit", cancelStartup);
+		}
 	} else {
 		log(`dev mode: ${devUrl} — waiting for server`);
 		const { waitForDevServer } = require("./dev-server-readiness.cjs");
