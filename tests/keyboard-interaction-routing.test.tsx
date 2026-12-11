@@ -241,3 +241,34 @@ it("legacy unprovided scopes ignore their containing dialog, but reject hidden f
 	modal.hidden = true; assert.equal(isInteractionScopeEligible(get("own")), true);
 	get("own").hidden = true; assert.equal(isInteractionScopeEligible(get("own")), false);
 });
+
+it("Mod+Y toggles Why outside typing surfaces, but yields to typing surfaces for Ctrl+Y/Cmd+Y redo (#801)", async () => {
+	const f = fixture();
+	await f.render(<Shortcuts />);
+	const editor = f.dom.document.createElement("textarea");
+	const input = f.dom.document.createElement("input");
+	f.dom.document.body.append(editor, input);
+	let whyCalls = 0;
+	const onWhy = (event: Event) => { whyCalls++; event.preventDefault(); };
+	window.addEventListener("lh:kbd-toggle-why", onWhy);
+	try {
+		for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+			const ev = await f.key(document.body, "y", mod);
+			assert.equal(ev.defaultPrevented, true);
+		}
+		assert.equal(whyCalls, 2);
+
+		for (const target of [editor, input]) {
+			target.focus();
+			for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+				const ev = await f.key(target, "y", mod);
+				assert.equal(ev.defaultPrevented, false);
+			}
+		}
+		assert.equal(whyCalls, 2);
+	} finally {
+		window.removeEventListener("lh:kbd-toggle-why", onWhy);
+		editor.remove();
+		input.remove();
+	}
+});

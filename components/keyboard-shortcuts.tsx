@@ -137,6 +137,7 @@ export function KeyboardShortcuts() {
 					handlersRef.current.setCheatOpen(true);
 					break;
 				case "toggle-why":
+					if (isTypingSurface(e)) break;
 					if (!window.dispatchEvent(new CustomEvent(kbdEventForAction(action), { cancelable: true }))) e.preventDefault();
 					break;
 				case "toggle-question-thread":
