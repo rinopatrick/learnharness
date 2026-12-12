@@ -4,7 +4,37 @@ import { cn } from "@/lib/utils";
 import type { MotionProps } from "motion/react";
 import { motion } from "motion/react";
 import type { CSSProperties, ElementType, JSX } from "react";
-import { memo, useMemo } from "react";
+import { memo, useMemo, useSyncExternalStore } from "react";
+
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+function subscribeReducedMotion(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mql = window.matchMedia(REDUCED_MOTION_QUERY);
+  mql?.addEventListener?.("change", onChange);
+  return () => mql?.removeEventListener?.("change", onChange);
+}
+
+function getReducedMotionSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return Boolean(window.matchMedia(REDUCED_MOTION_QUERY)?.matches);
+}
+
+function getReducedMotionServerSnapshot(): boolean {
+  return false;
+}
+
+function usePrefersReducedMotion(): boolean {
+  return useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    getReducedMotionServerSnapshot
+  );
+}
 
 type MotionHTMLProps = MotionProps & Record<string, unknown>;
 
@@ -38,13 +68,25 @@ const ShimmerComponent = ({
   duration = 2,
   spread = 2,
 }: TextShimmerProps) => {
-  const MotionComponent = getMotionComponent(
-    Component as keyof JSX.IntrinsicElements
-  );
+  const prefersReducedMotion = usePrefersReducedMotion();
 
   const dynamicSpread = useMemo(
     () => (children?.length ?? 0) * spread,
     [children, spread]
+  );
+
+  if (prefersReducedMotion) {
+    return (
+      <Component
+        className={cn("relative inline-block text-muted-foreground", className)}
+      >
+        {children}
+      </Component>
+    );
+  }
+
+  const MotionComponent = getMotionComponent(
+    Component as keyof JSX.IntrinsicElements
   );
 
   return (
