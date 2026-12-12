@@ -18,16 +18,19 @@
  *     future settings UI reassigns them (configurable per the owner).
  */
 
-/* The no-ring law (owner, UI round 2026-10-01): the browser's default
-   focus/focus-visible outline appears NOWHERE in the app. Pointer focus
-   never showed it; any keypress while a clicked element still held focus
-   DID (:focus-visible re-evaluates on key input — a clicked sidebar
-   session lit up when the quiz's ←/→ were pressed). Surfaces carry their
-   own hover/active/selected affordances; the dock's keyboard walk uses
-   its own ring utilities, unaffected by an outline reset. */
-*:focus,
-*:focus-visible {
-	outline: none;
+/* Keyboard focus visibility (fork ADR 0009): suppress pointer-only focus
+   outlines while restoring a theme-aware :focus-visible ring in @layer base.
+   Placing this in @layer base lets @layer utilities (outline-none on controls
+   with custom focus-visible:ring-* / focus-within borders, and explicit
+   focus-visible:outline-* utilities) override cleanly without double rings. */
+@layer base {
+	*:focus:not(:focus-visible) {
+		outline: none;
+	}
+	*:focus-visible {
+		outline: 2px solid var(--ring);
+		outline-offset: 2px;
+	}
 }
 
 /* Dropdown option feedback matches the session-list row: an immediate
@@ -39,6 +42,7 @@
 }
 :is([data-lh-menu-options] button, [role="menu"] [role="menuitem"]):not(:disabled):not([aria-disabled="true"]):focus-visible {
 	background-color: var(--accent);
+	outline: none;
 }
 @media (hover: hover) {
 	:is([data-lh-menu-options] button, [role="menu"] [role="menuitem"]):not(:disabled):not([aria-disabled="true"]):hover {
