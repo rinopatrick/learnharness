@@ -51,10 +51,44 @@ import type { GraphStore } from "../core/ports.ts";
 
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
+const GRAPH_REV_GEN_SYMBOL = Symbol.for("learnharness.graphRevisionGen");
+
+function getGraphRevisionMap(): Map<string, number> {
+	const g = globalThis as Record<symbol, Map<string, number> | undefined>;
+	let map = g[GRAPH_REV_GEN_SYMBOL];
+	if (!map) {
+		map = new Map<string, number>();
+		g[GRAPH_REV_GEN_SYMBOL] = map;
+	}
+	return map;
+}
+
+function getGraphRevisionGen(): number {
+	return getGraphRevisionMap().get(path.dirname(LEDGER_FILES.nodes)) ?? 0;
+}
+
+function bumpGraphRevision(): void {
+	const key = path.dirname(LEDGER_FILES.nodes);
+	const map = getGraphRevisionMap();
+	map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function statSignature(file: string): string | null {
+	try {
+		const st = fs.statSync(file);
+		return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : null;
+	}
+}
+
 function appendLine<T>(file: string, record: T): void {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	ensureGraphFormat(); // the lazy format stamp (graph-format.ts)
 	fs.appendFileSync(file, `${JSON.stringify(record)}\n`, "utf-8");
+	if (file === LEDGER_FILES.nodes || file === LEDGER_FILES.chains) {
+		bumpGraphRevision();
+	}
 }
 
 function readRawLines(file: string): unknown[] {
@@ -229,7 +263,17 @@ export const graphStore: GraphStore = {
 			const body = records.map((record) => JSON.stringify(record)).join("\n") + (records.length > 0 ? "\n" : "");
 			writeFileAtomicSync(file, body);
 			removeLeftoverTemps(file); // crash leftovers would still hold the purged records
+			if (key === "nodes" || key === "chains") {
+				bumpGraphRevision();
+			}
 		}
+	},
+	graphRevision(): string | null {
+		assertGraphFormat();
+		const nodesSig = statSignature(LEDGER_FILES.nodes);
+		const chainsSig = statSignature(LEDGER_FILES.chains);
+		if (nodesSig === null || chainsSig === null) return null;
+		return `${getGraphRevisionGen()}|${nodesSig}|${chainsSig}`;
 	},
 };
 
