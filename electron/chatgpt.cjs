@@ -99,7 +99,7 @@ function allowedAuthEndpoint(value) {
 	} catch { return false; }
 }
 
-function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch, onChange = () => {}, timeoutMs = 180000 }) {
+function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch, onChange = () => {}, timeoutMs = 180000, requestTimeoutMs = 15000 }) {
 	let state;
 	let init;
 	let queue = Promise.resolve();
@@ -215,21 +215,30 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 		return snapshot();
 	}
 	async function json(url, options = {}) {
+		const { signal: callerSignal, timeoutMs: perRequestTimeoutMs = requestTimeoutMs, ...fetchOptions } = options;
+		const timeoutSignal = AbortSignal.timeout(perRequestTimeoutMs);
+		const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 		try {
-			const response = await request(url, { ...options, redirect: "error", signal: options.signal ?? AbortSignal.timeout(15000) });
+			const response = await request(url, { ...fetchOptions, redirect: "error", signal });
 			if (!response.ok) {
 				const body = await response.json().catch(() => ({}));
 				const oauthCode = typeof body.error === "string" ? body.error : body.error?.code;
-				throw Object.assign(fail(oauthCode === "invalid_grant" || response.status === 401 || response.status === 403 ? "expired" : "network"), { oauthCode, retryable: response.status >= 500 });
+				throw Object.assign(fail(oauthCode === "invalid_grant" || response.status === 401 || response.status === 403 ? "expired" : "network"), {
+					oauthCode,
+					retryable: response.status >= 500 && oauthCode !== "invalid_grant",
+				});
 			}
 			return await response.json();
 		} catch (err) {
+			const callerAborted = Boolean(callerSignal?.aborted);
+			const timedOut = !callerAborted && (timeoutSignal.aborted || err?.name === "TimeoutError");
+			if (timedOut) throw Object.assign(fail("network"), { retryable: true });
 			if (err?.code) {
-				if (!options.signal?.aborted && TRANSIENT_TRANSPORT_CODES.has(err.code)) err.retryable = true;
+				if (!callerAborted && TRANSIENT_TRANSPORT_CODES.has(err.code)) err.retryable = true;
 				throw err;
 			}
 			const transportFailure = err instanceof TypeError && (!err.cause?.code || TRANSIENT_TRANSPORT_CODES.has(err.cause.code));
-			throw Object.assign(fail("network"), { retryable: !options.signal?.aborted && transportFailure });
+			throw Object.assign(fail("network"), { retryable: !callerAborted && transportFailure });
 		}
 	}
 	async function identity(idToken, clientId, nonce, expectedSubject) {
@@ -315,7 +324,7 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 					const clientId = params.get("client_id") || selected?.clientId;
 					if (!clientId || clientId === "dynamic_agent_client" || clientId.length > 512 || /[\s\x00-\x1f]/.test(clientId) || (selected && clientId !== selected.clientId) || !params.get("code")) throw fail("identity");
 					let body;
-					try { body = await grant({ grant_type: "authorization_code", client_id: clientId, code: params.get("code"), code_verifier: verifier, redirect_uri: redirectUri }, AbortSignal.any([abort.signal, AbortSignal.timeout(15000)])); }
+					try { body = await grant({ grant_type: "authorization_code", client_id: clientId, code: params.get("code"), code_verifier: verifier, redirect_uri: redirectUri }, abort.signal); }
 					catch (err) {
 						if (err.oauthCode === "invalid_grant" && !selected?.subject) retryRegistration = { clientId };
 						throw err;
@@ -380,7 +389,7 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 			const account = authorized(background, expected);
 			if (account.tokens.expiresAt <= Date.now() + 60000) {
 				const refreshEpoch = epoch;
-				const signal = AbortSignal.any([transportAbort.signal, ...(background ? [backgroundAbort.signal] : []), AbortSignal.timeout(15000)]);
+				const signal = background ? AbortSignal.any([transportAbort.signal, backgroundAbort.signal]) : transportAbort.signal;
 				let body;
 				try { body = await grant({ grant_type: "refresh_token", client_id: account.clientId, refresh_token: account.tokens.refreshToken }, signal); }
 				catch (err) {
@@ -434,7 +443,7 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 			if (!active()) return modelValue();
 			// Discovery is identity/scope authorization, not an invented model lease.
 			const token = await credential(false);
-			const discover = () => json(`${RESOURCE}/models`, { headers: { Authorization: `Bearer ${token.accessToken}` }, signal: AbortSignal.any([transportAbort.signal, AbortSignal.timeout(15000)]) });
+			const discover = () => json(`${RESOURCE}/models`, { headers: { Authorization: `Bearer ${token.accessToken}` }, signal: transportAbort.signal });
 			let body;
 			try {
 				body = await discover();

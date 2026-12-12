@@ -18,7 +18,7 @@ async function signed(client: string, nonce: string, subject = "scratch-user", o
 	return new SignJWT({ nonce, email: "dummy@example.invalid", ...overrides }).setProtectedHeader({ alg: "RS256", kid: "scratch-key" }).setIssuer("https://auth.openai.com").setSubject(subject).setAudience(client).setIssuedAt().setExpirationTime("1h").sign(privateKey);
 }
 function deferred<T = void>() { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { resolve, promise }; }
-function fixture(options: { state?: any; expires?: number; timeoutMs?: number; token?: (form: URLSearchParams, url: URL) => Promise<Response>; write?: (next: any) => Promise<void>; read?: () => void; change?: (push: any) => void; provider?: (target: string, init: RequestInit) => Promise<Response | undefined> } = {}) {
+function fixture(options: { state?: any; expires?: number; timeoutMs?: number; requestTimeoutMs?: number; token?: (form: URLSearchParams, url: URL) => Promise<Response>; write?: (next: any) => Promise<void>; read?: () => void; change?: (push: any) => void; provider?: (target: string, init: RequestInit) => Promise<Response | undefined> } = {}) {
 	let saved = structuredClone(options.state ?? initial());
 	let url!: URL;
 	let writeCount = 0;
@@ -28,6 +28,7 @@ function fixture(options: { state?: any; expires?: number; timeoutMs?: number; t
 		store: { async read() { options.read?.(); return structuredClone(saved); }, async write(next: any) { writeCount++; await options.write?.(next); saved = structuredClone(next); } },
 		openExternal: async (value: string) => { url = new URL(value); },
 		timeoutMs: options.timeoutMs ?? 5000,
+		requestTimeoutMs: options.requestTimeoutMs,
 		onChange: (push: any) => { options.change?.(push); if (!push.status.pending) changed.resolve(); },
 		fetch: async (target: string, init: RequestInit = {}) => {
 			const form = init.body instanceof URLSearchParams ? init.body : undefined;
@@ -264,6 +265,7 @@ test("transient coded transport failure retries discovery without retrying auth 
 	for (const [failure, retry] of [
 		[Object.assign(new Error("socket reset"), { code: "ECONNRESET" }), true],
 		[Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("socket reset"), { code: "ECONNRESET" }) }), true],
+		[new DOMException("timed out", "TimeoutError"), true],
 		[Object.assign(new Error("session expired"), { code: "expired" }), false],
 		[new DOMException("aborted", "AbortError"), false],
 	] as const) {
@@ -279,6 +281,45 @@ test("transient coded transport failure retries discovery without retrying auth 
 			assert.deepEqual(catalog.models.map((model: { id: string }) => model.id), retry ? ["gpt-5"] : []);
 		} finally { f.service.close(); }
 	}
+});
+
+test("catalog discovery never retries a 5xx response whose body reports invalid_grant (#199)", async () => {
+	for (const payload of [{ error: "invalid_grant" }, { error: { code: "invalid_grant" } }]) {
+		let attempts = 0;
+		const f = await loggedIn({ provider: async (target) => {
+			if (!target.endsWith("/models")) return undefined;
+			attempts++;
+			return Response.json(payload, { status: 503 });
+		} });
+		try {
+			const catalog = await f.service.models();
+			assert.deepEqual(catalog.models, []);
+			assert.equal(attempts, 1);
+		} finally { f.service.close(); }
+	}
+});
+
+test("catalog discovery retries when its own request timeout fires unless caller closed transport (#199)", async () => {
+	let attempts = 0;
+	const f = await loggedIn({
+		requestTimeoutMs: 25,
+		provider: async (target, init) => {
+			if (!target.endsWith("/models")) return undefined;
+			if (++attempts === 1) {
+				return await new Promise<Response>((_resolve, reject) => {
+					const onAbort = () => reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+					if (init.signal?.aborted) onAbort();
+					else init.signal?.addEventListener("abort", onAbort, { once: true });
+				});
+			}
+			return Response.json({ models: [{ slug: "gpt-5", display_name: "Scratch model", visibility: "list" }] });
+		},
+	});
+	try {
+		const catalog = await f.service.models();
+		assert.equal(attempts, 2);
+		assert.deepEqual(catalog.models, [{ id: "gpt-5", name: "Scratch model" }]);
+	} finally { f.service.close(); }
 });
 
 test("catalog discovery does not retry auth or rate limits or keep stale models after persistent failure", async () => {
