@@ -16,7 +16,6 @@ building or exercising it: plugins are trusted local code, not sandboxed extensi
 | [Drawing Pad](../plugins/drawing-pad/README.md) | Core source reference | Session-context actions, shortcuts, surfaces, learner-submission image attachment and acknowledgment-aware draft consumption |
 | [Rich code blocks](../plugins/rich-code-blocks/README.md) | Core source reference | Conditional fence renderers, additive instructions, settings synchronization, local assets and bounded rendering |
 | [Session Notes](../plugins/session-notes/README.md) | Core source reference | Session side panel, selection actions, editable Markdown and host syntax colours |
-| [Interactive Learning](../plugins/interactive-learning/README.md) | Desktop Core source reference | Local lesson drafts, 3D experiments and editable Teach and Practice prompts |
 
 Hello is the smallest place to begin. The official source projects are the primary
 substantial examples; read a route below for the extension point you need rather than

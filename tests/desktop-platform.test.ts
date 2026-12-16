@@ -328,6 +328,12 @@ describe("desktop packaging policy", () => {
 		assert.equal(config.publish[0].releaseType, "draft");
 	});
 
+	it("only checks the fork for desktop releases", () => {
+		assert.deepEqual(config.publish.map(({ provider, owner, repo }: Record<string, string>) => ({ provider, owner, repo })), [
+			{ provider: "github", owner: "rinopatrick", repo: "learnharness" },
+		]);
+	});
+
 	it("deb has public maintainer metadata and a matching desktop identity", () => {
 		const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 		assert.equal(pkg.author.name, "Amos Blomqvist");
