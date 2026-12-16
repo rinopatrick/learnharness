@@ -50,6 +50,7 @@ const { URL } = require("node:url");
 const SIDEBAR_AUTOCLOSE = 928;
 
 const PRODUCT_NAME = "LearnHarness";
+const moduleLinks = require("./module-links.cjs").moduleLinks();
 
 // APP NAME → userData (owner, 2026-10-10): the Application Support dir is
 // exactly "LearnHarness" in dev AND packaged. Packaged Electron would
@@ -144,12 +145,19 @@ if (process.argv.includes("--browser-service")) {
 	if (!app.requestSingleInstanceLock()) {
 		app.quit();
 	} else {
-		app.on("second-instance", () => {
-			const win = BrowserWindow.getAllWindows()[0];
+		moduleLinks.receive(process.argv.slice(1));
+		const receiveLaunch = (args) => {
+			const linked = moduleLinks.receive(args);
+			const win = [...trustedAppWindows][0] ?? (linked && reopenWindow?.());
 			if (win) {
 				if (win.isMinimized()) win.restore();
 				win.focus();
 			}
+		};
+		app.on("second-instance", (_event, argv) => receiveLaunch(argv));
+		app.on("open-url", (event, link) => {
+			event.preventDefault();
+			receiveLaunch([link]);
 		});
 		main().catch(handleFatalStartupError);
 	}
@@ -434,6 +442,11 @@ function createWindow(url, beforeLoad) {
 	});
 
 	trustedAppWindows.add(win);
+	const contents = win.webContents;
+	contents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+		if (mainFrame && !inPlace) moduleLinks.detach(contents);
+	});
+	contents.on("destroyed", () => moduleLinks.detach(contents));
 	win.once("closed", () => trustedAppWindows.delete(win));
 	const allowedOrigin = () => new URL(url).origin;
 	// Deny-by-default; the ONLY grants are media (mic/STT groundwork) and
@@ -954,6 +967,10 @@ async function main() {
 		appearance = normalizeAppearance(next);
 		nativeTheme.themeSource = themeSourceFor(appearance.mode);
 		for (const win of BrowserWindow.getAllWindows()) applyChrome(win);
+	});
+	ipcMain.on("lh:module-links-ready", event => {
+		if (trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) &&
+			trustedSender(event, new URL(url).origin, BrowserWindow)) moduleLinks.attach(event.sender);
 	});
 	reopenWindow = () => { chatgpt?.resume(); subscriptions?.resume(); return createWindow(url); };
 	app.on("activate", () => {

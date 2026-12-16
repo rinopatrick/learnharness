@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { changeSettings, initialSettings, newPattern, resetDetector } from "../src/double-slit.ts";
+import { validSlitProgress, type SlitProgress } from "../src/progress.ts";
+import { record } from "../src/records.ts";
+
+test("independent snapshots, revision conflicts and recovery after an interrupted save", t => {
+	const dir = mkdtempSync(join(tmpdir(), "lh-modules-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const open = (id: string) => record(dir, id, (value): value is SlitProgress => validSlitProgress(value, id, 4));
+	const moduleId = "double-slit";
+	const detector = changeSettings({ active: { ...newPattern(initialSettings), count: 500 } }, { particle: "electron" });
+	detector.active.count = 120;
+	const snapshot: SlitProgress = { moduleId, detector, tour: { status: "paused", step: 2 } };
+	const first = open(moduleId).write(0, snapshot);
+	assert.deepEqual(open(moduleId).read(), first);
+	assert.equal(open("another").read(), undefined);
+	assert.throws(() => open("another").write(0, snapshot), /Invalid/);
+	assert.throws(() => open("../outside"), /Invalid/);
+	assert.throws(() => open(moduleId).write(0, snapshot), /changed/);
+	assert.throws(() => open(moduleId).write(1, { ...snapshot, tour: { step: 4, status: "free" } }), /Invalid/);
+	assert.throws(() => open(moduleId).write(1, Object.assign({ reasoning: "private" }, snapshot)), /Invalid/);
+	const reset = open(moduleId).write(1, { ...snapshot, detector: resetDetector(detector) });
+	assert.equal(reset.value.detector.active.count, 0);
+	assert.equal(reset.value.detector.frozen?.count, 500);
+	assert.deepEqual(reset.value.tour, snapshot.tour);
+	const path = join(dir, moduleId + ".json");
+	writeFileSync(path, "{");
+	assert.deepEqual(open(moduleId).read(), first);
+	writeFileSync(path + ".bak", "{");
+	assert.throws(() => open(moduleId).write(0, snapshot), /recover/);
+	assert.equal(readFileSync(path, "utf8"), "{");
+});
