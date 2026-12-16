@@ -15,6 +15,7 @@ import type { PluginAgentService } from "../core/plugin-agents.ts";
 import type { PluginWorkerService } from "../core/plugin-workers.ts";
 import type { ServerEvent } from "../core/events.ts";
 import { safePluginDataDirectory } from "../store/plugin-data-paths.ts";
+import { clearStorageIncident, recordStorageIncident, writeRollingBackupSync } from "../store/storage-safety.ts";
 import { compareCommunityVersions, compatibleCommunityRelease, REPOSITORY_PATTERN, SHA256_PATTERN, type CommunityFeed, type CommunityListing, type CommunityRelease } from "../core/community-catalog.ts";
 import type { PluginUpdateSettings } from "../core/plugin-update-settings.ts";
 import { CatalogRollbackError, catalogTreeDigest, publishCatalogFiles, publishCatalogInstall, recoverCatalogPublications, removeCatalogFiles, retireCatalogRecovery, type CatalogRecovery } from "./community-plugin-files.ts";
@@ -134,7 +135,22 @@ function readStateSource(filename: string): Buffer | undefined {
 	if (!fs.lstatSync(/* turbopackIgnore: true */ filename).isFile() || fs.lstatSync(/* turbopackIgnore: true */ filename).isSymbolicLink()) throw new Error("Unsafe plugins-state.json");
 	return fs.readFileSync(/* turbopackIgnore: true */ filename);
 }
-function readState(filename: string): State { return parseState(readStateSource(filename)); }
+function readState(filename: string): State {
+	const fileName = path.basename(filename);
+	try {
+		const parsed = parseState(readStateSource(filename));
+		clearStorageIncident("plugins-state", fileName);
+		return parsed;
+	} catch (error) {
+		recordStorageIncident({
+			store: "plugins-state",
+			fileName,
+			kind: "unreadable",
+			message: `${fileName} is invalid or unreadable; plugins remain stopped fail-closed until it is repaired or restored from backup.`,
+		});
+		throw error;
+	}
+}
 function parseState(source: Buffer | undefined): State {
 	if (source === undefined) return { version: 1, enabled: Object.create(null), communityEnabled: false, catalog: Object.create(null), automaticUpdates: Object.create(null) };
 	const value: unknown = JSON.parse(source.toString("utf8"));
@@ -171,11 +187,19 @@ function writeState(filename: string, state: State | Buffer): void {
 		const optedIn = Object.keys(automaticUpdates).sort().map(id => ({ id, repository: automaticUpdates[id] }));
 		serialized = JSON.stringify(optedIn.length ? { ...existing, automaticUpdates: optedIn } : existing);
 	}
+	writeRollingBackupSync(filename, {
+		mode: 0o600,
+		validate(parsed) {
+			try { parseState(Buffer.from(JSON.stringify(parsed))); return true; }
+			catch { return false; }
+		},
+	});
 	const temp = `${filename}.${randomUUID()}.tmp`;
 	try {
 		const fd = fs.openSync(/* turbopackIgnore: true */ temp, "wx", 0o600);
 		try { fs.writeFileSync(fd, serialized); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 		fs.renameSync(/* turbopackIgnore: true */ temp, /* turbopackIgnore: true */ filename);
+		clearStorageIncident("plugins-state", path.basename(filename));
 	} catch (error) {
 		if (exists(temp)) fs.unlinkSync(/* turbopackIgnore: true */ temp);
 		throw error;

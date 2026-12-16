@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -22,6 +22,22 @@ function replace(file: string, text: string) {
 	}
 }
 
+function quarantine(file: string, raw: string) {
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const hash = createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 8);
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const dest = `${file}.corrupt-${stamp}-${hash}${attempt === 0 ? "" : `-${attempt}`}`;
+		try {
+			const fd = openSync(dest, "wx", 0o600);
+			try { writeFileSync(fd, raw, "utf8"); fsyncSync(fd); } finally { closeSync(fd); }
+			return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "EEXIST") continue;
+			return;
+		}
+	}
+}
+
 export interface RecordEntry<T> {
 	version: 1;
 	revision: number;
@@ -36,18 +52,28 @@ export function record<T>(directory: string, name: string, valid: (value: unknow
 	const backup = file + ".bak";
 	function read(): RecordEntry<T> | undefined {
 		let damaged = false;
-		for (const path of [file, backup]) {
+		let primaryCorruptRaw: string | undefined;
+		for (const [index, target] of [file, backup].entries()) {
 			let text: string;
-			try { text = readFileSync(path, "utf8"); }
+			try { text = readFileSync(target, "utf8"); }
 			catch (error) { if (missing(error)) continue; throw error; }
 			let entry: RecordEntry<T>;
 			try { entry = JSON.parse(text); }
-			catch { damaged = true; continue; }
+			catch {
+				damaged = true;
+				if (index === 0) primaryCorruptRaw = text;
+				continue;
+			}
 			if (entry?.version != null && entry.version !== 1) throw new Error("Unsupported record version.");
 			if (entry?.version === 1 && Number.isSafeInteger(entry.revision) && entry.revision > 0 && valid(entry.value)) {
+				if (index === 1 && primaryCorruptRaw !== undefined) {
+					quarantine(file, primaryCorruptRaw);
+					replace(file, text);
+				}
 				return entry;
 			}
 			damaged = true;
+			if (index === 0) primaryCorruptRaw = text;
 		}
 		if (damaged) throw new Error("Could not recover the saved record. Your files are unchanged.");
 	}

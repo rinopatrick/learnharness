@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 
 function atomicWrite(file, content) {
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -15,6 +15,67 @@ function atomicWrite(file, content) {
     try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
 }
+
+function isValidState(state) {
+  return Boolean(
+    state && typeof state === 'object' && !Array.isArray(state) &&
+    state.version === 1 && Number.isSafeInteger(state.revision) &&
+    Array.isArray(state.decks) && Array.isArray(state.reviews) && Array.isArray(state.batches) &&
+    state.propositions && typeof state.propositions === 'object' &&
+    state.settings && typeof state.settings === 'object'
+  );
+}
+
+function writeRollingBackup(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return; }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isValidState(parsed)) return;
+  } catch { return; }
+  const bak = `${file}.bak`;
+  const bakStat = fs.lstatSync(bak, { throwIfNoEntry: false });
+  if (bakStat && bakStat.isSymbolicLink()) fs.unlinkSync(bak);
+  const fd = fs.openSync(bak, 'w', 0o600);
+  try { fs.writeFileSync(fd, raw, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function quarantineCorrupt(file, raw) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const hash = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const suffix = attempt === 0 ? `${stamp}-${hash}` : `${stamp}-${hash}-${attempt}`;
+    const dest = `${file}.corrupt-${suffix}`;
+    try {
+      const fd = fs.openSync(dest, 'wx', 0o600);
+      try { fs.writeFileSync(fd, raw, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      return dest;
+    } catch (error) {
+      if (error.code === 'EEXIST') continue;
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function tryRecoverFromBackup(file, corruptRaw) {
+  const bak = `${file}.bak`;
+  const bakStat = fs.lstatSync(bak, { throwIfNoEntry: false });
+  if (!bakStat || bakStat.isSymbolicLink() || !bakStat.isFile()) return null;
+  let bakRaw;
+  let parsed;
+  try {
+    bakRaw = fs.readFileSync(bak, 'utf8');
+    parsed = JSON.parse(bakRaw);
+  } catch { return null; }
+  if (!isValidState(parsed)) return null;
+  quarantineCorrupt(file, corruptRaw);
+  atomicWrite(file, bakRaw);
+  return parsed;
+}
+
 // Keep retry receipts separate from card text so deletion can be physical.
 function migrate(state) {
   let changed = false;
@@ -53,15 +114,34 @@ function openStore(directory) {
   fs.mkdirSync(directory, { recursive: true });
   const file = path.join(directory, 'flashcards.json');
   let state;
-  try { state = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  let raw;
+  let missing = false;
+  try { raw = fs.readFileSync(file, 'utf8'); }
   catch (error) {
     if (error.code !== 'ENOENT') throw new Error(`Could not read Flashcards data: ${error.message}`);
-    state = { version: 1, revision: 0, settings: defaults(), decks: [], propositions: {}, reviews: [], batches: [] };
+    missing = true;
   }
-  if (state.version !== 1 || !Number.isSafeInteger(state.revision) || !Array.isArray(state.decks) || !Array.isArray(state.reviews) || !Array.isArray(state.batches) || !state.propositions || !state.settings) throw new Error('Unsupported or invalid Flashcards data. No data was changed.');
+  if (missing) {
+    state = { version: 1, revision: 0, settings: defaults(), decks: [], propositions: {}, reviews: [], batches: [] };
+  } else {
+    try {
+      state = JSON.parse(raw);
+    } catch (error) {
+      const recovered = tryRecoverFromBackup(file, raw);
+      if (!recovered) throw new Error(`Could not read Flashcards data: ${error.message}`);
+      state = recovered;
+    }
+    if (!isValidState(state)) {
+      const futureVersion = state && typeof state === 'object' && !Array.isArray(state) && typeof state.version === 'number' && state.version > 1;
+      const recovered = futureVersion ? null : tryRecoverFromBackup(file, raw);
+      if (!recovered) throw new Error('Unsupported or invalid Flashcards data. No data was changed.');
+      state = recovered;
+    }
+  }
   const migrated = structuredClone(state);
   if (migrate(migrated)) {
     migrated.revision++;
+    writeRollingBackup(file);
     atomicWrite(file, JSON.stringify(migrated));
     state = migrated;
   }
@@ -78,6 +158,7 @@ function openStore(directory) {
       const next = structuredClone(state);
       const result = update(next);
       next.revision++;
+      writeRollingBackup(file);
       atomicWrite(file, JSON.stringify(next));
       state = next;
       return result;

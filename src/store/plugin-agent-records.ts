@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { sameAntigravityResume, validAntigravityResume, type StoredPluginAgentRecord } from "../core/antigravity-resume.ts";
 import type { PluginAgentRecordStore } from "../core/ports.ts";
+import { clearStorageIncident, recoverJsonFromBackupSync, writeRollingBackupSync } from "./storage-safety.ts";
 
 function safeId(id: string): void {
 	if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error("Invalid plugin agent identifier");
@@ -42,8 +43,39 @@ export function createPluginAgentRecordStore(directory: string): PluginAgentReco
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
 			throw error;
 		}
-		try { return validate(JSON.parse(text), id); }
-		catch (error) { throw new Error(`Unable to read plugin agent record ${id}`, { cause: error }); }
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(text);
+		} catch (error) {
+			const recovery = recoverJsonFromBackupSync<StoredPluginAgentRecord>(
+				file,
+				text,
+				(candidate) => {
+					try { return { valid: true, value: validate(candidate, id) }; }
+					catch { return { valid: false }; }
+				},
+				{ store: "plugin-agents", mode: 0o600, trailingNewline: true },
+			);
+			if (recovery.recovered) return recovery.value;
+			throw new Error(`Unable to read plugin agent record ${id}`, { cause: error });
+		}
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof (parsed as { version?: unknown }).version === "number" && (parsed as { version: number }).version > 1) {
+			throw new Error(`Unable to read plugin agent record ${id}`);
+		}
+		try { return validate(parsed, id); }
+		catch (error) {
+			const recovery = recoverJsonFromBackupSync<StoredPluginAgentRecord>(
+				file,
+				text,
+				(candidate) => {
+					try { return { valid: true, value: validate(candidate, id) }; }
+					catch { return { valid: false }; }
+				},
+				{ store: "plugin-agents", mode: 0o600, trailingNewline: true },
+			);
+			if (recovery.recovered) return recovery.value;
+			throw new Error(`Unable to read plugin agent record ${id}`, { cause: error });
+		}
 	};
 	return {
 		resumeNamespace: fs.realpathSync(root),
@@ -69,6 +101,13 @@ export function createPluginAgentRecordStore(directory: string): PluginAgentReco
 			}
 			const body = `${JSON.stringify(next, null, "\t")}\n`;
 			validate(JSON.parse(body), record.id);
+			writeRollingBackupSync(file, {
+				mode: 0o600,
+				validate(candidate) {
+					try { validate(candidate, record.id); return true; }
+					catch { return false; }
+				},
+			});
 			const temporary = path.join(root, `.${record.id}.${randomUUID()}.tmp`);
 			let fd: number | undefined;
 			try {
@@ -77,6 +116,7 @@ export function createPluginAgentRecordStore(directory: string): PluginAgentReco
 				fs.fsyncSync(fd);
 				fs.closeSync(fd); fd = undefined;
 				fs.renameSync(temporary, file);
+				clearStorageIncident("plugin-agents", path.basename(file));
 			} finally {
 				if (fd !== undefined) fs.closeSync(fd);
 				try { fs.unlinkSync(temporary); }

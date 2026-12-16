@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -30,6 +30,9 @@ test("independent snapshots, revision conflicts and recovery after an interrupte
 	const path = join(dir, moduleId + ".json");
 	writeFileSync(path, "{");
 	assert.deepEqual(open(moduleId).read(), first);
+	assert.ok(readdirSync(dir).some(name => name.startsWith(moduleId + ".json.corrupt-")));
+	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), first);
+	writeFileSync(path, "{");
 	writeFileSync(path + ".bak", "{");
 	assert.throws(() => open(moduleId).write(0, snapshot), /recover/);
 	assert.equal(readFileSync(path, "utf8"), "{");

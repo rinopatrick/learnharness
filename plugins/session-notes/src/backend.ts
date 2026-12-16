@@ -86,9 +86,22 @@ export function activate(ctx: Context): () => Promise<void> {
       const temporary = path.join(ctx.dataDirectory, `.note-${randomUUID()}.tmp`);
       const stage = await open(temporary, "wx", 0o600);
       try {
-        try { await stage.writeFile(content); } finally { await stage.close(); }
+        try {
+          await stage.writeFile(content);
+          await stage.sync();
+        } finally { await stage.close(); }
         if ((await readFile(file)).revision !== expected) return { status: "conflict" };
         requireSession(sessionId);
+        if (prior.revision !== null) {
+          const backup = `${file}.bak`;
+          const bakStat = await lstat(backup).catch(() => null);
+          if (bakStat?.isSymbolicLink()) await rm(backup, { force: true });
+          const bakHandle = await open(backup, "w", 0o600);
+          try {
+            await bakHandle.writeFile(Buffer.from(prior.text, "utf8"));
+            await bakHandle.sync();
+          } finally { await bakHandle.close(); }
+        }
         await rename(temporary, file);
         return { status: "saved", revision };
       } finally { await rm(temporary, { force: true }); }

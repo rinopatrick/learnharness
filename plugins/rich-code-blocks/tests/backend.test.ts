@@ -39,7 +39,7 @@ test("all-off startup is nonwriting; only accepted toggles contribute exact prob
     assert.equal(host.events.length, 3);
     const disk = fs.readFileSync(path.join(directory, "settings.json"), "utf8");
     assert.equal(parseSettings(JSON.parse(disk)).revision, 3);
-    assert.deepEqual(fs.readdirSync(directory), ["settings.json"]);
+    assert.deepEqual(fs.readdirSync(directory).sort(), ["settings.json", "settings.json.bak"]);
     host.call("set-family", { family: "chemicalStructures", enabled: true });
     assert.equal(host.events.length, 3, "Idempotent accepted values don't rewrite or emit.");
     assert.throws(() => host.call("set-family", { family: "chemicalStructures", enabled: "yes" }));
@@ -56,6 +56,12 @@ test("all-off startup is nonwriting; only accepted toggles contribute exact prob
     assert.equal(second.instructions.size, 0, "Disabling every family removes every role's instructions.");
     second.controller.abort(); assert.throws(() => second.call("set-family", { family: "technicalDiagrams", enabled: false }));
     disposeSecond();
+    // Corrupting settings.json recovers from rolling .bak and quarantines the corrupt file.
+    fs.writeFileSync(path.join(directory, "settings.json"), "{corrupt", "utf8");
+    const recoveredHost = fixture(directory); const disposeRecovered = recoveredHost.activate();
+    assert.equal(parseSettings(recoveredHost.call("get-settings")).revision, 5);
+    assert.ok(fs.readdirSync(directory).some(name => name.startsWith("settings.json.corrupt-")));
+    disposeRecovered();
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 });
 

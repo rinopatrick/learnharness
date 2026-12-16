@@ -58,6 +58,12 @@ export async function register() {
 					} catch (error) {
 						console.error("[jobs] Startup job recovery failed:", error);
 					}
+					try {
+						const { runScheduledProfileBackupIfDue } = await import("./src/server/profile-backups.ts");
+						runScheduledProfileBackupIfDue();
+					} catch (error) {
+						console.error("[backups] Scheduled profile backup failed:", error);
+					}
 				}
 			})();
 		};
