@@ -825,7 +825,7 @@ async function main() {
 				log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
 				try {
 					const child = await startServer(new URL(url).port);
-					await waitForPackagedServer(url, child, { signal: startup.signal });
+					await waitForPackagedServer(url, child, { signal: startup.signal, log });
 					if (startup.signal.aborted) return;
 					startupRetrying = false;
 					log(`server up: ${url}`);
