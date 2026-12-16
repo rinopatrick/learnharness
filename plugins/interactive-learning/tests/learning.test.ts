@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { PluginBackendContext, PluginInferenceRequest, GraphNode } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
-import { eligible, extract, pilot, search } from "../src/catalog.ts";
+import { builtInCards, eligible, extract, pilot, search } from "../src/catalog.ts";
 import { validLesson } from "../src/definition.ts";
 import { orbit } from "../src/orbit.ts";
 
@@ -54,14 +54,14 @@ function fixture(t: TestContext) {
 
 test("local discovery, repeated questions, bookmarks, collection, independent progress and removal", async t => {
 	const { call, create, sources, calls } = fixture(t);
-	assert.deepEqual((await call("search", "")).cards, [pilot]);
+	assert.deepEqual((await call("search", "")).cards, builtInCards);
 	assert.equal((await call("search", "gerhana")).cards.length, 0);
 	assert.equal(await call("open", "unknown"), null);
 	assert.equal(calls.length, 0);
 	const first = (await create()).moduleId;
 	const state = { moduleId: first, tour: { status: "paused", step: 0 }, inclination: 0, position: 0 };
 	assert.equal(await call("save", { moduleId: first, progress: state, revision: 0 }), 1);
-	assert.equal((await call("search", "")).cards.length, 1);
+	assert.equal((await call("search", "")).cards.length, builtInCards.length);
 	assert.equal((await call("search", question)).cards[0].moduleId, first);
 	assert.equal((await call("search", "eclipse")).cards[0].moduleId, first);
 	const second = (await create()).moduleId;
@@ -70,7 +70,7 @@ test("local discovery, repeated questions, bookmarks, collection, independent pr
 	assert.deepEqual((await call("open", first)).progress, state);
 	await call("add", first);
 	await call("add", first);
-	assert.equal((await call("search", "")).cards.length, 2);
+	assert.equal((await call("search", "")).cards.length, builtInCards.length + 1);
 	assert.equal((await call("search", "gerhana")).cards.length, 2);
 	assert.deepEqual((await call("open", first)).available, [true]);
 	sources.length = 0;
@@ -203,7 +203,7 @@ test("collection removal, renaming, deletion, and drafts separation protect buil
 
 	// Uncollected draft appears in drafts (not cards) on empty search, and stays out of recommendations.
 	const initial = await call("search", "");
-	assert.deepEqual(initial.cards, [pilot]);
+	assert.deepEqual(initial.cards, builtInCards);
 	assert.equal(initial.drafts.length, 1);
 	assert.equal(initial.drafts[0].moduleId, created);
 	assert.equal(initial.drafts[0].collected, false);
@@ -218,13 +218,13 @@ test("collection removal, renaming, deletion, and drafts separation protect buil
 	// Adding moves draft to collection; removing returns it to drafts without losing progress.
 	await call("add", created);
 	let home = await call("search", "");
-	assert.equal(home.cards.length, 2);
+	assert.equal(home.cards.length, builtInCards.length + 1);
 	assert.equal(home.drafts.length, 0);
 	assert.equal((await call("open", created)).collected, true);
 
 	await call("removeFromCollection", created);
 	home = await call("search", "");
-	assert.equal(home.cards.length, 1);
+	assert.equal(home.cards.length, builtInCards.length);
 	assert.equal(home.drafts.length, 1);
 	assert.equal((await call("open", created)).collected, false);
 	assert.deepEqual((await call("open", created)).progress, state);
@@ -246,7 +246,7 @@ test("collection removal, renaming, deletion, and drafts separation protect buil
 	assert.equal(await call("delete", created), true);
 	assert.equal(await call("open", created), null);
 	home = await call("search", "");
-	assert.deepEqual(home.cards, [pilot]);
+	assert.deepEqual(home.cards, builtInCards);
 	assert.deepEqual(home.drafts, []);
 	assert.equal((await call("search", "Solar Eclipse Tilt")).cards.length, 0);
 	await assert.rejects(call("delete", created), /not found/i);

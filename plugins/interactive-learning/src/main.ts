@@ -1,5 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { pilot, type Card, type Topic } from "./catalog.ts";
+import { isBuiltIn, type Card, type Topic } from "./catalog.ts";
 import { experiment } from "./experiment.ts";
 import { button, el, row, errorText } from "./ui.ts";
 
@@ -61,11 +61,11 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 			}, "il-card");
 			const art = el("span", "", "il-art il-" + c.scene);
 			art.setAttribute("aria-hidden", "true");
-			card.append(art, el("strong", c.title), el("small", c.moduleId === pilot.moduleId ? "Built-in" :
+			card.append(art, el("strong", c.title), el("small", isBuiltIn(c.moduleId) ? "Built-in" :
 				c.collected ? "Collection" : "Draft · " + c.moduleId.slice(0, 8)));
 			slot.append(card);
 			item.append(slot);
-			if (c.moduleId !== pilot.moduleId) {
+			if (!isBuiltIn(c.moduleId)) {
 				const editor = el("div", "", "il-card-editor");
 				editor.hidden = true;
 				let mode: "rename" | "delete" | null = null;
@@ -239,7 +239,7 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 				shelf("Search results", cards);
 				showTopics(results, topics, true);
 			} else {
-				shelf("Built-in modules", cards.filter(c => c.moduleId === pilot.moduleId));
+				shelf("Built-in modules", cards.filter(c => isBuiltIn(c.moduleId)));
 				shelf("Collection", cards.filter(c => c.collected));
 				if (drafts.length) {
 					const details = el("details", "", "il-drafts");

@@ -179,8 +179,50 @@ async function smoke() {
 	await run("mount.abort()");
 	await new Promise(resolve => setTimeout(resolve, 80));
 	assert.equal(await operations.get("open")(moduleId), null);
+
+	// Smoke-test all 6 new built-in 3D simulation families in real WebGL.
+	const newBuiltIns = [
+		{ id: "gradient-descent", expect: /Loss/, extraCheck: async () => {
+			await run('clickButton("5×"); clickButton("Play simulation")');
+			let text = "";
+			for (let i = 0; i < 20; i++) {
+				await new Promise(resolve => setTimeout(resolve, 100));
+				text = await run('document.querySelector("output").textContent');
+				if (/Step [1-9]/.test(text)) break;
+			}
+			await run('clickButton("Pause simulation")');
+			assert.match(text, /Step [1-9]/, "errors=" + JSON.stringify(errors) + " hidden=" + await run('document.hidden'));
+		} },
+		{ id: "snell-optics", expect: /Refracted/, extraCheck: async () => {
+			await run('(() => { const r = document.querySelector("input[type=range]"); r.value = 60; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change")); })()');
+			assert.match(await run('document.querySelector("output").textContent'), /Total internal reflection/);
+		} },
+		{ id: "vsepr-geometry", expect: /Tetrahedral/, extraCheck: async () => {
+			await run('(() => { const r = document.querySelectorAll("input[type=range]")[1]; r.value = 1; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change")); })()');
+			assert.match(await run('document.querySelector("output").textContent'), /Seesaw|Trigonal pyramidal/);
+		} },
+		{ id: "harmonic-oscillator", expect: /Underdamped/, extraCheck: async () => {
+			assert.equal(await run('document.querySelectorAll(".il-wave-canvas").length'), 1);
+		} },
+		{ id: "electric-field", expect: /kN\/C/ },
+		{ id: "linear-transforms", expect: /det\(A\)/, extraCheck: async () => {
+			await run('clickButton("Reset identity")');
+			assert.match(await run('document.querySelector("output").textContent'), /det\(A\) = 1\.00/);
+		} },
+	];
+	for (const sim of newBuiltIns) {
+		await win.loadFile(page, { query: { moduleId: sim.id } });
+		await mountView(sim.id);
+		await new Promise(resolve => setTimeout(resolve, 220));
+		assert.equal(await run('document.querySelectorAll(".il-stage canvas").length'), 1, sim.id);
+		assert.ok(await run('document.querySelectorAll(".il-stage .il-label").length >= 2'), sim.id);
+		assert.match(await run('document.querySelector("output").textContent'), sim.expect, sim.id);
+		if (sim.extraCheck) await sim.extraCheck();
+		await run("mount.abort()");
+	}
+
 	assert.deepEqual(errors, []);
-	console.log("Electron WebGL, playback, curve, labels, comparison, tour, Practice draft, reset, restore, launcher drafts, rename, collection toggle, and delete passed.");
+	console.log("Electron WebGL, all 7 built-in 3D families, playback, curve, labels, comparison, tour, Practice draft, reset, restore, launcher drafts, rename, collection toggle, and delete passed.");
 	win.destroy();
 }
 app.whenReady().then(smoke).then(() => finish(0), error => { console.error(error); finish(1); });

@@ -3,16 +3,23 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
 import {
-	eligible, evidenceText, extract, extractSessionTexts, pilot, rankEvidenceForQuestion,
-	recent, recommendations, sameEvidence, sceneCoreMatch, scenes, search, topic, type Card, type Scene,
+	builtInCards, eligible, evidenceText, extract, extractSessionTexts, isBuiltIn,
+	rankEvidenceForQuestion, recent, recommendations, sameEvidence, sceneCoreMatch,
+	scenes, search, topic, type Card, type Scene,
 } from "./catalog.ts";
-import { builtIn, draftId, safeText, validDefinition, type Definition } from "./definition.ts";
+import { builtInDefinitions, draftId, safeText, validDefinition, type Definition } from "./definition.ts";
 import {
 	contextEvidence, infer, inferModelCheck, parseLesson, parseModelCheckedLesson,
 	parseSuggestions, requiredControls,
 } from "./inference.ts";
 import { fields, validSlitProgress, validTour, type SlitProgress, type Tour } from "./progress.ts";
 import { record } from "./records.ts";
+import { validFieldsProgress, type FieldsProgress } from "./sims/fields.ts";
+import { validGradientProgress, type GradientProgress } from "./sims/gradient.ts";
+import { validLinearProgress, type LinearProgress } from "./sims/linear.ts";
+import { validMoleculeProgress, type MoleculeProgress } from "./sims/molecule.ts";
+import { validOpticsProgress, type OpticsProgress } from "./sims/optics.ts";
+import { validOscillatorProgress, type OscillatorProgress } from "./sims/oscillator.ts";
 
 export interface OrbitProgress {
 	moduleId: string;
@@ -20,14 +27,30 @@ export interface OrbitProgress {
 	inclination: number;
 	position: number;
 }
-export type Progress = SlitProgress | OrbitProgress;
+export type Progress =
+	| SlitProgress
+	| OrbitProgress
+	| GradientProgress
+	| OpticsProgress
+	| MoleculeProgress
+	| OscillatorProgress
+	| FieldsProgress
+	| LinearProgress;
 
 function compatible(def: Definition, value: unknown): value is Progress {
 	const steps = def.lesson.tour.length;
 	if (def.scene === "interference") return validSlitProgress(value, def.moduleId, steps);
-	return fields(value, ["moduleId", "tour", "inclination", "position"]) && value.moduleId === def.moduleId &&
-		validTour(value.tour, steps) && typeof value.inclination === "number" && value.inclination >= 0 && value.inclination <= 10 &&
-		typeof value.position === "number" && value.position >= 0 && value.position <= 360;
+	if (def.scene === "shadow" || def.scene === "phase") {
+		return fields(value, ["moduleId", "tour", "inclination", "position"]) && value.moduleId === def.moduleId &&
+			validTour(value.tour, steps) && typeof value.inclination === "number" && value.inclination >= 0 && value.inclination <= 10 &&
+			typeof value.position === "number" && value.position >= 0 && value.position <= 360;
+	}
+	if (def.scene === "gradient") return validGradientProgress(value, def.moduleId, steps);
+	if (def.scene === "optics") return validOpticsProgress(value, def.moduleId, steps);
+	if (def.scene === "molecule") return validMoleculeProgress(value, def.moduleId, steps);
+	if (def.scene === "oscillator") return validOscillatorProgress(value, def.moduleId, steps);
+	if (def.scene === "fields") return validFieldsProgress(value, def.moduleId, steps);
+	return validLinearProgress(value, def.moduleId, steps);
 }
 
 export function activate(ctx: PluginBackendContext) {
@@ -37,11 +60,11 @@ export function activate(ctx: PluginBackendContext) {
 	const definition = (id: string) => record(definitions, id, (v): v is Definition => validDefinition(v) && v.moduleId === id);
 	const progress = (def: Definition) => record(join(dir, "progress"), def.moduleId, (v): v is Progress => compatible(def, v));
 	function lookup(id: unknown) {
-		if (id === pilot.moduleId) return builtIn;
+		if (typeof id === "string" && isBuiltIn(id)) return builtInDefinitions[id];
 		if (typeof id === "string" && draftId(id)) return definition(id).read()?.value;
 	}
 	function catalog(): Card[] {
-		const cards = [pilot];
+		const cards = [...builtInCards];
 		if (!existsSync(definitions)) return cards;
 		const members = collection.read()?.value ?? [];
 		const memberSet = new Set(members);
@@ -72,7 +95,7 @@ export function activate(ctx: PluginBackendContext) {
 		const trimmed = input.trim();
 		return {
 			cards: search(cards, input),
-			drafts: trimmed ? [] : cards.filter(c => c.moduleId !== pilot.moduleId && !c.collected),
+			drafts: trimmed ? [] : cards.filter(c => !isBuiltIn(c.moduleId) && !c.collected),
 			topics: trimmed ? [topic(input, "", cards, items, sessionTexts)] :
 				recommendations(ctx.learning.listSessions(), graph.propositions, cards, items, sessionTexts),
 		};
@@ -83,18 +106,18 @@ export function activate(ctx: PluginBackendContext) {
 		const saved = progress(def).read();
 		const current = def.evidence.length ? loadEvidence().items : [];
 		return { def, revision: saved?.revision ?? 0, progress: saved?.value ?? null,
-			collected: def !== builtIn && !!collection.read()?.value.includes(def.moduleId),
+			collected: !isBuiltIn(def.moduleId) && !!collection.read()?.value.includes(def.moduleId),
 			available: def.evidence.map(e => current.some(c => sameEvidence(e, c))) };
 	});
 	ctx.handle("add", id => {
-		if (id === pilot.moduleId) throw new Error("Built-in modules are always available.");
+		if (isBuiltIn(id)) throw new Error("Built-in modules are always available.");
 		if (typeof id !== "string" || !draftId(id) || !lookup(id)) throw new Error("Module not found.");
 		const saved = collection.read();
 		if (!saved?.value.includes(id)) collection.write(saved?.revision ?? 0, [...(saved?.value ?? []), id]);
 		return true;
 	});
 	ctx.handle("removeFromCollection", id => {
-		if (id === pilot.moduleId) throw new Error("Built-in modules cannot be removed.");
+		if (isBuiltIn(id)) throw new Error("Built-in modules cannot be removed.");
 		if (typeof id !== "string" || !draftId(id) || !lookup(id)) throw new Error("Module not found.");
 		const saved = collection.read();
 		if (saved?.value.includes(id)) {
@@ -106,7 +129,7 @@ export function activate(ctx: PluginBackendContext) {
 		if (!fields(input, ["moduleId", "title"]) || typeof input.moduleId !== "string" || typeof input.title !== "string") {
 			throw new Error("Invalid rename request.");
 		}
-		if (input.moduleId === pilot.moduleId) throw new Error("Built-in modules cannot be renamed.");
+		if (isBuiltIn(input.moduleId)) throw new Error("Built-in modules cannot be renamed.");
 		if (!draftId(input.moduleId)) throw new Error("Module not found.");
 		const title = input.title.trim();
 		if (!safeText(title, 100)) throw new Error("Title must be 1–100 characters without links, code, or formulas.");
@@ -118,7 +141,7 @@ export function activate(ctx: PluginBackendContext) {
 		return { title };
 	});
 	ctx.handle("delete", id => {
-		if (id === pilot.moduleId) throw new Error("Built-in modules cannot be deleted.");
+		if (isBuiltIn(id)) throw new Error("Built-in modules cannot be deleted.");
 		if (typeof id !== "string" || !draftId(id)) throw new Error("Module not found.");
 		const store = definition(id);
 		const current = store.read();

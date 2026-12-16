@@ -62,6 +62,12 @@
 .il-interference::after { transform: scaleX(-1); }
 .il-shadow, .il-phase { background: radial-gradient(circle at 53% 50%,#0a1625 0 25%,transparent 26%), radial-gradient(circle at 50% 50%,#ffda85 0 25%,#995337 26%,#222337 38%,#091322 60%); }
 .il-phase { background: radial-gradient(circle at 55% 45%,#122338 0 24%,transparent 25%),radial-gradient(circle,#defaff 0 26%,#193449 27%,#091322 60%); }
+.il-gradient { background: radial-gradient(circle at 68% 36%, #ff7a59 0 8%, transparent 10%), repeating-radial-gradient(ellipse at 32% 62%, #16324f 0 8px, #2a9d8f 9px 14px, #f4a261 15px 17px); }
+.il-optics { background: linear-gradient(135deg, transparent 47%, #ffe066 48.5%, #ffe066 51.5%, transparent 53%), linear-gradient(180deg, #102542 0 50%, #0d3b4c 50% 100%); }
+.il-molecule { background: radial-gradient(circle at 50% 50%, #38bdf8 0 14%, transparent 15%), radial-gradient(circle at 26% 32%, #f4f1de 0 9%, transparent 10%), radial-gradient(circle at 74% 32%, #f4f1de 0 9%, transparent 10%), radial-gradient(circle at 50% 80%, #ffd166 0 11%, transparent 13%), #0e2032; }
+.il-oscillator { background: repeating-linear-gradient(115deg, transparent 0 12px, #72efdd88 12px 15px, transparent 15px 24px), radial-gradient(circle at 72% 50%, #38bdf8 0 16%, transparent 18%), #0c1b2e; }
+.il-fields { background: radial-gradient(circle at 28% 50%, #ff5d73 0 12%, #ff5d7344 26%, transparent 45%), radial-gradient(circle at 72% 50%, #4ea8de 0 12%, #4ea8de44 26%, transparent 45%), #0b192c; }
+.il-linear { background: linear-gradient(112deg, transparent 42%, #38bdf844 43% 68%, transparent 69%), linear-gradient(24deg, transparent 36%, #8ac92666 37% 39%, transparent 40%), linear-gradient(0deg, transparent 62%, #ff595e88 63% 66%, transparent 67%), #0d1d31; }
 .il-card:is(:hover, :focus-visible) { transform: translateY(-.35rem); }
 .il-root .il-insert { transform: translateY(110%) scale(.94); transition: transform .26s ease-in; }
 .il-review, .il-controls, .il-root details, .il-manage-panel { display: grid; gap: 1rem; padding: 1.3rem; background: var(--card); border: 1px solid var(--border); border-radius: .9rem; }
@@ -94,6 +100,9 @@
 .il-compare canvas { display: block; width: 100%; border-radius: .6rem; }
 .il-compare canvas.il-curve { position: absolute; inset: 0; height: 100%; pointer-events: none; }
 .il-compare figure { min-width: 0; }
+.il-wave-panel { display: grid; gap: .5rem; }
+.il-wave-panel p { color: var(--muted-foreground); font-size: .83rem; font-variant-numeric: tabular-nums; }
+.il-wave-canvas { display: block; width: 100%; border-radius: .6rem; }
 .il-explanation { max-width: 80ch; }
 @media (max-width: 900px) {
 	.il-layout { grid-template-columns: 1fr; }

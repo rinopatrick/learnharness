@@ -64,12 +64,43 @@ export function parseSuggestions(value: unknown) {
 }
 
 export function requiredControls(scene: Scene, question: string) {
-	if (scene !== "interference") return [scene === "shadow" ? "inclination" : "position"];
+	if (scene === "shadow") return ["inclination"];
+	if (scene === "phase") return ["position"];
+	if (scene === "optics") return ["incidence"];
+	if (scene === "molecule") return ["bondingPairs"];
+	if (scene === "interference") {
+		const controls: string[] = [];
+		if (/wavelength|panjang gelombang|lambda|de broglie/i.test(question)) controls.push("wavelength");
+		if (/which.path|which.slit|measur|pengukur|mengukur|diukur|terukur|jalur/i.test(question)) controls.push("whichPath");
+		if (/slit (spacing|separation)|jarak (?:antar\s*)?celah|antarcelah/i.test(question)) controls.push("separation");
+		if (/photon|foton|electron|elektron/i.test(question)) controls.push("particle");
+		return controls;
+	}
+	if (scene === "gradient") {
+		const controls: string[] = [];
+		if (/learning rate|laju belajar|step size|overshoot/i.test(question)) controls.push("learningRate");
+		if (/momentum/i.test(question)) controls.push("momentum");
+		if (/saddle|pelana|surface|landscape|local min/i.test(question)) controls.push("surface");
+		return controls;
+	}
+	if (scene === "oscillator") {
+		const controls: string[] = [];
+		if (/damp|redam|teredam/i.test(question)) controls.push("damping");
+		if (/stiff|kaku|constant|konstanta|hooke/i.test(question)) controls.push("stiffness");
+		if (/mass|massa/i.test(question)) controls.push("mass");
+		return controls;
+	}
+	if (scene === "fields") {
+		const controls: string[] = [];
+		if (/charge|muatan|dipole|dipol/i.test(question)) controls.push("charge1");
+		if (/separat|distance|jarak/i.test(question)) controls.push("separation");
+		if (/probe|uji|potential|potensial/i.test(question)) controls.push("probeX");
+		return controls;
+	}
 	const controls: string[] = [];
-	if (/wavelength|panjang gelombang|lambda|de broglie/i.test(question)) controls.push("wavelength");
-	if (/which.path|which.slit|measur|pengukur|mengukur|diukur|terukur|jalur/i.test(question)) controls.push("whichPath");
-	if (/slit (spacing|separation)|jarak (?:antar\s*)?celah|antarcelah/i.test(question)) controls.push("separation");
-	if (/photon|foton|electron|elektron/i.test(question)) controls.push("particle");
+	if (/shear|geser/i.test(question)) controls.push("shearXY");
+	if (/rotat|rotas/i.test(question)) controls.push("rotateZ");
+	if (/scal|skala|determinan|volume|orienta/i.test(question)) controls.push("scaleX");
 	return controls;
 }
 

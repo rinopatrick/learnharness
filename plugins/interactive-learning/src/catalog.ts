@@ -22,6 +22,48 @@ export const scenes = {
 		controls: ["position", "inclination"],
 		views: ["Overview", "Orbit", "Observer"],
 	},
+	gradient: {
+		label: "Gradient descent",
+		description: "Change loss surface, learning rate and momentum to watch gradient descent navigate valleys and saddle points.",
+		components: ["surface", "ball", "gradientVector"],
+		controls: ["surface", "learningRate", "momentum"],
+		views: ["Overview", "Top", "Slope"],
+	},
+	optics: {
+		label: "Snell's law optics",
+		description: "Change incidence angle and refractive indices across a boundary to explore refraction and total internal reflection.",
+		components: ["medium1", "medium2", "incidentRay", "refractedRay", "reflectedRay"],
+		controls: ["incidence", "n1", "n2"],
+		views: ["Overview", "Interface", "Side"],
+	},
+	molecule: {
+		label: "VSEPR molecular geometry",
+		description: "Change bonding pairs and lone pairs around a central atom to see 3D electron-pair repulsion, bond angles and polarity.",
+		components: ["centralAtom", "bonds", "lonePairs"],
+		controls: ["bondingPairs", "lonePairs"],
+		views: ["Overview", "Equatorial", "Axial"],
+	},
+	oscillator: {
+		label: "Harmonic oscillator",
+		description: "Change spring stiffness, mass and damping to compare underdamped, critically damped and overdamped harmonic motion.",
+		components: ["anchor", "spring", "mass", "vectors"],
+		controls: ["stiffness", "mass", "damping"],
+		views: ["Overview", "Side", "Spring"],
+	},
+	fields: {
+		label: "Electric field & charges",
+		description: "Change two point charges, separation and a test probe to inspect 3D electric field vectors and electric potential.",
+		components: ["charges", "fieldGrid", "probe"],
+		controls: ["charge1", "charge2", "separation", "probeX"],
+		views: ["Overview", "Top", "Probe"],
+	},
+	linear: {
+		label: "3D linear transformations",
+		description: "Change scaling, shear and rotation to see how a 3D matrix transforms basis vectors, volume and orientation.",
+		components: ["unitCube", "transformedCube", "basisVectors"],
+		controls: ["scaleX", "scaleY", "shearXY", "rotateZ"],
+		views: ["Overview", "Top", "Axes"],
+	},
 };
 export type Scene = keyof typeof scenes;
 export interface Card {
@@ -48,10 +90,64 @@ export interface Topic {
 	match?: Card;
 }
 
-export const pilot: Card = {
-	moduleId: "double-slit", title: "Double-slit experiment", question: "How does measurement change an interference pattern?",
-	scene: "interference", collected: false,
-};
+export const builtInCards: Card[] = [
+	{
+		moduleId: "double-slit",
+		title: "Double-slit experiment",
+		question: "How does measurement change an interference pattern?",
+		scene: "interference",
+		collected: false,
+	},
+	{
+		moduleId: "gradient-descent",
+		title: "Gradient descent",
+		question: "How do learning rate and momentum affect gradient descent on a loss surface?",
+		scene: "gradient",
+		collected: false,
+	},
+	{
+		moduleId: "snell-optics",
+		title: "Snell's law & refraction",
+		question: "When does light refract or undergo total internal reflection at a boundary?",
+		scene: "optics",
+		collected: false,
+	},
+	{
+		moduleId: "vsepr-geometry",
+		title: "VSEPR molecular geometry",
+		question: "How do lone pairs and bonding pairs determine 3D molecular shape and bond angles?",
+		scene: "molecule",
+		collected: false,
+	},
+	{
+		moduleId: "harmonic-oscillator",
+		title: "Harmonic oscillator",
+		question: "How do spring stiffness, mass, and damping change harmonic oscillation?",
+		scene: "oscillator",
+		collected: false,
+	},
+	{
+		moduleId: "electric-field",
+		title: "Electric field & charges",
+		question: "How do two point charges shape the 3D electric field and electric potential?",
+		scene: "fields",
+		collected: false,
+	},
+	{
+		moduleId: "linear-transforms",
+		title: "Linear transformations",
+		question: "How does a matrix transformation affect basis vectors, volume, and determinant?",
+		scene: "linear",
+		collected: false,
+	},
+];
+
+export const pilot: Card = builtInCards[0]!;
+const builtInIdSet = new Set(builtInCards.map(c => c.moduleId));
+
+export function isBuiltIn(moduleId: unknown): boolean {
+	return typeof moduleId === "string" && builtInIdSet.has(moduleId);
+}
 
 interface ConceptRule {
 	phrases?: string[];
@@ -139,6 +235,109 @@ const conceptRules: Record<string, ConceptRule> = {
 			"mencapai", "melintas", "menghalangi", "menutupi", "selaras", "segaris", "terhalang",
 		],
 	},
+	gradOpt: {
+		phrases: [
+			"gradient descent", "penurunan gradien", "loss landscape", "loss surface", "fungsi rugi",
+			"fungsi biaya", "cost function", "local minimum", "local minima", "saddle point",
+			"titik pelana", "minimum lokal", "global minimum",
+		],
+		prefixes: ["gradien", "gradient", "optimiz", "optimasi", "backprop"],
+	},
+	gradRate: {
+		phrases: ["learning rate", "laju belajar", "step size", "ukuran langkah"],
+		prefixes: ["momentum", "converg", "konverg", "diverg", "overshoot"],
+	},
+	optics: {
+		phrases: [
+			"snell s law", "hukum snell", "hukum snellius", "total internal reflection",
+			"pemantulan sempurna", "pemantulan total", "critical angle", "sudut kritis",
+			"refractive index", "indeks bias", "angle of incidence", "sudut datang",
+			"sudut bias", "pembiasan cahaya", "fiber optic", "serat optik",
+		],
+		exact: ["snell", "snellius"],
+		prefixes: ["refract", "pembiasan", "membias", "dibiaskan", "prism", "prisma"],
+	},
+	opticsCause: {
+		phrases: [
+			"critical angle", "sudut kritis", "refractive index", "indeks bias",
+			"angle of incidence", "sudut datang", "sudut bias", "batas medium",
+			"total internal reflection", "pemantulan sempurna", "pemantulan total",
+		],
+		exact: ["medium", "normal", "boundary"],
+		prefixes: ["inciden", "reflec", "pantul", "memantul", "dipantulkan", "kerapatan"],
+	},
+	vsepr: {
+		phrases: [
+			"molecular geometry", "molecular shape", "geometri molekul", "bentuk molekul",
+			"bond angle", "sudut ikatan", "steric number", "bilangan sterik",
+			"trigonal planar", "trigonal pyramidal", "trigonal bipyramidal",
+			"square planar", "square pyramidal", "electron domain", "domain elektron",
+			"bent molecule", "bent shape", "bentuk bengkok",
+		],
+		exact: ["vsepr", "seesaw"],
+		prefixes: ["tetrahedr", "octahedr", "oktahedr"],
+	},
+	vseprPairs: {
+		phrases: [
+			"lone pair", "bonding pair", "pasangan elektron bebas", "pasangan elektron ikatan",
+			"electron pair repulsion", "tolakan pasangan elektron", "bond angle", "sudut ikatan",
+			"molecular polarity", "kepolaran molekul",
+		],
+		exact: ["peb", "pei"],
+		prefixes: ["repuls", "tolakan", "polar"],
+	},
+	oscillator: {
+		phrases: [
+			"harmonic oscillator", "harmonic motion", "simple harmonic", "gerak harmonik",
+			"osilator harmonik", "hooke s law", "hukum hooke", "mass spring", "pegas massa",
+			"sistem pegas", "natural frequency", "frekuensi alami", "restoring force",
+			"gaya pemulih", "spring constant", "konstanta pegas", "spring stiffness", "helical spring",
+		],
+		exact: ["hooke", "shm", "ghs"],
+		prefixes: ["oscillat", "osilas", "pegas", "pendul", "bandul"],
+	},
+	damping: {
+		phrases: [
+			"critically damped", "teredam kritis", "terredam kritis",
+			"damping ratio", "rasio redaman", "koefisien redaman",
+		],
+		prefixes: ["damp", "overdamp", "underdamp", "redam", "teredam", "stiff", "kekakuan", "resonanc", "resonans"],
+	},
+	emField: {
+		phrases: [
+			"electric field", "medan listrik", "electric potential", "potensial listrik",
+			"coulomb s law", "hukum coulomb", "point charge", "muatan titik",
+			"electric dipole", "dipol listrik", "test charge", "muatan uji",
+			"field lines", "garis medan", "electrostatic force", "gaya elektrostatik", "gaya coulomb",
+		],
+		exact: ["coulomb"],
+		prefixes: ["elektrostat", "electrostat", "muatan"],
+	},
+	emCause: {
+		phrases: [
+			"point charge", "muatan titik", "opposite charge", "like charge",
+			"muatan positif", "muatan negatif", "electric dipole", "dipol listrik",
+			"inverse square", "kuadrat terbalik", "test charge", "muatan uji",
+		],
+		prefixes: ["charge", "muatan", "potensial", "potential", "volt", "repel", "attract", "tarik", "tolak"],
+	},
+	linearAlg: {
+		phrases: [
+			"linear transformation", "transformasi linear", "transformasi matriks", "matrix transformation",
+			"basis vector", "vektor basis", "unit cube", "kubus satuan",
+			"shear matrix", "matriks geser", "rotation matrix", "matriks rotasi",
+			"linear map", "pemetaan linear", "vektor eigen", "nilai eigen",
+		],
+		prefixes: ["determinan", "determinant", "eigenv", "matriks", "matrix", "matrices"],
+	},
+	linearOps: {
+		phrases: [
+			"basis vector", "vektor basis", "unit cube", "unit square",
+			"flip orientation", "skala volume", "area scaling", "skala luas",
+		],
+		exact: ["volume", "singular", "collinear"],
+		prefixes: ["shear", "geser", "determinan", "determinant", "scal", "skala", "rotat", "rotas", "transfor", "orienta"],
+	},
 };
 
 type Concept = keyof typeof conceptRules;
@@ -202,21 +401,39 @@ export function capability(question: string): Scene | undefined {
 	if (c.has("phase") && !c.has("shadow")) return "phase";
 	if (c.has("shadow") && !/lunar eclipse|gerhana bulan|sundial|jam matahari/i.test(question) &&
 		(/eclipse|gerhana|umbra|penumbra/i.test(question) || c.has("orbit") || c.has("tilt") || c.has("celestial"))) return "shadow";
+	if (c.has("optics") && !c.has("slit")) return "optics";
 	if (c.has("slit") || (c.has("bands") && (c.has("wave") || c.has("measurement") || c.has("spacing") || c.has("particle")))) return "interference";
+	if (c.has("gradOpt") || (c.has("gradRate") && /loss|surface|minimum|minima|saddle|pelana|slope|lereng|rugi|biaya|cost/i.test(question))) return "gradient";
+	if (c.has("vsepr") || (c.has("vseprPairs") && /molecul|molekul|atom|ikatan|bond|shape|geometri|vsepr/i.test(question))) return "molecule";
+	if (c.has("oscillator") || (c.has("damping") && /spring|pegas|mass|massa|harmon|vibrat|getar|frequen|frekuens/i.test(question))) return "oscillator";
+	if (c.has("emField")) return "fields";
+	if ((c.has("linearAlg") && c.has("linearOps")) || /linear transformation|transformasi linear|matrix transformation|transformasi matriks|basis vector|vektor basis|determinant|determinan/i.test(question)) return "linear";
 }
 
 function relevantToScene(scene: Scene, text: string) {
 	const c = concepts(text);
 	if (scene === "shadow") return c.has("shadow") || c.has("tilt") || c.has("orbit") || (c.has("celestial") && c.has("alignment"));
 	if (scene === "phase") return c.has("phase") || (c.has("light") && (c.has("orbit") || c.has("celestial"))) || (c.has("orbit") && c.has("celestial"));
-	return c.has("slit") || c.has("bands") || c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle");
+	if (scene === "interference") return c.has("slit") || c.has("bands") || c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle");
+	if (scene === "gradient") return c.has("gradOpt") || c.has("gradRate");
+	if (scene === "optics") return c.has("optics") || c.has("opticsCause");
+	if (scene === "molecule") return c.has("vsepr") || c.has("vseprPairs");
+	if (scene === "oscillator") return c.has("oscillator") || c.has("damping");
+	if (scene === "fields") return c.has("emField") || c.has("emCause");
+	return c.has("linearAlg") || c.has("linearOps");
 }
 
 export function sceneCoreMatch(scene: Scene, text: string) {
 	const c = concepts(text);
 	if (scene === "shadow") return c.has("shadow") || c.has("tilt") || c.has("orbit") || c.has("celestial");
 	if (scene === "phase") return c.has("phase") || c.has("light") || c.has("orbit") || c.has("celestial");
-	return c.has("slit") || c.has("bands") || c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle");
+	if (scene === "interference") return c.has("slit") || c.has("bands") || c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle");
+	if (scene === "gradient") return c.has("gradOpt") || c.has("gradRate");
+	if (scene === "optics") return c.has("optics") || c.has("opticsCause");
+	if (scene === "molecule") return c.has("vsepr") || c.has("vseprPairs");
+	if (scene === "oscillator") return c.has("oscillator") || c.has("damping");
+	if (scene === "fields") return c.has("emField") || c.has("emCause");
+	return c.has("linearAlg") || c.has("linearOps");
 }
 
 // A local candidate needs both a controllable cause and an observed effect.
@@ -227,9 +444,31 @@ export function supports(scene: Scene, question: string, statement: string) {
 		c.has("celestial") && c.has("alignment");
 	if (scene === "phase") return c.has("light") && (c.has("orbit") || /position|posisi|angle|sudut/i.test(statement)) &&
 		(c.has("phase") || c.has("celestial"));
-	const causes = (["wave", "measurement", "spacing", "particle"] as const).filter(k => q.has(k));
-	return c.has("bands") && c.has("slit") && (causes.length ? causes.every(k => c.has(k)) :
-		c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle"));
+	if (scene === "interference") {
+		const causes = (["wave", "measurement", "spacing", "particle"] as const).filter(k => q.has(k));
+		return c.has("bands") && c.has("slit") && (causes.length ? causes.every(k => c.has(k)) :
+			c.has("wave") || c.has("spacing") || c.has("measurement") || c.has("particle"));
+	}
+	if (scene === "gradient") {
+		return c.has("gradOpt") && (c.has("gradRate") || /minimum|minima|saddle|pelana|slope|lereng|loss|rugi|converg|konverg|overshoot|step|langkah/i.test(statement));
+	}
+	if (scene === "optics") {
+		return c.has("optics") && (c.has("opticsCause") || /bend|membelok|normal|angle|sudut|glass|kaca|water|air|diamond|intan/i.test(statement));
+	}
+	if (scene === "molecule") {
+		return (c.has("vsepr") || c.has("vseprPairs")) &&
+			(c.has("vsepr") || /molecul|molekul|atom/i.test(statement)) &&
+			(c.has("vseprPairs") || /angle|sudut|shape|geometri|bentuk|repuls|tolak|steric|sterik/i.test(statement));
+	}
+	if (scene === "oscillator") {
+		return c.has("oscillator") && (c.has("damping") || /mass|massa|stiff|kaku|constant|konstanta|frequen|frekuens|period|periode|energy|energi|force|gaya|amplitud/i.test(statement));
+	}
+	if (scene === "fields") {
+		return c.has("emField") && (c.has("emCause") || /distance|jarak|separat|vector|vektor|direction|arah|strength|kuat|magnitud|field|medan/i.test(statement));
+	}
+	return (c.has("linearAlg") || /matrix|matriks|vector|vektor|linear/i.test(statement)) &&
+		c.has("linearOps") &&
+		(c.has("linearAlg") || /determinant|determinan|basis|shear|geser|linear/i.test(statement));
 }
 
 function minimalSourceSubset(scene: Scene, question: string, items: Evidence[]): Evidence[] {
@@ -257,6 +496,18 @@ function summarizeSupport(scene: Scene, supporting: Evidence[]) {
 	return "3D: " + scenes[scene].label + " · " + count + " " + where;
 }
 
+const partialHint: Record<Scene, string> = {
+	shadow: "Imported Sources mention lunar orbits or eclipses, but no Source connects orbital inclination to whether the Moon’s shadow reaches Earth yet.",
+	phase: "Imported Sources mention the Moon or sunlight, but no Source connects orbital position to the visible illuminated phase yet.",
+	interference: "Imported Sources mention waves or slits, but no Source connects the requested variable to the double-slit pattern yet.",
+	gradient: "Imported Sources mention optimization or gradients, but no Source connects learning rate, momentum, or surface shape to convergence yet.",
+	optics: "Imported Sources mention refraction or boundaries, but no Source connects incidence angle or refractive index to refraction or reflection yet.",
+	molecule: "Imported Sources mention molecules or electron pairs, but no Source connects bonding and lone pairs to 3D geometry or bond angles yet.",
+	oscillator: "Imported Sources mention springs or oscillations, but no Source connects stiffness, mass, or damping to the motion yet.",
+	fields: "Imported Sources mention electric charges or fields, but no Source connects charges or separation to the electric field or potential yet.",
+	linear: "Imported Sources mention matrices or vectors, but no Source connects a linear transformation to basis vectors, volume, or determinant yet.",
+};
+
 export function eligible(question: string, evidence: Evidence[], sessionTexts: string[] = []) {
 	const scene = capability(question);
 	if (!scene) {
@@ -264,7 +515,7 @@ export function eligible(question: string, evidence: Evidence[], sessionTexts: s
 			scene: undefined,
 			supporting: [] as Evidence[],
 			summary: undefined,
-			unavailable: "Available 3D simulations cover double-slit interference and Earth–Moon shadows and phases, so they cannot demonstrate this question yet.",
+			unavailable: "Available 3D simulations cover interference, lunar shadows/phases, gradient descent, Snell's law optics, VSEPR molecules, harmonic oscillators, electric fields, and linear transformations, so they cannot demonstrate this question yet.",
 			canCheckWithModel: evidence.length > 0,
 		};
 	}
@@ -311,11 +562,7 @@ export function eligible(question: string, evidence: Evidence[], sessionTexts: s
 	} else if (!evidence.length) {
 		unavailable = "No imported Sources are in your graph yet. Import a Source note covering this topic, or continue in Teach.";
 	} else if (bySource.size > 0) {
-		unavailable = scene === "shadow" ?
-			"Imported Sources mention lunar orbits or eclipses, but no Source connects orbital inclination to whether the Moon’s shadow reaches Earth yet." :
-			scene === "phase" ?
-				"Imported Sources mention the Moon or sunlight, but no Source connects orbital position to the visible illuminated phase yet." :
-				"Imported Sources mention waves or slits, but no Source connects the requested variable to the double-slit pattern yet.";
+		unavailable = partialHint[scene];
 	} else {
 		unavailable = "No imported Source explains this relationship yet.";
 	}
@@ -388,6 +635,8 @@ export function extractSessionTexts(graph: { propositions: GraphNode[]; chains: 
 	return texts;
 }
 
+const allScenes = Object.keys(scenes) as Scene[];
+
 export function rankEvidenceForQuestion(question: string, items: Evidence[], limit = 25) {
 	const qConcepts = concepts(question);
 	const qTokens = new Set(tokens(question).filter(t => t.length >= 3));
@@ -401,7 +650,7 @@ export function rankEvidenceForQuestion(question: string, items: Evidence[], lim
 				if (tok.length >= 3 && qTokens.has(tok)) score += 2;
 			}
 		}
-		if (relevantToScene("interference", text) || relevantToScene("shadow", text) || relevantToScene("phase", text)) score += 1;
+		if (allScenes.some(sc => relevantToScene(sc, text))) score += 1;
 		return { item, score, index };
 	});
 	scored.sort((a, b) => b.score - a.score || a.index - b.index);
@@ -412,9 +661,21 @@ export function sameEvidence(a: Evidence, b: Evidence) {
 	return a.assertion === b.assertion && a.sourceId === b.sourceId && a.importedAt === b.importedAt && a.statement === b.statement;
 }
 
+const sceneSearchConcepts: Record<Scene, Concept[]> = {
+	interference: ["slit", "particle", "wave", "measurement", "spacing", "bands"],
+	shadow: ["shadow", "tilt", "orbit"],
+	phase: ["phase", "light", "orbit"],
+	gradient: ["gradOpt", "gradRate"],
+	optics: ["optics", "opticsCause"],
+	molecule: ["vsepr", "vseprPairs"],
+	oscillator: ["oscillator", "damping"],
+	fields: ["emField", "emCause"],
+	linear: ["linearAlg", "linearOps"],
+};
+
 export function search(cards: Card[], query: string) {
 	const term = normalize(query);
-	if (!term) return cards.filter(c => c.moduleId === pilot.moduleId || c.collected);
+	if (!term) return cards.filter(c => isBuiltIn(c.moduleId) || c.collected);
 	const keys = concepts(query);
 	const queryWords = new Set(tokens(query).filter(w => w.length >= 3));
 	function rank(card: Card) {
@@ -423,8 +684,7 @@ export function search(cards: Card[], query: string) {
 		if (title.includes(term)) return 1;
 		if (question.includes(term)) return 2;
 		const topics = concepts(title + " " + question);
-		if (card.scene === "interference") for (const key of ["slit", "particle", "wave", "measurement", "spacing", "bands"] as const) topics.add(key);
-		else topics.add(card.scene);
+		for (const key of sceneSearchConcepts[card.scene]) topics.add(key);
 		if ([...keys].some(key => topics.has(key))) return 2;
 		if (queryWords.size) {
 			const cardWords = new Set(tokens(title + " " + question));

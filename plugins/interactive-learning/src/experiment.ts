@@ -1,10 +1,20 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import type { Progress } from "./backend.ts";
 import type { Definition } from "./definition.ts";
-import { pilot, scenes } from "./catalog.ts";
+import { isBuiltIn, scenes, type Scene } from "./catalog.ts";
 import { initialSettings, changeSettings, energyEV, newPattern, resetDetector, type Pattern } from "./double-slit.ts";
 import { advanceOrbitPosition, orbit } from "./orbit.ts";
-import { createScene, paintIntensityCurve, paintPattern, type SceneController, type ScenePlayback } from "./scene.ts";
+import type { Tour } from "./progress.ts";
+import {
+	createScene, paintIntensityCurve, paintOscillatorWaveform, paintPattern,
+	type SceneController, type ScenePlayback,
+} from "./scene.ts";
+import { electricFieldAt, initialFields } from "./sims/fields.ts";
+import { gradientMetrics, initialGradient, resetGradientBall, stepGradient, type SurfaceKind } from "./sims/gradient.ts";
+import { initialLinear, linearTransform, resetLinearIdentity } from "./sims/linear.ts";
+import { clampMolecule, initialMolecule, moleculeGeometry } from "./sims/molecule.ts";
+import { initialOptics, refract } from "./sims/optics.ts";
+import { initialOscillator, oscillatorMetrics, resetOscillator, stepOscillator } from "./sims/oscillator.ts";
 import { button, el, row, errorText } from "./ui.ts";
 
 interface Opened {
@@ -26,6 +36,17 @@ function formatAngle(value: number) {
 	return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
+function initialState(scene: Scene, moduleId: string, tour: Tour): Progress {
+	if (scene === "interference") return { moduleId, tour, detector: { active: newPattern(initialSettings) } };
+	if (scene === "shadow" || scene === "phase") return { moduleId, tour, inclination: 5, position: 0 };
+	if (scene === "gradient") return initialGradient(moduleId, tour);
+	if (scene === "optics") return initialOptics(moduleId, tour);
+	if (scene === "molecule") return initialMolecule(moduleId, tour);
+	if (scene === "oscillator") return initialOscillator(moduleId, tour);
+	if (scene === "fields") return initialFields(moduleId, tour);
+	return initialLinear(moduleId, tour);
+}
+
 export async function experiment(
 	ctx: PluginFrontendContext,
 	root: HTMLElement,
@@ -39,9 +60,7 @@ export async function experiment(
 	const { def, available } = data;
 	const { lesson, scene } = def;
 	const tour = data.progress?.tour ?? { status: "free", step: 0 };
-	const state: Progress = data.progress ?? (scene === "interference" ?
-		{ moduleId, tour, detector: { active: newPattern(initialSettings) } } :
-		{ moduleId, tour, inclination: 5, position: 0 });
+	const state: Progress = data.progress ?? initialState(scene, moduleId, tour);
 	const notice = el("p");
 	notice.role = "alert";
 	let revision = data.revision, saving = false, dirty = false, failed = false, deleted = false;
@@ -77,7 +96,7 @@ export async function experiment(
 		for (const timer of timers) clearInterval(timer);
 		timers.length = 0;
 	}
-	if (moduleId !== pilot.moduleId) {
+	if (!isBuiltIn(moduleId)) {
 		let collected = data.collected;
 		let activePanel: "rename" | "delete" | null = null;
 		const closeManage = () => {
@@ -166,12 +185,16 @@ export async function experiment(
 	visual.append(views, stage, guide);
 	layout.append(visual, controls);
 	root.append(layout);
+
 	const live = el("canvas"), frozen = el("canvas");
 	const liveCurve = el("canvas", "", "il-curve"), frozenCurve = el("canvas", "", "il-curve");
 	const liveLabel = el("p"), frozenLabel = el("p"), readout = el("output");
 	const comparison = el("div", "", "il-compare");
 	let frozenWrap: HTMLElement | undefined;
 	let curveVisible = true;
+	let oscCanvas: HTMLCanvasElement | undefined;
+	let oscLabel: HTMLElement | undefined;
+
 	if ("detector" in state) {
 		for (const canvas of [live, frozen, liveCurve, frozenCurve]) { canvas.width = 900; canvas.height = 400; }
 		liveCurve.setAttribute("aria-hidden", "true");
@@ -188,29 +211,58 @@ export async function experiment(
 			comparison.append(figure);
 		}
 		root.append(comparison);
+	} else if ("stiffness" in state) {
+		oscCanvas = el("canvas", "", "il-wave-canvas");
+		oscCanvas.width = 900;
+		oscCanvas.height = 240;
+		oscLabel = el("p");
+		const panel = el("figure", "", "il-wave-panel");
+		panel.append(el("strong", "Displacement vs time (0–10 s)"), oscLabel, oscCanvas);
+		root.append(panel);
 	}
-	const playback: ScenePlayback = { playing: "detector" in state, speed: 1 };
+
+	const startsPlaying = scene === "interference" || scene === "optics" || scene === "oscillator";
+	const playback: ScenePlayback = { playing: startsPlaying, speed: 1 };
 	let syncOrbitSlider: ((value: number) => void) | undefined;
 	let setPlaybackState: ((playing: boolean, persistOnPause?: boolean) => void) | undefined;
 	let orbitAngle = "position" in state ? state.position : 0;
+	let gradCarry = 0;
+
 	let controller: SceneController;
 	try {
 		controller = createScene(stage, state, {
 			screen: "detector" in state ? live : undefined,
 			shadow: scene === "shadow",
 			playback,
-			onOrbitAdvance: "position" in state ? dt => {
+			onStep: "position" in state ? dt => {
 				orbitAngle = advanceOrbitPosition(orbitAngle, dt, playback.speed);
 				const rounded = Math.round(orbitAngle * 10) / 10;
 				state.position = rounded >= 360 ? 0 : rounded;
 				syncOrbitSlider?.(state.position);
 				updateReadout();
+			} : "stiffness" in state ? dt => {
+				const next = stepOscillator(state, dt * playback.speed);
+				state.displacement = next.displacement;
+				state.velocity = next.velocity;
+				state.elapsed = next.elapsed;
+				updateReadout();
+			} : "surface" in state ? dt => {
+				gradCarry += dt * 4 * playback.speed;
+				const steps = Math.floor(gradCarry);
+				if (steps > 0) {
+					gradCarry -= steps;
+					let cur = state;
+					for (let i = 0; i < steps; i++) cur = stepGradient(cur);
+					Object.assign(state, cur);
+					updateReadout();
+				}
 			} : undefined,
 		}, signal);
 	} catch {
 		stage.append(el("p", "The 3D view needs WebGL 2. Your saved progress has been preserved."));
 		return;
 	}
+
 	const viewButtons: HTMLButtonElement[] = [];
 	for (const view of scenes[scene].views) {
 		const btn = button(view, () => select(view));
@@ -267,17 +319,28 @@ export async function experiment(
 		guide.replaceChildren(el("p", (tour.step + 1) + " / " + lesson.tour.length + " · " + step.text), actions);
 	}
 	tourUI();
-	function slider(title: string, value: number, min: number, max: number, step: number, unit: string, commit: (v: number) => void, onManualInput?: () => void) {
+
+	function slider(
+		title: string,
+		value: number,
+		min: number,
+		max: number,
+		step: number,
+		unit: string,
+		commit: (v: number) => void,
+		options?: { liveCommit?: boolean; onManualInput?: () => void; format?: (v: number) => string },
+	) {
 		const label = el("label"), range = el("input"), number = el("span");
 		Object.assign(range, { type: "range", min, max, step, value });
+		const fmt = options?.format ?? ((v: number) => String(v));
 		function update(display?: number) {
-			number.textContent = title + " · " + (display !== undefined ? formatAngle(display) : range.value) + unit;
+			number.textContent = title + " · " + (display !== undefined ? fmt(display) : range.value) + unit;
 		}
 		update();
 		range.oninput = () => {
-			onManualInput?.();
+			options?.onManualInput?.();
 			update();
-			if ("inclination" in state) {
+			if (options?.liveCommit) {
 				commit(range.valueAsNumber);
 				updateReadout();
 			}
@@ -286,10 +349,11 @@ export async function experiment(
 		label.append(number, range);
 		controls.append(label);
 		return (next: number) => {
-			range.value = String(Math.round(next));
+			range.value = String(next);
 			update(next);
 		};
 	}
+
 	function addPlaybackControls() {
 		const playBtn = button(playback.playing ? "Pause simulation" : "Play simulation", () => {
 			setPlaybackState?.(!playback.playing, true);
@@ -315,6 +379,7 @@ export async function experiment(
 		block.append(playBtn, speedGroup);
 		controls.append(block);
 	}
+
 	function updateReadout() {
 		if ("detector" in state) {
 			const { active, frozen: prev } = state.detector;
@@ -326,12 +391,36 @@ export async function experiment(
 			frozen.hidden = !prev;
 			if (prev) paintPattern(frozen, prev);
 			updateCurves();
-		} else {
+		} else if ("inclination" in state) {
 			const result = orbit(state.inclination, state.position);
 			readout.textContent = scene === "shadow" ? (result.hits ? "Shadow reaches Earth" : "Shadow misses Earth") :
 				"Visible illuminated fraction · " + (100 * result.illuminated).toFixed(1) + "%";
+		} else if ("surface" in state) {
+			const m = gradientMetrics(state);
+			readout.textContent = `Step ${state.step} · Loss ${m.loss.toFixed(3)} · |∇f| ${m.gradNorm.toFixed(3)}`;
+		} else if ("incidence" in state) {
+			const res = refract(state.incidence, state.n1, state.n2);
+			const crit = res.criticalAngleDeg !== null ? ` · Critical ${res.criticalAngleDeg.toFixed(1)}°` : "";
+			readout.textContent = res.totalInternalReflection ?
+				`Total internal reflection (100% reflected)${crit}` :
+				`Refracted ${res.refractedDeg!.toFixed(1)}° · Reflected ${(res.reflectance * 100).toFixed(1)}%${crit}`;
+		} else if ("bondingPairs" in state) {
+			const geom = moleculeGeometry(state.bondingPairs, state.lonePairs);
+			readout.textContent = `${geom.shape} · Ideal angle ${geom.idealAngle} · ${geom.polar ? "Polar" : "Nonpolar"} · Steric ${geom.steric}`;
+		} else if ("stiffness" in state) {
+			const m = oscillatorMetrics(state);
+			readout.textContent = `${m.regime} · x = ${state.displacement.toFixed(2)} m · f = ${m.freqHz.toFixed(2)} Hz · E = ${m.energy.toFixed(2)} J`;
+			if (oscLabel) oscLabel.textContent = `ζ = ${m.zeta.toFixed(2)} · t = ${state.elapsed.toFixed(1)} s · k = ${state.stiffness} N/m · m = ${state.mass.toFixed(1)} kg · c = ${state.damping.toFixed(1)} N·s/m`;
+			if (oscCanvas) paintOscillatorWaveform(oscCanvas, state, state.elapsed);
+		} else if ("charge1" in state) {
+			const field = electricFieldAt(state, state.probeX, 0.65, 0);
+			readout.textContent = `|E| = ${field.magnitude.toFixed(2)} kN/C · Angle ${field.angleDeg.toFixed(0)}° · V = ${field.potential.toFixed(2)} kV`;
+		} else if ("scaleX" in state) {
+			const tr = linearTransform(state);
+			readout.textContent = `det(A) = ${tr.determinant.toFixed(2)} · Orientation ${tr.orientation.toLowerCase()} · Volume ×${Math.abs(tr.determinant).toFixed(2)}`;
 		}
 	}
+
 	controls.append(el("h3", "Experiment"));
 	const enabled = (name: string) => lesson.controls.includes(name);
 	if ("detector" in state) {
@@ -369,27 +458,125 @@ export async function experiment(
 		}
 		controls.append(readout, button("Reset", () => { state.detector = resetDetector(state.detector); updateReadout(); void save(); }),
 			el("p", "Idealized comparison at equal wavelength. Slit width 0.04 mm · screen distance 1 m · detector width 30 mm. Geometry is enlarged for clarity."));
-	} else {
+	} else if ("inclination" in state) {
 		if (enabled("position")) addPlaybackControls();
-		if (enabled("inclination")) slider("Orbital inclination", state.inclination, 0, 10, 0.1, "°", v => { state.inclination = v; });
+		if (enabled("inclination")) slider("Orbital inclination", state.inclination, 0, 10, 0.1, "°", v => { state.inclination = v; }, { liveCommit: true });
 		if (enabled("position")) {
-			syncOrbitSlider = slider("Orbital position", state.position, 0, 360, 1, "°", v => {
+			const sync = slider("Orbital position", state.position, 0, 360, 1, "°", v => {
 				orbitAngle = v;
 				state.position = v;
-			}, () => setPlaybackState?.(false));
+			}, { liveCommit: true, onManualInput: () => setPlaybackState?.(false), format: formatAngle });
+			syncOrbitSlider = v => sync(Math.round(v));
 		}
 		controls.append(readout, el("p", "Idealized Earth–Moon geometry with parallel sunlight. Sizes and distances are illustrative. At 0° the Moon passes between the Sun and Earth."));
+	} else if ("surface" in state) {
+		addPlaybackControls();
+		if (enabled("surface")) {
+			const group = row();
+			for (const [kind, label] of [["bowl", "Bowl"], ["saddle", "Saddle"], ["ripples", "Ripples"]] as [SurfaceKind, string][]) {
+				const b = button(label, () => {
+					Object.assign(state, resetGradientBall(state, kind));
+					for (const child of group.children) child.setAttribute("aria-pressed", String(child === b));
+					updateReadout(); void save();
+				});
+				b.setAttribute("aria-pressed", String(state.surface === kind));
+				group.append(b);
+			}
+			controls.append(group);
+		}
+		if (enabled("learningRate")) slider("Learning rate", state.learningRate, 0.02, 0.5, 0.02, "", v => { state.learningRate = v; }, { liveCommit: true });
+		if (enabled("momentum")) slider("Momentum", state.momentum, 0, 0.95, 0.05, "", v => { state.momentum = v; }, { liveCommit: true });
+		controls.append(
+			readout,
+			button("Reset ball", () => { Object.assign(state, resetGradientBall(state)); updateReadout(); void save(); }),
+			el("p", "Smooth analytic 3D loss surfaces over [-2.4, 2.4]². Press Play simulation to step classical momentum gradient descent."),
+		);
+	} else if ("incidence" in state) {
+		addPlaybackControls();
+		if (enabled("incidence")) slider("Incidence angle", state.incidence, 0, 85, 1, "°", v => { state.incidence = v; }, { liveCommit: true });
+		if (enabled("n1")) slider("Upper index n1", state.n1, 1, 2.42, 0.02, "", v => { state.n1 = v; }, { liveCommit: true });
+		if (enabled("n2")) slider("Lower index n2", state.n2, 1, 2.42, 0.02, "", v => { state.n2 = v; }, { liveCommit: true });
+		controls.append(readout, el("p", "Ideal planar optical interface using Snell's law and unpolarized Fresnel reflectance. Typical indices: air 1.00, water 1.33, glass 1.50, diamond 2.42."));
+	} else if ("bondingPairs" in state) {
+		addPlaybackControls();
+		let syncBonding: ((v: number) => void) | undefined;
+		let syncLone: ((v: number) => void) | undefined;
+		if (enabled("bondingPairs")) {
+			syncBonding = slider("Bonding pairs", state.bondingPairs, 2, 6, 1, "", v => {
+				const next = clampMolecule(v, state.lonePairs, "bonding");
+				state.bondingPairs = next.bondingPairs;
+				state.lonePairs = next.lonePairs;
+				syncLone?.(state.lonePairs);
+			}, { liveCommit: true });
+		}
+		if (enabled("lonePairs")) {
+			syncLone = slider("Lone pairs", state.lonePairs, 0, 3, 1, "", v => {
+				const next = clampMolecule(state.bondingPairs, v, "lone");
+				state.bondingPairs = next.bondingPairs;
+				state.lonePairs = next.lonePairs;
+				syncBonding?.(state.bondingPairs);
+			}, { liveCommit: true });
+		}
+		controls.append(readout, el("p", "Idealized VSEPR geometry for steric numbers 2–6 with identical outer atoms. Lone pairs occupy equatorial sites for steric 5 and opposite axial sites for steric 6."));
+	} else if ("stiffness" in state) {
+		addPlaybackControls();
+		if (enabled("stiffness")) slider("Spring stiffness", state.stiffness, 5, 50, 1, " N/m", v => { state.stiffness = v; }, { liveCommit: true });
+		if (enabled("mass")) slider("Mass", state.mass, 0.5, 5, 0.1, " kg", v => { state.mass = v; }, { liveCommit: true });
+		if (enabled("damping")) slider("Damping", state.damping, 0, 4, 0.1, " N·s/m", v => { state.damping = v; }, { liveCommit: true });
+		controls.append(
+			readout,
+			button("Release / Reset", () => { Object.assign(state, resetOscillator(state)); updateReadout(); void save(); }),
+			el("p", "Mass-spring system released from x = +1.0 m at rest, integrated via 4th-order Runge-Kutta. Red arrow shows restoring force; cyan arrow shows velocity."),
+		);
+	} else if ("charge1" in state) {
+		addPlaybackControls();
+		if (enabled("charge1")) slider("Charge q1 (left)", state.charge1, -3, 3, 0.5, " μC", v => { state.charge1 = v; }, { liveCommit: true });
+		if (enabled("charge2")) slider("Charge q2 (right)", state.charge2, -3, 3, 0.5, " μC", v => { state.charge2 = v; }, { liveCommit: true });
+		if (enabled("separation")) slider("Separation", state.separation, 1, 4, 0.1, " m", v => { state.separation = v; }, { liveCommit: true });
+		if (enabled("probeX")) slider("Probe X position", state.probeX, -2.5, 2.5, 0.1, " m", v => { state.probeX = v; }, { liveCommit: true });
+		controls.append(readout, el("p", "Idealized 3D Coulomb vector field from two point charges on the X axis. Test probe sits at y = +0.65 m above the axis."));
+	} else if ("scaleX" in state) {
+		addPlaybackControls();
+		let syncSX: ((v: number) => void) | undefined;
+		let syncSY: ((v: number) => void) | undefined;
+		let syncSH: ((v: number) => void) | undefined;
+		let syncRZ: ((v: number) => void) | undefined;
+		if (enabled("scaleX")) syncSX = slider("X scale", state.scaleX, -2, 2, 0.1, "", v => { state.scaleX = v; }, { liveCommit: true });
+		if (enabled("scaleY")) syncSY = slider("Y scale", state.scaleY, -2, 2, 0.1, "", v => { state.scaleY = v; }, { liveCommit: true });
+		if (enabled("shearXY")) syncSH = slider("XY shear", state.shearXY, -1.5, 1.5, 0.1, "", v => { state.shearXY = v; }, { liveCommit: true });
+		if (enabled("rotateZ")) syncRZ = slider("Z rotation", state.rotateZ, -180, 180, 5, "°", v => { state.rotateZ = v; }, { liveCommit: true });
+		controls.append(
+			readout,
+			button("Reset identity", () => {
+				Object.assign(state, resetLinearIdentity(state));
+				syncSX?.(state.scaleX);
+				syncSY?.(state.scaleY);
+				syncSH?.(state.shearXY);
+				syncRZ?.(state.rotateZ);
+				updateReadout(); void save();
+			}),
+			el("p", "Applies Rz · ShearXY · Scale to the unit cube and standard basis vectors (red î, green ĵ, blue k̂). Press Play simulation to morph between identity and the transformed space."),
+		);
 	}
+
 	updateReadout();
 	for (const evidence of def.evidence) {
 		const ref = el("details");
 		ref.append(el("summary", evidence.source), el("strong", "Extracted evidence"), el("p", evidence.statement));
 		root.append(ref);
 	}
+	function observationText() {
+		if ("detector" in state) return describe(state.detector.active);
+		if ("inclination" in state) return `Inclination ${state.inclination}° · Position ${formatAngle(state.position)}°`;
+		if ("surface" in state) return `Surface ${state.surface} · LR ${state.learningRate} · Momentum ${state.momentum}`;
+		if ("incidence" in state) return `Incidence ${state.incidence}° · n1 = ${state.n1.toFixed(2)} · n2 = ${state.n2.toFixed(2)}`;
+		if ("bondingPairs" in state) return `Bonding pairs ${state.bondingPairs} · Lone pairs ${state.lonePairs}`;
+		if ("stiffness" in state) return `k = ${state.stiffness} N/m · m = ${state.mass} kg · c = ${state.damping} N·s/m`;
+		if ("charge1" in state) return `q1 = ${state.charge1} μC · q2 = ${state.charge2} μC · sep = ${state.separation} m · probeX = ${state.probeX} m`;
+		return `scaleX = ${state.scaleX} · scaleY = ${state.scaleY} · shearXY = ${state.shearXY} · rotateZ = ${state.rotateZ}°`;
+	}
 	function handoff(mode: "teach" | "practice") {
-		const observation = "detector" in state ? describe(state.detector.active) :
-			"Inclination " + state.inclination + "° · Position " + formatAngle(state.position) + "°";
-		ctx.app.openDraft({ mode, text: [def.question, observation, readout.textContent].join("\n") });
+		ctx.app.openDraft({ mode, text: [def.question, observationText(), readout.textContent].join("\n") });
 	}
 	root.append(row(button("Continue in Teach", () => handoff("teach")), button("Continue in Practice", () => handoff("practice"))));
 	if ("detector" in state) {
@@ -407,7 +594,7 @@ export async function experiment(
 		timers.push(setInterval(() => {
 			if (!document.hidden && playback.playing && !deleted) void save();
 		}, 5000));
-	} else if (enabled("position")) {
+	} else if ("inclination" in state && enabled("position") || "surface" in state || "stiffness" in state) {
 		timers.push(setInterval(() => {
 			if (!document.hidden && playback.playing && !deleted) void save();
 		}, 5000));

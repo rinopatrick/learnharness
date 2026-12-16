@@ -3,6 +3,15 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Progress } from "./backend.ts";
 import { orbit, earthRadius, moonRadius, radius } from "./orbit.ts";
 import { intensityProfile, makeSampler, type Pattern } from "./double-slit.ts";
+import type { LabelEntry, SceneBuildContext, SceneDrawFn } from "./scenes/context.ts";
+import { buildFieldsScene } from "./scenes/fields.ts";
+import { buildGradientScene } from "./scenes/gradient.ts";
+import { buildLinearScene } from "./scenes/linear.ts";
+import { buildMoleculeScene } from "./scenes/molecule.ts";
+import { buildOpticsScene } from "./scenes/optics.ts";
+import { buildOscillatorScene } from "./scenes/oscillator.ts";
+
+export { paintOscillatorWaveform } from "./scenes/oscillator.ts";
 
 const samples = new WeakMap<Pattern, ReturnType<typeof makeSampler>>();
 
@@ -15,7 +24,7 @@ export interface SceneOptions {
 	screen?: HTMLCanvasElement;
 	shadow: boolean;
 	playback: ScenePlayback;
-	onOrbitAdvance?: (dtSeconds: number) => void;
+	onStep?: (dtSeconds: number) => void;
 }
 
 export interface SceneController {
@@ -79,14 +88,8 @@ export function paintIntensityCurve(canvas: HTMLCanvasElement, pattern: Pattern,
 	ctx.restore();
 }
 
-interface LabelEntry {
-	el: HTMLSpanElement;
-	anchor: T.Vector3;
-	visible: boolean;
-}
-
 export function createScene(host: HTMLElement, state: Progress, options: SceneOptions, signal: AbortSignal): SceneController {
-	const { screen, shadow, playback, onOrbitAdvance } = options;
+	const { screen, shadow, playback, onStep } = options;
 	const renderer = new T.WebGLRenderer({ antialias: true });
 	const scene = new T.Scene();
 	const camera = new T.PerspectiveCamera(39, 1, 0.01, 100);
@@ -102,6 +105,7 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 	labelsContainer.setAttribute("aria-hidden", "true");
 	host.append(labelsContainer);
 	const labels: LabelEntry[] = [];
+	const disposeCallbacks: (() => void)[] = [];
 	let labelsVisible = true;
 	function addLabel(text: string, x = 0, y = 0, z = 0): LabelEntry {
 		const el = document.createElement("span");
@@ -130,14 +134,19 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 		return mesh(new T.SphereGeometry(r, 64, 48), luminous ? new T.MeshBasicMaterial({ color }) :
 			new T.MeshStandardMaterial({ color, roughness: 0.84 }));
 	}
-	const directional = new T.DirectionalLight(0xfff3db, 3);
-	scene.add(directional, new T.HemisphereLight(0xbbdafa, 0x405078, screen ? 1.6 : 0.24));
+	const isOrbit = "inclination" in state;
+	const directional = new T.DirectionalLight(0xfff3db, isOrbit ? 3 : 2.6);
+	scene.add(directional, new T.HemisphereLight(0xbbdafa, 0x405078, isOrbit ? 0.24 : 1.55));
 	const poses: Record<string, [T.Vector3, T.Vector3]> = {};
 	const V = T.Vector3;
 	let currentView = "Overview";
-	let draw: (t: number) => void;
+	let draw: SceneDrawFn;
 	let texture: T.CanvasTexture | undefined;
 	let lastCount = -1, lastSeed = -1;
+	const buildCtx: SceneBuildContext = {
+		scene, camera, controls, directional, poses, mesh, sphere, addLabel,
+		onDispose: fn => disposeCallbacks.push(fn),
+	};
 	if ("detector" in state && screen) {
 		directional.position.set(-4, 7, 5);
 		poses.Overview = [new V(6.5, 4, 6.8), new V(0, 0, -0.4)];
@@ -260,11 +269,25 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 		};
 		if (shadow) poses.Observer = [new V(-0.8, 0.3, 0.56), new V()];
 		else poses.Observer = [new V(-3, 0, 0), new V(-3.5, 0, 0)];
-	} else throw new Error("Invalid scene.");
+	} else if ("surface" in state) {
+		draw = buildGradientScene(buildCtx, state);
+	} else if ("incidence" in state) {
+		draw = buildOpticsScene(buildCtx, state);
+	} else if ("bondingPairs" in state) {
+		draw = buildMoleculeScene(buildCtx, state);
+	} else if ("stiffness" in state) {
+		draw = buildOscillatorScene(buildCtx, state);
+	} else if ("charge1" in state) {
+		draw = buildFieldsScene(buildCtx, state);
+	} else if ("scaleX" in state) {
+		draw = buildLinearScene(buildCtx, state);
+	} else {
+		throw new Error("Invalid scene.");
+	}
 	let transition: { start: number; eye: T.Vector3; target: T.Vector3; pose: [T.Vector3, T.Vector3] } | undefined;
 	controls.addEventListener("start", () => { transition = undefined; });
 	function targetPose(name: string): [T.Vector3, T.Vector3] {
-		const [eye, target] = poses[name]!;
+		const [eye, target] = poses[name] ?? poses.Overview!;
 		const nextEye = eye.clone();
 		if (name === "Detector") nextEye.z = Math.max(3.8, 6.5 / camera.aspect) - 3;
 		return [nextEye, target.clone()];
@@ -274,7 +297,7 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 		const moved = !camera.position.equals(pose[0]) || !controls.target.equals(pose[1]);
 		const animate = moved && (name !== currentView || forceAnimate) && !reduced.matches;
 		currentView = name;
-		if (animate && !(name === "Observer" && !shadow)) {
+		if (animate && !(name === "Observer" && !shadow && isOrbit)) {
 			transition = { start: performance.now(), eye: camera.position.clone(), target: controls.target.clone(), pose };
 			return;
 		}
@@ -313,7 +336,7 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 		lastFrame = time;
 		if (playback.playing) {
 			if (!reduced.matches) simTime += dt * playback.speed;
-			if (onOrbitAdvance && !document.hidden) onOrbitAdvance(dt);
+			if (onStep && !document.hidden) onStep(dt);
 		}
 		if (transition) {
 			const { start, eye, target, pose } = transition;
@@ -322,7 +345,7 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 			controls.target.lerpVectors(target, pose[1], f);
 			if (f === 1) transition = undefined;
 		}
-		draw(reduced.matches ? 0 : simTime);
+		draw(reduced.matches ? 0 : simTime, currentView, dt, playback.playing, playback.speed);
 		controls.update();
 		renderer.render(scene, camera);
 		projectLabels();
@@ -331,8 +354,13 @@ export function createScene(host: HTMLElement, state: Progress, options: SceneOp
 		renderer.setAnimationLoop(null);
 		resize.disconnect();
 		controls.dispose();
+		for (const dispose of disposeCallbacks) dispose();
 		scene.traverse(o => {
-			if (o instanceof T.Mesh) { o.geometry.dispose(); o.material.dispose(); }
+			if (o instanceof T.Mesh || o instanceof T.Line || o instanceof T.LineSegments) {
+				o.geometry.dispose();
+				if (Array.isArray(o.material)) o.material.forEach(m => m.dispose());
+				else o.material.dispose();
+			}
 		});
 		texture?.dispose();
 		renderer.dispose();
