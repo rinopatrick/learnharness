@@ -25,6 +25,7 @@ import { effectiveSettings, stores } from "./stores.ts";
 import { projectNativePoseMessages } from "./antigravity-pose.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog } from "./model-catalog.ts";
+import { initializeModelCatalog } from "./remote-model-catalog.ts";
 import { awaitCompaction } from "./compaction.ts";
 
 export type SideStreamEvent =
@@ -414,6 +415,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 }
 
 async function productionEngineFor(record: ChatRecord): Promise<SideEngine | Response> {
+	initializeModelCatalog();
 	const spec = resolveSideQuestionSpec(record.settings, stores.settingsStore.readSettings());
 	if (!spec) return Response.json(modelsNotConfigured(["strong"]), { status: 503 });
 	if (isSubscriptionProvider(spec.provider) || spec.provider === ANTIGRAVITY_PROVIDER) await refreshConnectionCatalog(spec.provider);

@@ -185,14 +185,16 @@ function regularFile(root: string, relative: string): string {
 	const segments = relative.split("/");
 	if (!segments.every(safeSegment)) throw new Error("Invalid plugin file path");
 	let current = root;
-	if (!fs.lstatSync(root).isDirectory() || fs.lstatSync(root).isSymbolicLink()) throw new Error("Unsafe plugin directory");
+	const rootStat = fs.lstatSync(/* turbopackIgnore: true */ root);
+	if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Unsafe plugin directory");
 	const realRoot = fs.realpathSync(/* turbopackIgnore: true */ root);
+	const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
 	for (let i = 0; i < segments.length; i++) {
 		current = path.join(current, segments[i]!);
-		const stat = fs.lstatSync(current);
+		const stat = fs.lstatSync(/* turbopackIgnore: true */ current);
 		if (stat.isSymbolicLink() || (i === segments.length - 1 ? !stat.isFile() : !stat.isDirectory())) throw new Error("Symlinks and non-files are not plugin assets");
 		const real = fs.realpathSync(/* turbopackIgnore: true */ current);
-		if (!real.startsWith(realRoot + path.sep)) throw new Error("Plugin file escapes its package");
+		if (!real.startsWith(realRootPrefix)) throw new Error("Plugin file escapes its package");
 	}
 	return current;
 }
@@ -205,22 +207,38 @@ function snapshot(rootDirectory: string, id: string, appVersion: string, origin:
 	const directory = origin === "core" ? rootDirectory : path.join(/* turbopackIgnore: true */ rootDirectory, "dist");
 	if (!exists(directory)) throw new Error("Missing plugin build: expected dist/manifest.json. Build the plugin into dist/ or install a built package there.");
 	pluginRoot(directory);
-	const files = new Map<string, Buffer>();
-	const manifestBytes = fs.readFileSync(/* turbopackIgnore: true */ regularFile(directory, "manifest.json"));
+	const realRoot = fs.realpathSync(/* turbopackIgnore: true */ directory);
+	const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+	const manifestPath = path.join(/* turbopackIgnore: true */ directory, "manifest.json");
+	const manifestStat = fs.lstatSync(/* turbopackIgnore: true */ manifestPath);
+	if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) throw new Error("Symlinks and non-files are not plugin assets");
+	const realManifest = fs.realpathSync(/* turbopackIgnore: true */ manifestPath);
+	if (!realManifest.startsWith(realRootPrefix)) throw new Error("Plugin file escapes its package");
+	const manifestBytes = fs.readFileSync(/* turbopackIgnore: true */ manifestPath);
 	const manifest = Object.freeze(parsePluginManifest(JSON.parse(manifestBytes.toString("utf8")), id, appVersion));
-	function collect(relative: string): void {
-		for (const name of fs.readdirSync(/* turbopackIgnore: true */ path.join(/* turbopackIgnore: true */ directory, relative)).sort()) {
+	const files = new Map<string, Buffer>();
+	function collect(relative: string, currentDir: string, realCurrentDir: string): void {
+		for (const name of fs.readdirSync(/* turbopackIgnore: true */ currentDir).sort()) {
 			if (!safeSegment(name) || (!relative && name === "data")) continue;
 			const file = relative ? `${relative}/${name}` : name;
-			const stat = fs.lstatSync(/* turbopackIgnore: true */ path.join(/* turbopackIgnore: true */ directory, file));
+			const fullPath = path.join(/* turbopackIgnore: true */ currentDir, name);
+			const stat = fs.lstatSync(/* turbopackIgnore: true */ fullPath);
 			if (stat.isSymbolicLink()) throw new Error(`Symlinks are not allowed in plugin package files: ${file}`);
 			if (stat.isDirectory()) {
-				if (file === "assets" || file.startsWith("assets/")) collect(file);
-			} else if (stat.isFile()) files.set(file, fs.readFileSync(/* turbopackIgnore: true */ regularFile(directory, file)));
-			else throw new Error(`Invalid plugin file: ${file}`);
+				if (file === "assets" || file.startsWith("assets/")) {
+					const realChild = fs.realpathSync(/* turbopackIgnore: true */ fullPath);
+					if (!realChild.startsWith(realRootPrefix)) throw new Error("Plugin file escapes its package");
+					collect(file, fullPath, realChild);
+				}
+			} else if (stat.isFile()) {
+				// realCurrentDir is already verified non-symlink inside realRootPrefix,
+				// and safeSegment(name) + !stat.isSymbolicLink() prevent path escape.
+				if (!path.join(realCurrentDir, name).startsWith(realRootPrefix)) throw new Error("Plugin file escapes its package");
+				files.set(file, file === "manifest.json" ? manifestBytes : fs.readFileSync(/* turbopackIgnore: true */ fullPath));
+			} else throw new Error(`Invalid plugin file: ${file}`);
 		}
 	}
-	collect("");
+	collect("", directory, realRoot);
 	for (const entry of [manifest.main, manifest.backend, manifest.styles]) if (entry && !files.has(entry)) throw new Error(`Missing plugin entry: ${entry}`);
 	const hash = createHash("sha256");
 	for (const [file, bytes] of files) { hash.update(`${file.length}:${file}:${bytes.length}:`); hash.update(bytes); }
