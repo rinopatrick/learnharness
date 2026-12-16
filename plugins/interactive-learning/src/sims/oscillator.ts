@@ -1,4 +1,4 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export interface OscillatorProgress {
 	moduleId: string;
@@ -9,6 +9,7 @@ export interface OscillatorProgress {
 	displacement: number;
 	velocity: number;
 	elapsed: number;
+	completedChallenges?: string[];
 }
 
 export function initialOscillator(moduleId: string, tour: Tour): OscillatorProgress {
@@ -88,9 +89,10 @@ export function sampleOscillatorWaveform(
 }
 
 export function validOscillatorProgress(value: unknown, moduleId: string, steps: number): value is OscillatorProgress {
-	return fields(value, ["moduleId", "tour", "stiffness", "mass", "damping", "displacement", "velocity", "elapsed"]) &&
+	return fields(value, ["moduleId", "tour", "stiffness", "mass", "damping", "displacement", "velocity", "elapsed", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		typeof value.stiffness === "number" && Number.isFinite(value.stiffness) && value.stiffness >= 5 && value.stiffness <= 50 &&
 		typeof value.mass === "number" && Number.isFinite(value.mass) && value.mass >= 0.5 && value.mass <= 5 &&
 		typeof value.damping === "number" && Number.isFinite(value.damping) && value.damping >= 0 && value.damping <= 4 &&

@@ -1,4 +1,4 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export interface LinearProgress {
 	moduleId: string;
@@ -7,6 +7,7 @@ export interface LinearProgress {
 	scaleY: number;
 	shearXY: number;
 	rotateZ: number;
+	completedChallenges?: string[];
 }
 
 export type Mat3 = [
@@ -62,9 +63,10 @@ export function linearTransform(params: Pick<LinearProgress, "scaleX" | "scaleY"
 }
 
 export function validLinearProgress(value: unknown, moduleId: string, steps: number): value is LinearProgress {
-	return fields(value, ["moduleId", "tour", "scaleX", "scaleY", "shearXY", "rotateZ"]) &&
+	return fields(value, ["moduleId", "tour", "scaleX", "scaleY", "shearXY", "rotateZ", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		typeof value.scaleX === "number" && Number.isFinite(value.scaleX) && value.scaleX >= -2 && value.scaleX <= 2 &&
 		typeof value.scaleY === "number" && Number.isFinite(value.scaleY) && value.scaleY >= -2 && value.scaleY <= 2 &&
 		typeof value.shearXY === "number" && Number.isFinite(value.shearXY) && value.shearXY >= -1.5 && value.shearXY <= 1.5 &&

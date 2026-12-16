@@ -9,11 +9,19 @@ export interface SlitProgress {
 	moduleId: string;
 	tour: Tour;
 	detector: Detector;
+	completedChallenges?: string[];
 }
 
 export function fields(value: unknown, keys: string[]): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value) &&
 		Object.keys(value).every(key => keys.includes(key));
+}
+
+export function optionalCompletedChallenges(value: unknown): value is string[] | undefined {
+	if (value === undefined) return true;
+	return Array.isArray(value) && value.length <= 16 &&
+		new Set(value).size === value.length &&
+		value.every(id => typeof id === "string" && /^[a-z0-9-]+$/.test(id) && id.length <= 64);
 }
 
 export function validTour(value: unknown, steps: number): value is Tour {
@@ -23,7 +31,8 @@ export function validTour(value: unknown, steps: number): value is Tour {
 }
 
 export function validSlitProgress(value: unknown, moduleId: string, steps: number): value is SlitProgress {
-	return fields(value, ["moduleId", "tour", "detector"]) && value.moduleId === moduleId &&
-		validTour(value.tour, steps) && fields(value.detector, ["active", "frozen"]) &&
+	return fields(value, ["moduleId", "tour", "detector", "completedChallenges"]) && value.moduleId === moduleId &&
+		validTour(value.tour, steps) && optionalCompletedChallenges(value.completedChallenges) &&
+		fields(value.detector, ["active", "frozen"]) &&
 		validPattern(value.detector.active) && (value.detector.frozen === undefined || validPattern(value.detector.frozen));
 }

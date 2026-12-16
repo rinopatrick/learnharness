@@ -1,4 +1,4 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export interface FieldsProgress {
 	moduleId: string;
@@ -7,6 +7,7 @@ export interface FieldsProgress {
 	charge2: number;
 	separation: number;
 	probeX: number;
+	completedChallenges?: string[];
 }
 
 // k_e in kN·m² / (C·μC) so q in μC and r in m yields E in kN/C and V in kV.
@@ -47,9 +48,10 @@ export function electricFieldAt(
 }
 
 export function validFieldsProgress(value: unknown, moduleId: string, steps: number): value is FieldsProgress {
-	return fields(value, ["moduleId", "tour", "charge1", "charge2", "separation", "probeX"]) &&
+	return fields(value, ["moduleId", "tour", "charge1", "charge2", "separation", "probeX", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		typeof value.charge1 === "number" && Number.isFinite(value.charge1) && value.charge1 >= -3 && value.charge1 <= 3 &&
 		typeof value.charge2 === "number" && Number.isFinite(value.charge2) && value.charge2 >= -3 && value.charge2 <= 3 &&
 		typeof value.separation === "number" && Number.isFinite(value.separation) && value.separation >= 1 && value.separation <= 4 &&

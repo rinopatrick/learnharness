@@ -103,6 +103,15 @@
 .il-wave-panel { display: grid; gap: .5rem; }
 .il-wave-panel p { color: var(--muted-foreground); font-size: .83rem; font-variant-numeric: tabular-nums; }
 .il-wave-canvas { display: block; width: 100%; border-radius: .6rem; }
+.il-challenge { display: grid; gap: .8rem; padding: 1.05rem 1.2rem; background: var(--card); border: 1px solid var(--border); border-radius: .9rem; }
+.il-challenge-head { justify-content: space-between; }
+.il-challenge-prompt { margin: 0; font-weight: 500; }
+.il-choices { display: grid; gap: .45rem; }
+.il-root button.il-choice { text-align: left; width: 100%; padding: .55rem .8rem; }
+.il-challenge-test, .il-challenge-result { display: grid; gap: .35rem; padding: .75rem .9rem; border-radius: .65rem; border: 1px solid var(--border); background: var(--background); }
+.il-challenge-test p, .il-challenge-result p { margin: 0; }
+.il-challenge-result.il-match { border-color: color-mix(in srgb, #16a34a 55%, var(--border)); }
+.il-challenge-result.il-surprise { border-color: color-mix(in srgb, #d97706 55%, var(--border)); }
 .il-explanation { max-width: 80ch; }
 @media (max-width: 900px) {
 	.il-layout { grid-template-columns: 1fr; }

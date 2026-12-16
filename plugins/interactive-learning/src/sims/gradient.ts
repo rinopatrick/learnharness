@@ -1,4 +1,4 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export type SurfaceKind = "bowl" | "saddle" | "ripples";
 
@@ -13,6 +13,7 @@ export interface GradientProgress {
 	vx: number;
 	vz: number;
 	step: number;
+	completedChallenges?: string[];
 }
 
 export const gradientLimit = 2.4;
@@ -70,9 +71,10 @@ export function resetGradientBall(state: GradientProgress, surface = state.surfa
 }
 
 export function validGradientProgress(value: unknown, moduleId: string, steps: number): value is GradientProgress {
-	return fields(value, ["moduleId", "tour", "surface", "learningRate", "momentum", "x", "z", "vx", "vz", "step"]) &&
+	return fields(value, ["moduleId", "tour", "surface", "learningRate", "momentum", "x", "z", "vx", "vz", "step", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		(value.surface === "bowl" || value.surface === "saddle" || value.surface === "ripples") &&
 		typeof value.learningRate === "number" && Number.isFinite(value.learningRate) && value.learningRate >= 0.02 && value.learningRate <= 0.5 &&
 		typeof value.momentum === "number" && Number.isFinite(value.momentum) && value.momentum >= 0 && value.momentum <= 0.95 &&

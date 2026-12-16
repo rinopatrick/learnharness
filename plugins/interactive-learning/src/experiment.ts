@@ -2,6 +2,7 @@ import type { PluginFrontendContext } from "learnharness-plugin-api";
 import type { Progress } from "./backend.ts";
 import type { Definition } from "./definition.ts";
 import { isBuiltIn, scenes, type Scene } from "./catalog.ts";
+import { challengesForModule } from "./challenges.ts";
 import { initialSettings, changeSettings, energyEV, newPattern, resetDetector, type Pattern } from "./double-slit.ts";
 import { advanceOrbitPosition, orbit } from "./orbit.ts";
 import type { Tour } from "./progress.ts";
@@ -298,17 +299,152 @@ export async function experiment(
 		for (const btn of viewButtons) btn.setAttribute("aria-pressed", String(btn.textContent === view));
 	}
 	select(tour.status === "playing" ? lesson.tour[tour.step]!.view : "Overview");
-	function tourUI() {
+	const moduleChallenges = challengesForModule(scene, lesson.controls);
+	let challengeActive = false;
+	let challengeIndex = 0;
+	let challengePhase: "predict" | "testing" | "revealed" = "predict";
+	let selectedChoice: number | null = null;
+	let matchedPrediction = false;
+
+	function openChallenge(index?: number) {
+		if (!moduleChallenges.length) return;
+		if (tour.status === "playing") {
+			tour.status = "paused";
+			void save();
+		}
+		const done = new Set(state.completedChallenges ?? []);
+		if (index !== undefined) challengeIndex = index;
+		else {
+			const firstOpen = moduleChallenges.findIndex(c => !done.has(c.id));
+			challengeIndex = firstOpen >= 0 ? firstOpen : 0;
+		}
+		challengeActive = true;
+		challengePhase = "predict";
+		selectedChoice = null;
+		matchedPrediction = false;
+		const ch = moduleChallenges[challengeIndex];
+		if (ch?.view && scenes[scene].views.includes(ch.view)) select(ch.view);
+		renderGuide();
+	}
+
+	function checkChallengeVerification() {
+		if (!challengeActive || challengePhase !== "testing") return;
+		const ch = moduleChallenges[challengeIndex];
+		if (!ch || !ch.verify(state)) return;
+		challengePhase = "revealed";
+		matchedPrediction = selectedChoice === ch.correctIndex;
+		const existing = state.completedChallenges ?? [];
+		if (!existing.includes(ch.id)) {
+			state.completedChallenges = [...existing, ch.id];
+			void save();
+		}
+		renderGuide();
+	}
+
+	function challengeButtonLabel() {
+		const done = state.completedChallenges?.length ?? 0;
+		return done > 0 ? `Predict → Test (${done}/${moduleChallenges.length})` : "Predict → Test";
+	}
+
+	function renderGuide() {
+		if (challengeActive && moduleChallenges.length) {
+			const ch = moduleChallenges[challengeIndex]!;
+			const done = state.completedChallenges ?? [];
+			const isDone = done.includes(ch.id);
+			const card = el("section", "", "il-challenge");
+			const head = row(
+				el("strong", `Predict → Test · ${challengeIndex + 1} / ${moduleChallenges.length}`),
+				el("small", `${done.length} / ${moduleChallenges.length} completed` + (isDone ? " · Done" : "")),
+				button("Close", () => { challengeActive = false; renderGuide(); }),
+			);
+			head.classList.add("il-challenge-head");
+			card.append(head, el("p", ch.prompt, "il-challenge-prompt"));
+
+			if (challengePhase === "predict") {
+				const choices = el("div", "", "il-choices");
+				const lockBtn = button("Lock prediction", () => {
+					if (selectedChoice === null) return;
+					challengePhase = "testing";
+					renderGuide();
+					checkChallengeVerification();
+				}, "il-primary");
+				lockBtn.disabled = selectedChoice === null;
+				ch.choices.forEach((choiceText, idx) => {
+					const opt = button(choiceText, () => {
+						selectedChoice = idx;
+						lockBtn.disabled = false;
+						for (let j = 0; j < choices.children.length; j++) {
+							choices.children[j]!.setAttribute("aria-pressed", String(j === idx));
+						}
+					}, "il-choice");
+					opt.setAttribute("aria-pressed", String(selectedChoice === idx));
+					choices.append(opt);
+				});
+				const actions = row(lockBtn);
+				if (moduleChallenges.length > 1) {
+					actions.append(button("Next challenge", () => openChallenge((challengeIndex + 1) % moduleChallenges.length)));
+				}
+				card.append(choices, actions);
+			} else if (challengePhase === "testing") {
+				const picked = selectedChoice !== null ? ch.choices[selectedChoice]! : "";
+				const testBox = el("div", "", "il-challenge-test");
+				testBox.append(
+					el("small", "Your prediction: " + picked),
+					el("p", "Test in 3D: " + ch.instruction),
+					el("small", "Adjust the 3D controls to verify automatically."),
+				);
+				const actions = row(button("Change prediction", () => {
+					challengePhase = "predict";
+					renderGuide();
+				}));
+				if (ch.view && scenes[scene].views.includes(ch.view)) {
+					actions.append(button("Focus " + ch.view, () => select(ch.view!)));
+				}
+				card.append(testBox, actions);
+			} else {
+				const picked = selectedChoice !== null ? ch.choices[selectedChoice]! : "";
+				const resultBox = el("div", "", "il-challenge-result " + (matchedPrediction ? "il-match" : "il-surprise"));
+				resultBox.append(
+					el("strong", matchedPrediction ? "Prediction matched!" : "Surprising result — compare with your prediction"),
+					el("small", "Your prediction: " + picked),
+					el("small", "Observed outcome: " + ch.choices[ch.correctIndex]!),
+					el("p", ch.explanation),
+				);
+				const discuss = (mode: "teach" | "practice") => {
+					ctx.app.openDraft({
+						mode,
+						text: [
+							"Challenge: " + ch.prompt,
+							"My prediction: " + picked,
+							"Observed outcome: " + ch.choices[ch.correctIndex]!,
+							observationText(),
+							readout.textContent ?? "",
+						].filter(Boolean).join("\n"),
+					});
+				};
+				const nextLabel = challengeIndex + 1 < moduleChallenges.length ? "Next challenge" : "Restart challenges";
+				const actions = row(
+					button(nextLabel, () => openChallenge((challengeIndex + 1) % moduleChallenges.length), "il-primary"),
+					button("Discuss in Teach", () => discuss("teach")),
+					button("Discuss in Practice", () => discuss("practice")),
+				);
+				card.append(resultBox, actions);
+			}
+			guide.replaceChildren(card);
+			return;
+		}
 		const step = lesson.tour[tour.step]!;
 		const action = (label: string, status: typeof tour.status, index: number) => button(label, () => {
 			tour.status = status;
 			tour.step = index;
 			if (status === "playing") select(lesson.tour[index]!.view);
-			tourUI();
+			renderGuide();
 			void save();
 		});
 		if (tour.status !== "playing" && tour.status !== "paused") {
-			guide.replaceChildren(action("Start guided tour", "playing", 0));
+			const bar = row(action("Start guided tour", "playing", 0));
+			if (moduleChallenges.length) bar.append(button(challengeButtonLabel(), () => openChallenge()));
+			guide.replaceChildren(bar);
 			return;
 		}
 		const actions = row();
@@ -316,9 +452,10 @@ export async function experiment(
 		else actions.append(tour.step + 1 === lesson.tour.length ? action("Finish", "finished", tour.step) :
 			action("Next", "playing", tour.step + 1), action("Pause", "paused", tour.step));
 		actions.append(action("Skip", "skipped", tour.step));
+		if (moduleChallenges.length) actions.append(button(challengeButtonLabel(), () => openChallenge()));
 		guide.replaceChildren(el("p", (tour.step + 1) + " / " + lesson.tour.length + " · " + step.text), actions);
 	}
-	tourUI();
+	renderGuide();
 
 	function slider(
 		title: string,
@@ -419,6 +556,7 @@ export async function experiment(
 			const tr = linearTransform(state);
 			readout.textContent = `det(A) = ${tr.determinant.toFixed(2)} · Orientation ${tr.orientation.toLowerCase()} · Volume ×${Math.abs(tr.determinant).toFixed(2)}`;
 		}
+		checkChallengeVerification();
 	}
 
 	controls.append(el("h3", "Experiment"));

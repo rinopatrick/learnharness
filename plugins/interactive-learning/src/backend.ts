@@ -7,12 +7,13 @@ import {
 	rankEvidenceForQuestion, recent, recommendations, sameEvidence, sceneCoreMatch,
 	scenes, search, topic, type Card, type Scene,
 } from "./catalog.ts";
+import { challengesForModule } from "./challenges.ts";
 import { builtInDefinitions, draftId, safeText, validDefinition, type Definition } from "./definition.ts";
 import {
 	contextEvidence, infer, inferModelCheck, parseLesson, parseModelCheckedLesson,
 	parseSuggestions, requiredControls,
 } from "./inference.ts";
-import { fields, validSlitProgress, validTour, type SlitProgress, type Tour } from "./progress.ts";
+import { fields, optionalCompletedChallenges, validSlitProgress, validTour, type SlitProgress, type Tour } from "./progress.ts";
 import { record } from "./records.ts";
 import { validFieldsProgress, type FieldsProgress } from "./sims/fields.ts";
 import { validGradientProgress, type GradientProgress } from "./sims/gradient.ts";
@@ -26,6 +27,7 @@ export interface OrbitProgress {
 	tour: Tour;
 	inclination: number;
 	position: number;
+	completedChallenges?: string[];
 }
 export type Progress =
 	| SlitProgress
@@ -39,18 +41,24 @@ export type Progress =
 
 function compatible(def: Definition, value: unknown): value is Progress {
 	const steps = def.lesson.tour.length;
-	if (def.scene === "interference") return validSlitProgress(value, def.moduleId, steps);
-	if (def.scene === "shadow" || def.scene === "phase") {
-		return fields(value, ["moduleId", "tour", "inclination", "position"]) && value.moduleId === def.moduleId &&
-			validTour(value.tour, steps) && typeof value.inclination === "number" && value.inclination >= 0 && value.inclination <= 10 &&
+	let valid = false;
+	if (def.scene === "interference") valid = validSlitProgress(value, def.moduleId, steps);
+	else if (def.scene === "shadow" || def.scene === "phase") {
+		valid = fields(value, ["moduleId", "tour", "inclination", "position", "completedChallenges"]) && value.moduleId === def.moduleId &&
+			validTour(value.tour, steps) && optionalCompletedChallenges(value.completedChallenges) &&
+			typeof value.inclination === "number" && value.inclination >= 0 && value.inclination <= 10 &&
 			typeof value.position === "number" && value.position >= 0 && value.position <= 360;
-	}
-	if (def.scene === "gradient") return validGradientProgress(value, def.moduleId, steps);
-	if (def.scene === "optics") return validOpticsProgress(value, def.moduleId, steps);
-	if (def.scene === "molecule") return validMoleculeProgress(value, def.moduleId, steps);
-	if (def.scene === "oscillator") return validOscillatorProgress(value, def.moduleId, steps);
-	if (def.scene === "fields") return validFieldsProgress(value, def.moduleId, steps);
-	return validLinearProgress(value, def.moduleId, steps);
+	} else if (def.scene === "gradient") valid = validGradientProgress(value, def.moduleId, steps);
+	else if (def.scene === "optics") valid = validOpticsProgress(value, def.moduleId, steps);
+	else if (def.scene === "molecule") valid = validMoleculeProgress(value, def.moduleId, steps);
+	else if (def.scene === "oscillator") valid = validOscillatorProgress(value, def.moduleId, steps);
+	else if (def.scene === "fields") valid = validFieldsProgress(value, def.moduleId, steps);
+	else valid = validLinearProgress(value, def.moduleId, steps);
+	if (!valid) return false;
+	const completed = (value as Progress).completedChallenges;
+	if (!completed?.length) return true;
+	const allowed = new Set(challengesForModule(def.scene, def.lesson.controls).map(c => c.id));
+	return completed.every(id => allowed.has(id));
 }
 
 export function activate(ctx: PluginBackendContext) {

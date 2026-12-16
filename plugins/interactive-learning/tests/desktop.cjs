@@ -194,8 +194,22 @@ async function smoke() {
 			assert.match(text, /Step [1-9]/, "errors=" + JSON.stringify(errors) + " hidden=" + await run('document.hidden'));
 		} },
 		{ id: "snell-optics", expect: /Refracted/, extraCheck: async () => {
+			// Exercise full Predict → Test loop on snell-optics (predict -> lock -> live 3D verify -> reveal -> Discuss in Teach -> persist).
+			await run('clickButton("Predict → Test")');
+			assert.match(await run('document.querySelector(".il-challenge")?.innerText ?? ""'), /Predict → Test · 1 \/ 3/);
+			await run('document.querySelector(".il-choice").click(); clickButton("Lock prediction")');
+			assert.match(await run('document.querySelector(".il-challenge-test")?.innerText ?? ""'), /Test in 3D/);
 			await run('(() => { const r = document.querySelector("input[type=range]"); r.value = 60; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change")); })()');
 			assert.match(await run('document.querySelector("output").textContent'), /Total internal reflection/);
+			assert.match(await run('document.querySelector(".il-challenge-result")?.innerText ?? ""'), /Prediction matched!/);
+			await run('clickButton("Discuss in Teach")');
+			const chDrafts = await run('drafts');
+			assert.equal(chDrafts.length, 1);
+			assert.equal(chDrafts[0].mode, "teach");
+			assert.match(chDrafts[0].text, /Challenge:/);
+			await new Promise(resolve => setTimeout(resolve, 120));
+			const savedOptics = await operations.get("open")("snell-optics");
+			assert.deepEqual(savedOptics.progress?.completedChallenges, ["optics-tir"]);
 		} },
 		{ id: "vsepr-geometry", expect: /Tetrahedral/, extraCheck: async () => {
 			await run('(() => { const r = document.querySelectorAll("input[type=range]")[1]; r.value = 1; r.dispatchEvent(new Event("input")); r.dispatchEvent(new Event("change")); })()');

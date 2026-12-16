@@ -1,4 +1,4 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export interface OpticsProgress {
 	moduleId: string;
@@ -6,6 +6,7 @@ export interface OpticsProgress {
 	incidence: number;
 	n1: number;
 	n2: number;
+	completedChallenges?: string[];
 }
 
 export function initialOptics(moduleId: string, tour: Tour): OpticsProgress {
@@ -47,9 +48,10 @@ export function refract(incidenceDeg: number, n1: number, n2: number) {
 }
 
 export function validOpticsProgress(value: unknown, moduleId: string, steps: number): value is OpticsProgress {
-	return fields(value, ["moduleId", "tour", "incidence", "n1", "n2"]) &&
+	return fields(value, ["moduleId", "tour", "incidence", "n1", "n2", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		typeof value.incidence === "number" && Number.isFinite(value.incidence) && value.incidence >= 0 && value.incidence <= 85 &&
 		typeof value.n1 === "number" && Number.isFinite(value.n1) && value.n1 >= 1 && value.n1 <= 2.42 &&
 		typeof value.n2 === "number" && Number.isFinite(value.n2) && value.n2 >= 1 && value.n2 <= 2.42;

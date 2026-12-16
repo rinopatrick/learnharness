@@ -1,10 +1,11 @@
-import { fields, validTour, type Tour } from "../progress.ts";
+import { fields, optionalCompletedChallenges, validTour, type Tour } from "../progress.ts";
 
 export interface MoleculeProgress {
 	moduleId: string;
 	tour: Tour;
 	bondingPairs: number;
 	lonePairs: number;
+	completedChallenges?: string[];
 }
 
 export type Vec3 = [number, number, number];
@@ -108,9 +109,10 @@ export function moleculeGeometry(bondingPairs: number, lonePairs: number) {
 }
 
 export function validMoleculeProgress(value: unknown, moduleId: string, steps: number): value is MoleculeProgress {
-	return fields(value, ["moduleId", "tour", "bondingPairs", "lonePairs"]) &&
+	return fields(value, ["moduleId", "tour", "bondingPairs", "lonePairs", "completedChallenges"]) &&
 		value.moduleId === moduleId &&
 		validTour(value.tour, steps) &&
+		optionalCompletedChallenges(value.completedChallenges) &&
 		typeof value.bondingPairs === "number" && Number.isInteger(value.bondingPairs) && value.bondingPairs >= 2 && value.bondingPairs <= 6 &&
 		typeof value.lonePairs === "number" && Number.isInteger(value.lonePairs) && value.lonePairs >= 0 && value.lonePairs <= 3 &&
 		value.bondingPairs + value.lonePairs >= 2 && value.bondingPairs + value.lonePairs <= 6;
