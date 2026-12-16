@@ -194,3 +194,60 @@ test("recent activity gives an explicit Teach fallback without turning a Session
 	await assert.rejects(create(), /Source/);
 	assert.equal(calls.length, 0);
 });
+
+test("collection removal, renaming, deletion, and drafts separation protect built-in modules", async t => {
+	const { call, create } = fixture(t);
+	const created = (await create()).moduleId;
+	const state = { moduleId: created, tour: { status: "paused", step: 0 }, inclination: 2, position: 45 };
+	await call("save", { moduleId: created, progress: state, revision: 0 });
+
+	// Uncollected draft appears in drafts (not cards) on empty search, and stays out of recommendations.
+	const initial = await call("search", "");
+	assert.deepEqual(initial.cards, [pilot]);
+	assert.equal(initial.drafts.length, 1);
+	assert.equal(initial.drafts[0].moduleId, created);
+	assert.equal(initial.drafts[0].collected, false);
+	assert.equal(initial.topics.some((item: { match?: { moduleId: string } }) => item.match?.moduleId === created), false);
+
+	// Non-empty search returns matching drafts in cards and leaves drafts empty.
+	const searched = await call("search", "gerhana");
+	assert.equal(searched.cards.length, 1);
+	assert.equal(searched.cards[0].moduleId, created);
+	assert.deepEqual(searched.drafts, []);
+
+	// Adding moves draft to collection; removing returns it to drafts without losing progress.
+	await call("add", created);
+	let home = await call("search", "");
+	assert.equal(home.cards.length, 2);
+	assert.equal(home.drafts.length, 0);
+	assert.equal((await call("open", created)).collected, true);
+
+	await call("removeFromCollection", created);
+	home = await call("search", "");
+	assert.equal(home.cards.length, 1);
+	assert.equal(home.drafts.length, 1);
+	assert.equal((await call("open", created)).collected, false);
+	assert.deepEqual((await call("open", created)).progress, state);
+
+	// Renaming updates title safely and rejects invalid/unsafe titles and built-in module.
+	const renamed = await call("rename", { moduleId: created, title: "  Solar Eclipse Tilt  " });
+	assert.equal(renamed.title, "Solar Eclipse Tilt");
+	assert.equal((await call("open", created)).def.lesson.title, "Solar Eclipse Tilt");
+	assert.equal((await call("search", "")).drafts[0].title, "Solar Eclipse Tilt");
+	await assert.rejects(call("rename", { moduleId: created, title: "   " }), /Title/);
+	await assert.rejects(call("rename", { moduleId: created, title: "https://example.com" }), /Title/);
+	await assert.rejects(call("rename", { moduleId: created, title: "a".repeat(101) }), /Title/);
+	await assert.rejects(call("rename", { moduleId: pilot.moduleId, title: "Custom" }), /Built-in/);
+	await assert.rejects(call("removeFromCollection", pilot.moduleId), /Built-in/);
+	await assert.rejects(call("delete", pilot.moduleId), /Built-in/);
+
+	// Re-add then delete removes module from collection, definitions, and progress.
+	await call("add", created);
+	assert.equal(await call("delete", created), true);
+	assert.equal(await call("open", created), null);
+	home = await call("search", "");
+	assert.deepEqual(home.cards, [pilot]);
+	assert.deepEqual(home.drafts, []);
+	assert.equal((await call("search", "Solar Eclipse Tilt")).cards.length, 0);
+	await assert.rejects(call("delete", created), /not found/i);
+});

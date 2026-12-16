@@ -12,8 +12,12 @@ export function activate(ctx: PluginFrontendContext) {
 		const back = el("a", "← Modules");
 		back.href = "/modules";
 		root.append(back);
-		try { await experiment(ctx, root, signal, id); }
-		catch (error) { if (!signal.aborted) root.append(el("p", errorText(error))); }
+		try {
+			await experiment(ctx, root, signal, id, () => {
+				if (location.protocol !== "file:") location.assign("/modules");
+				else root.replaceChildren(back, el("h2", "Module deleted."));
+			});
+		} catch (error) { if (!signal.aborted) root.append(el("p", errorText(error))); }
 	} });
 }
 
@@ -22,11 +26,13 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 	search.type = "search";
 	search.placeholder = "Search modules or ask a question";
 	search.setAttribute("aria-label", search.placeholder);
+	const notice = el("p");
+	notice.role = "alert";
 	const results = el("div", "", "il-sections");
 	const review = el("section", "", "il-review");
 	review.hidden = true;
-	root.append(search, results, review);
-	let sequence = 0, reviewing = 0, pending = "", opening = false;
+	root.append(search, notice, results, review);
+	let sequence = 0, reviewing = 0, pending = "", opening = false, draftsOpen = false;
 	const teach = (text: string) => button("Continue in Teach", () => ctx.app.openDraft({ mode: "teach", text }));
 	function close() {
 		reviewing++;
@@ -41,9 +47,10 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 		opening = true;
 		ctx.app.openView("explore", { moduleId });
 	}
-	function shelf(name: string, cards: Card[]) {
+	function buildGrid(name: string, cards: Card[]) {
 		const grid = el("div", "", "il-shelf");
 		for (const c of cards) {
+			const item = el("div", "", "il-card-item");
 			const slot = el("div", "", "il-slot");
 			const card = button("", () => {
 				if (opening) return;
@@ -57,10 +64,87 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 			card.append(art, el("strong", c.title), el("small", c.moduleId === pilot.moduleId ? "Built-in" :
 				c.collected ? "Collection" : "Draft · " + c.moduleId.slice(0, 8)));
 			slot.append(card);
-			grid.append(slot);
+			item.append(slot);
+			if (c.moduleId !== pilot.moduleId) {
+				const editor = el("div", "", "il-card-editor");
+				editor.hidden = true;
+				let mode: "rename" | "delete" | null = null;
+				const closeEditor = () => {
+					mode = null;
+					editor.hidden = true;
+					editor.replaceChildren();
+				};
+				const toggleCol = button(c.collected ? "Remove" : "Add", async () => {
+					toggleCol.disabled = true;
+					notice.textContent = "";
+					try {
+						await ctx.call(c.collected ? "removeFromCollection" : "add", c.moduleId);
+						void refresh();
+					} catch (e) {
+						notice.textContent = errorText(e);
+						toggleCol.disabled = false;
+					}
+				});
+				const renameBtn = button("Rename", () => {
+					if (mode === "rename") { closeEditor(); return; }
+					mode = "rename";
+					notice.textContent = "";
+					const input = el("input", "", "il-inline-input");
+					input.type = "text";
+					input.maxLength = 100;
+					input.value = c.title;
+					input.setAttribute("aria-label", "Rename " + c.title);
+					const saveBtn = button("Save", async () => {
+						saveBtn.disabled = true;
+						notice.textContent = "";
+						try {
+							await ctx.call("rename", { moduleId: c.moduleId, title: input.value });
+							void refresh();
+						} catch (e) {
+							notice.textContent = errorText(e);
+							saveBtn.disabled = false;
+						}
+					}, "il-primary");
+					const cancelBtn = button("Cancel", closeEditor);
+					input.onkeydown = event => {
+						if (event.key === "Enter") { event.preventDefault(); saveBtn.click(); }
+						else if (event.key === "Escape") { event.preventDefault(); closeEditor(); }
+					};
+					editor.replaceChildren(input, row(saveBtn, cancelBtn));
+					editor.hidden = false;
+					input.focus();
+					input.select();
+				});
+				const deleteBtn = button("Delete", () => {
+					if (mode === "delete") { closeEditor(); return; }
+					mode = "delete";
+					notice.textContent = "";
+					const confirmBtn = button("Confirm", async () => {
+						confirmBtn.disabled = true;
+						notice.textContent = "";
+						try {
+							await ctx.call("delete", c.moduleId);
+							void refresh();
+						} catch (e) {
+							notice.textContent = errorText(e);
+							confirmBtn.disabled = false;
+						}
+					}, "il-danger");
+					const cancelBtn = button("Cancel", closeEditor);
+					editor.replaceChildren(el("small", "Delete module and progress?"), row(confirmBtn, cancelBtn));
+					editor.hidden = false;
+				}, "il-danger");
+				const actions = el("div", "", "il-card-actions");
+				actions.append(toggleCol, renameBtn, deleteBtn);
+				item.append(actions, editor);
+			}
+			grid.append(item);
 		}
 		if (!cards.length) grid.append(el("p", name === "Collection" ? "Modules you add will appear here." : "No matching modules."));
-		results.append(el("h2", name), grid);
+		return grid;
+	}
+	function shelf(name: string, cards: Card[]) {
+		results.append(el("h2", name), buildGrid(name, cards));
 	}
 	function showTopics(parent: HTMLElement, topics: Topic[], isSearch = false) {
 		for (const t of topics) {
@@ -134,11 +218,12 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 	}
 	async function refresh() {
 		close();
+		notice.textContent = "";
 		const id = ++sequence;
 		const query = search.value;
 		results.replaceChildren();
 		try {
-			const { cards, topics } = await ctx.call<{ cards: Card[]; topics: Topic[] }>("search", query);
+			const { cards, drafts = [], topics } = await ctx.call<{ cards: Card[]; drafts?: Card[]; topics: Topic[] }>("search", query);
 			if (signal.aborted || sequence !== id) return;
 			if (query.trim()) {
 				shelf("Search results", cards);
@@ -146,6 +231,13 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 			} else {
 				shelf("Built-in modules", cards.filter(c => c.moduleId === pilot.moduleId));
 				shelf("Collection", cards.filter(c => c.collected));
+				if (drafts.length) {
+					const details = el("details", "", "il-drafts");
+					details.open = draftsOpen;
+					details.ontoggle = () => { draftsOpen = details.open; };
+					details.append(el("summary", `Saved drafts (${drafts.length})`), buildGrid("Saved drafts", drafts));
+					results.append(details);
+				}
 				results.append(row(el("h2", "Recommended"), button("Additional suggestions", () => void request())));
 				showTopics(results, topics);
 			}

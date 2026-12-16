@@ -3,7 +3,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
 import { eligible, extract, pilot, recent, recommendations, sameEvidence, scenes, search, supports, topic, type Card, type Scene } from "./catalog.ts";
-import { builtIn, draftId, validDefinition, type Definition } from "./definition.ts";
+import { builtIn, draftId, safeText, validDefinition, type Definition } from "./definition.ts";
 import { contextEvidence, infer, parseLesson, parseSuggestions, requiredControls } from "./inference.ts";
 import { fields, validSlitProgress, validTour, type SlitProgress, type Tour } from "./progress.ts";
 import { record } from "./records.ts";
@@ -37,20 +37,35 @@ export function activate(ctx: PluginBackendContext) {
 	function catalog(): Card[] {
 		const cards = [pilot];
 		if (!existsSync(definitions)) return cards;
-		const members = new Set(collection.read()?.value);
+		const members = collection.read()?.value ?? [];
+		const memberSet = new Set(members);
+		const collectedOrder = new Map(members.map((id, index) => [id, index]));
 		const ids = new Set(readdirSync(definitions).map(f => f.replace(/\.json(?:\.bak)?$/, "")).filter(draftId));
+		const found: Card[] = [];
 		for (const id of ids) {
 			const def = lookup(id);
-			if (def) cards.push({ moduleId: id, title: def.lesson.title, question: def.question, scene: def.scene, collected: members.has(id) });
+			if (def) found.push({ moduleId: id, title: def.lesson.title, question: def.question, scene: def.scene, collected: memberSet.has(id) });
 		}
-		return cards;
+		found.sort((a, b) => {
+			const ai = collectedOrder.get(a.moduleId), bi = collectedOrder.get(b.moduleId);
+			if (ai !== undefined && bi !== undefined) return ai - bi;
+			if (ai !== undefined) return -1;
+			if (bi !== undefined) return 1;
+			return a.title.localeCompare(b.title) || a.moduleId.localeCompare(b.moduleId);
+		});
+		return [...cards, ...found];
 	}
 	const evidence = (graph = ctx.learning.graph()) => extract(graph, ctx.learning.readGraphFile("sources.json"));
 	ctx.handle("search", input => {
 		if (typeof input !== "string") throw new Error("Invalid question.");
 		const cards = catalog(), graph = ctx.learning.graph(), items = evidence(graph);
-		return { cards: search(cards, input), topics: input.trim() ? [topic(input, "", cards, items)] :
-			recommendations(ctx.learning.listSessions(), graph.propositions, cards, items) };
+		const trimmed = input.trim();
+		return {
+			cards: search(cards, input),
+			drafts: trimmed ? [] : cards.filter(c => c.moduleId !== pilot.moduleId && !c.collected),
+			topics: trimmed ? [topic(input, "", cards, items)] :
+				recommendations(ctx.learning.listSessions(), graph.propositions, cards, items),
+		};
 	});
 	ctx.handle("open", id => {
 		const def = lookup(id);
@@ -62,9 +77,48 @@ export function activate(ctx: PluginBackendContext) {
 			available: def.evidence.map(e => current.some(c => sameEvidence(e, c))) };
 	});
 	ctx.handle("add", id => {
+		if (id === pilot.moduleId) throw new Error("Built-in modules are always available.");
 		if (typeof id !== "string" || !draftId(id) || !lookup(id)) throw new Error("Module not found.");
 		const saved = collection.read();
 		if (!saved?.value.includes(id)) collection.write(saved?.revision ?? 0, [...(saved?.value ?? []), id]);
+		return true;
+	});
+	ctx.handle("removeFromCollection", id => {
+		if (id === pilot.moduleId) throw new Error("Built-in modules cannot be removed.");
+		if (typeof id !== "string" || !draftId(id) || !lookup(id)) throw new Error("Module not found.");
+		const saved = collection.read();
+		if (saved?.value.includes(id)) {
+			collection.write(saved.revision, saved.value.filter(item => item !== id));
+		}
+		return true;
+	});
+	ctx.handle("rename", input => {
+		if (!fields(input, ["moduleId", "title"]) || typeof input.moduleId !== "string" || typeof input.title !== "string") {
+			throw new Error("Invalid rename request.");
+		}
+		if (input.moduleId === pilot.moduleId) throw new Error("Built-in modules cannot be renamed.");
+		if (!draftId(input.moduleId)) throw new Error("Module not found.");
+		const title = input.title.trim();
+		if (!safeText(title, 100)) throw new Error("Title must be 1–100 characters without links, code, or formulas.");
+		const store = definition(input.moduleId);
+		const current = store.read();
+		if (!current) throw new Error("Module not found.");
+		if (current.value.lesson.title === title) return { title };
+		store.write(current.revision, { ...current.value, lesson: { ...current.value.lesson, title } });
+		return { title };
+	});
+	ctx.handle("delete", id => {
+		if (id === pilot.moduleId) throw new Error("Built-in modules cannot be deleted.");
+		if (typeof id !== "string" || !draftId(id)) throw new Error("Module not found.");
+		const store = definition(id);
+		const current = store.read();
+		if (!current) throw new Error("Module not found.");
+		const saved = collection.read();
+		if (saved?.value.includes(id)) {
+			collection.write(saved.revision, saved.value.filter(item => item !== id));
+		}
+		store.remove();
+		progress(current.value).remove();
 		return true;
 	});
 	ctx.handle("save", input => {

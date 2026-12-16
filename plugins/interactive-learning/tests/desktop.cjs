@@ -1,5 +1,5 @@
 // Run through run-desktop.mjs after building the standalone payload.
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, ipcMain } = require("electron");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -34,7 +34,10 @@ const cleanup = backend.activate({
 	},
 });
 async function smoke() {
-	const win = new BrowserWindow({ show: false, width: 1280, height: 960, webPreferences: { backgroundThrottling: false } });
+	ipcMain.handle("il-test-call", (_, op, input) => operations.get(op)(input));
+	const preload = path.join(dir, "preload.cjs");
+	fs.writeFileSync(preload, 'const { contextBridge, ipcRenderer } = require("electron"); contextBridge.exposeInMainWorld("__remoteCall", (op, input) => ipcRenderer.invoke("il-test-call", op, input));');
+	const win = new BrowserWindow({ show: false, width: 1280, height: 960, webPreferences: { backgroundThrottling: false, preload } });
 	const page = path.join(dir, "test.html");
 	fs.writeFileSync(page, '<!doctype html><html><head><link rel="stylesheet" href="' +
 		pathToFileURL(path.join(dist, "styles.css")).href + '"></head><body></body></html>');
@@ -44,9 +47,9 @@ async function smoke() {
 		if (details.level === "error") errors.push(details.message);
 	});
 	const run = code => win.webContents.executeJavaScript(code);
-	const mountView = async id => {
-		const data = await operations.get("open")(id);
+	const mountView = async (id, pathname = "/plugins/interactive-learning/explore") => {
 		await run(`(async () => {
+		document.body.innerHTML = "";
 		const plugin = await import(${JSON.stringify(pathToFileURL(path.join(dist, "main.js")).href)});
 		window.mount = new AbortController();
 		window.saves = [];
@@ -54,11 +57,10 @@ async function smoke() {
 		let view;
 		plugin.activate({
 			registerView: v => view = v,
-			app: { pathname: () => "/plugins/interactive-learning/explore", openDraft: d => drafts.push(d) },
+			app: { pathname: () => ${JSON.stringify(pathname)}, openDraft: d => drafts.push(d), openView: () => {} },
 			call: async (op, input) => {
-				if (op === "open") return ${JSON.stringify(data)};
-				if (op === "save") return saves.push(input);
-				throw Error(op);
+				if (op === "save" && ${JSON.stringify(id)} === "double-slit") return saves.push(input);
+				return await window.__remoteCall(op, input);
 			},
 		});
 		await view.mount(document.body, mount.signal);
@@ -68,6 +70,17 @@ async function smoke() {
 	await mountView("double-slit");
 	await new Promise(resolve => setTimeout(resolve, 650));
 	assert.equal(await run('document.querySelectorAll(".il-stage canvas").length'), 1, await run("document.body.innerText"));
+	// Verify theoretical intensity curve canvases, 3D labels, playback/speed controls, and Reset view.
+	assert.equal(await run('document.querySelectorAll(".il-compare canvas.il-curve").length'), 2);
+	assert.ok(await run('document.querySelectorAll(".il-stage .il-label").length >= 3'));
+	await run('clickButton("Labels")');
+	assert.equal(await run('document.querySelector(".il-labels").hidden'), true);
+	await run('clickButton("Labels"); clickButton("Intensity curve"); clickButton("Intensity curve"); clickButton("Reset view")');
+	await run('clickButton("5×"); clickButton("Pause simulation")');
+	const pausedHits = await run('document.querySelector(".il-compare p").textContent');
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('document.querySelector(".il-compare p").textContent'), pausedHits);
+	await run('clickButton("Play simulation")');
 	await run('clickButton("Electrons"); clickButton("Start guided tour"); clickButton("Next"); clickButton("Pause")');
 	await new Promise(resolve => setTimeout(resolve, 180));
 	await run('clickButton("Continue in Practice"); clickButton("Reset"); mount.abort()');
@@ -87,19 +100,75 @@ async function smoke() {
 	await win.loadFile(page, { query: { moduleId } });
 	await mountView(moduleId);
 	assert.match(await run("document.body.innerText"), /Shadow misses Earth/);
-	await run(`clickButton("Observer");
-		const range = document.querySelector("input[type=range]");
-		range.value = 0;
-		range.dispatchEvent(new Event("input"));
-		range.dispatchEvent(new Event("change"));
+	// Verify orbital playback starts paused, advances position when played, and exposes management buttons.
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Play simulation")'), true);
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Rename")'), true);
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Delete")'), true);
+	await run('clickButton("Play simulation")');
+	let movedAngle = 0;
+	for (let i = 0; i < 20; i++) {
+		await new Promise(resolve => setTimeout(resolve, 100));
+		movedAngle = await run('Number(document.querySelectorAll("input[type=range]")[1].value)');
+		if (movedAngle > 0) break;
+	}
+	await run('clickButton("Pause simulation")');
+	assert.ok(movedAngle > 0, "Expected orbital playback to advance position, got " + movedAngle);
+	// Reset angle back to 0° for the eclipse inclination check.
+	await run(`const ranges = document.querySelectorAll("input[type=range]");
+		ranges[1].value = 0;
+		ranges[1].dispatchEvent(new Event("input"));
+		ranges[1].dispatchEvent(new Event("change"));
+		clickButton("Observer");
+		ranges[0].value = 0;
+		ranges[0].dispatchEvent(new Event("input"));
+		ranges[0].dispatchEvent(new Event("change"));
 		document.querySelector("summary").click();`);
 	await new Promise(resolve => setTimeout(resolve, 600));
 	assert.match(await run("document.body.innerText"), /Shadow reaches Earth/);
 	assert.match(await run("document.body.innerText"), /Astronomy.pdf/);
 	assert.equal(await run('document.querySelector(".il-stage canvas").width > 0'), true);
+	// Test in-module collection toggle and inline rename.
+	await run('clickButton("Add to collection")');
+	await new Promise(resolve => setTimeout(resolve, 120));
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Remove from collection")'), true);
+	await run('clickButton("Remove from collection")');
+	await new Promise(resolve => setTimeout(resolve, 120));
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Add to collection")'), true);
+	await run(`clickButton("Rename");
+		const titleInput = document.querySelector(".il-inline-input");
+		titleInput.value = "Eclipse Orbit Demo";
+		clickButton("Save title");`);
+	await new Promise(resolve => setTimeout(resolve, 120));
+	assert.equal(await run('document.querySelector("h2").textContent'), "Eclipse Orbit Demo");
 	await run("mount.abort()");
+
+	// Mount launcher (/modules) and verify collapsible Saved drafts disclosure and card actions.
+	await win.loadFile(page);
+	await mountView(null, "/modules");
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('document.querySelector("details.il-drafts")?.open'), false);
+	assert.match(await run('document.querySelector("details.il-drafts summary")?.textContent'), /Saved drafts \(1\)/);
+	await run('document.querySelector("details.il-drafts summary").click()');
+	assert.match(await run('document.querySelector("details.il-drafts").innerText'), /Eclipse Orbit Demo/);
+	// Built-in card must not expose management actions; draft card exposes Add/Rename/Delete.
+	assert.equal(await run('document.querySelectorAll(".il-card-actions").length'), 1);
+	await run('document.querySelector(".il-card-actions button").click()'); // Add to collection
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('document.querySelector("details.il-drafts")'), null);
+	await run("mount.abort()");
+
+	// Reopen module and verify inline Delete confirmation removes it cleanly without re-saving on abort.
+	await win.loadFile(page, { query: { moduleId } });
+	await mountView(moduleId);
+	await new Promise(resolve => setTimeout(resolve, 150));
+	await run('clickButton("Delete"); clickButton("Confirm delete")');
+	await new Promise(resolve => setTimeout(resolve, 150));
+	assert.match(await run("document.body.innerText"), /Module deleted/);
+	await run("mount.abort()");
+	await new Promise(resolve => setTimeout(resolve, 80));
+	assert.equal(await operations.get("open")(moduleId), null);
 	assert.deepEqual(errors, []);
-	console.log("Electron WebGL, comparison, tour, Practice draft, reset, restore and generated eclipse passed.");
+	console.log("Electron WebGL, playback, curve, labels, comparison, tour, Practice draft, reset, restore, launcher drafts, rename, collection toggle, and delete passed.");
 	win.destroy();
 }
 app.whenReady().then(smoke).then(() => finish(0), error => { console.error(error); finish(1); });

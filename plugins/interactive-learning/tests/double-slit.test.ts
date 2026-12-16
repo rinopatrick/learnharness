@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-	changeSettings, energyEV, initialSettings, intensity, makeSampler, newPattern, resetDetector, validPattern,
+	changeSettings, energyEV, initialSettings, intensity, intensityProfile, makeSampler, newPattern, resetDetector, validPattern,
 } from "../src/double-slit.ts";
+import { advanceOrbitPosition } from "../src/orbit.ts";
 
 test("coherent minima disappear under measurement while the diffraction envelope remains", () => {
 	const measured = { ...initialSettings, whichPath: true };
@@ -54,4 +55,20 @@ test("seeds reconstruct a normalized distribution with dark and bright bands", (
 	for (const change of [{ wavelengthNm: NaN }, { separationMm: 0.9 }, { count: -1 }, { sampler: 2 }, { text: "transcript" }]) {
 		assert.ok(!validPattern({ ...pattern, ...change }));
 	}
+});
+
+test("theoretical intensity profile and orbital playback angle wrap stay bounded and exact", () => {
+	const coherent = intensityProfile(initialSettings, 30, 301);
+	const measured = intensityProfile({ ...initialSettings, whichPath: true }, 30, 301);
+	assert.equal(coherent.length, 301);
+	assert.equal(coherent[150], 1);
+	assert.equal(measured[150], 1);
+	// First coherent minimum is at 1.1 mm => index ~ 150 + 11 = 161.
+	assert.ok(coherent[161]! < 0.01);
+	assert.ok(measured[161]! > 0.97);
+	assert.ok(coherent.every(v => v >= 0 && v <= 1));
+	assert.equal(advanceOrbitPosition(0, 1, 1), 30);
+	assert.equal(advanceOrbitPosition(0, 1, 2), 60);
+	assert.equal(advanceOrbitPosition(350, 1, 1), 20);
+	assert.equal(advanceOrbitPosition(355, 0.5, 5), 70);
 });

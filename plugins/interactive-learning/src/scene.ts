@@ -2,9 +2,27 @@ import * as T from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Progress } from "./backend.ts";
 import { orbit, earthRadius, moonRadius, radius } from "./orbit.ts";
-import { makeSampler, type Pattern } from "./double-slit.ts";
+import { intensityProfile, makeSampler, type Pattern } from "./double-slit.ts";
 
 const samples = new WeakMap<Pattern, ReturnType<typeof makeSampler>>();
+
+export interface ScenePlayback {
+	playing: boolean;
+	speed: number;
+}
+
+export interface SceneOptions {
+	screen?: HTMLCanvasElement;
+	shadow: boolean;
+	playback: ScenePlayback;
+	onOrbitAdvance?: (dtSeconds: number) => void;
+}
+
+export interface SceneController {
+	setView(name: string): void;
+	resetView(): void;
+	setLabelsVisible(visible: boolean): void;
+}
 
 export function paintPattern(canvas: HTMLCanvasElement, pattern: Pattern, start = 0) {
 	const ctx = canvas.getContext("2d")!;
@@ -24,7 +42,51 @@ export function paintPattern(canvas: HTMLCanvasElement, pattern: Pattern, start 
 	}
 }
 
-export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanvasElement | undefined, shadow: boolean, signal: AbortSignal) {
+export function paintIntensityCurve(canvas: HTMLCanvasElement, pattern: Pattern, visible: boolean) {
+	const ctx = canvas.getContext("2d")!;
+	ctx.clearRect(0, 0, canvas.width, canvas.height);
+	if (!visible) return;
+	const profile = intensityProfile(pattern, 30, 360);
+	const baseline = canvas.height - 12;
+	const peakHeight = canvas.height - 28;
+	ctx.save();
+	ctx.beginPath();
+	ctx.moveTo(0, baseline);
+	ctx.lineTo(canvas.width, baseline);
+	ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+	ctx.lineWidth = 1;
+	ctx.stroke();
+
+	const trace = () => {
+		ctx.beginPath();
+		for (let i = 0; i < profile.length; i++) {
+			const x = (i / (profile.length - 1)) * canvas.width;
+			const y = baseline - profile[i]! * peakHeight;
+			if (i === 0) ctx.moveTo(x, y);
+			else ctx.lineTo(x, y);
+		}
+	};
+	ctx.lineJoin = "round";
+	ctx.lineCap = "round";
+	trace();
+	ctx.strokeStyle = "rgba(8, 19, 34, 0.8)";
+	ctx.lineWidth = 5;
+	ctx.stroke();
+	trace();
+	ctx.strokeStyle = "#ffd166";
+	ctx.lineWidth = 2.4;
+	ctx.stroke();
+	ctx.restore();
+}
+
+interface LabelEntry {
+	el: HTMLSpanElement;
+	anchor: T.Vector3;
+	visible: boolean;
+}
+
+export function createScene(host: HTMLElement, state: Progress, options: SceneOptions, signal: AbortSignal): SceneController {
+	const { screen, shadow, playback, onOrbitAdvance } = options;
 	const renderer = new T.WebGLRenderer({ antialias: true });
 	const scene = new T.Scene();
 	const camera = new T.PerspectiveCamera(39, 1, 0.01, 100);
@@ -35,6 +97,21 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 	renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 	renderer.setClearColor(0x091322);
 	host.append(renderer.domElement);
+	const labelsContainer = document.createElement("div");
+	labelsContainer.className = "il-labels";
+	labelsContainer.setAttribute("aria-hidden", "true");
+	host.append(labelsContainer);
+	const labels: LabelEntry[] = [];
+	let labelsVisible = true;
+	function addLabel(text: string, x = 0, y = 0, z = 0): LabelEntry {
+		const el = document.createElement("span");
+		el.className = "il-label";
+		el.textContent = text;
+		labelsContainer.append(el);
+		const entry: LabelEntry = { el, anchor: new T.Vector3(x, y, z), visible: true };
+		labels.push(entry);
+		return entry;
+	}
 	const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 	const resize = new ResizeObserver(() => {
 		if (!host.clientWidth || !host.clientHeight) return;
@@ -89,12 +166,20 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 			front.rotation.x = -Math.PI / 2;
 			return front;
 		});
+		const emitterLabel = addLabel("Emitter", 0, 0.38, 2.5);
+		const slitLabel = addLabel("Double slit", 0, -0.96, 0);
+		const sensorLabel = addLabel("Which-path sensors", 0, 0.96, -0.12);
+		const detectorLabel = addLabel("Detector screen", 0, 1.15, -3.05);
 		const tex = texture;
 		draw = t => {
 			const p = state.detector.active;
 			const apparatus = currentView !== "Detector";
 			glow.color.set(p.particle === "photon" ? 0xbdff92 : 0x81d8ff);
 			emitter.visible = aperture.visible = apparatus;
+			emitterLabel.visible = apparatus;
+			slitLabel.visible = apparatus;
+			sensorLabel.visible = apparatus && p.whichPath;
+			detectorLabel.visible = true;
 			incoming.forEach((wave, i) => {
 				wave.position.z = (i + t % 1) * 0.34 * p.wavelengthNm / 550;
 				wave.visible = apparatus && wave.position.z < 2.18;
@@ -143,6 +228,11 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 		const marker = sphere(moonRadius, 0x0e1521, true);
 		poses.Overview = [new V(-1, 5.7, 9.4), new V(-0.8, 0, 0)];
 		poses.Orbit = [new V(-1.8, 0.32, 4.2), new V(-1.8, 0, 0)];
+		const sunLabel = addLabel("Sun", -5.2, 0.82, 0);
+		const earthLabel = addLabel("Earth", 0, 0.36, 0);
+		const moonLabel = addLabel("Moon", -radius, 0.2, 0);
+		const tiltLabel = addLabel("Orbit tilt · 5.0°", 0, 0.24, radius);
+		const shadowLabel = shadow ? addLabel("Moon shadow", 0, 0.22, 0) : undefined;
 		draw = () => {
 			const { x, y, z, hits } = orbit(state.inclination, state.position);
 			moon.position.set(x, y, z);
@@ -151,8 +241,19 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 			beam.position.set(x + beam.scale.y / 2, y, z);
 			marker.visible = shadow && hits;
 			marker.position.set(-Math.sqrt(Math.max(0, earthRadius ** 2 - y ** 2 - z ** 2)), y, z);
-			ring.visible = currentView !== "Observer";
-			if (currentView === "Observer" && !shadow) {
+			const isObserver = currentView === "Observer";
+			ring.visible = !isObserver;
+			sunLabel.visible = !isObserver;
+			earthLabel.visible = !(isObserver && !shadow);
+			moonLabel.visible = true;
+			moonLabel.anchor.set(x, y + 0.18, z);
+			tiltLabel.visible = !isObserver;
+			tiltLabel.el.textContent = "Orbit tilt · " + state.inclination.toFixed(1) + "°";
+			if (shadowLabel) {
+				shadowLabel.visible = !isObserver;
+				shadowLabel.anchor.set(x + Math.min(1.75, beam.scale.y / 2), y + 0.2, z);
+			}
+			if (isObserver && !shadow) {
 				camera.position.copy(moon.position).multiplyScalar(0.9);
 				controls.target.copy(moon.position);
 			}
@@ -162,11 +263,17 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 	} else throw new Error("Invalid scene.");
 	let transition: { start: number; eye: T.Vector3; target: T.Vector3; pose: [T.Vector3, T.Vector3] } | undefined;
 	controls.addEventListener("start", () => { transition = undefined; });
-	function view(name: string) {
-		const pose = poses[name]!;
-		const animate = name !== currentView && !reduced.matches;
+	function targetPose(name: string): [T.Vector3, T.Vector3] {
+		const [eye, target] = poses[name]!;
+		const nextEye = eye.clone();
+		if (name === "Detector") nextEye.z = Math.max(3.8, 6.5 / camera.aspect) - 3;
+		return [nextEye, target.clone()];
+	}
+	function view(name: string, forceAnimate = false) {
+		const pose = targetPose(name);
+		const moved = !camera.position.equals(pose[0]) || !controls.target.equals(pose[1]);
+		const animate = moved && (name !== currentView || forceAnimate) && !reduced.matches;
 		currentView = name;
-		if (name === "Detector") pose[0].z = Math.max(3.8, 6.5 / camera.aspect) - 3;
 		if (animate && !(name === "Observer" && !shadow)) {
 			transition = { start: performance.now(), eye: camera.position.clone(), target: controls.target.clone(), pose };
 			return;
@@ -177,7 +284,37 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 		controls.update();
 	}
 	view("Overview");
+	const projected = new T.Vector3();
+	function projectLabels() {
+		if (!labelsVisible) return;
+		const width = host.clientWidth, height = host.clientHeight;
+		if (!width || !height) return;
+		camera.updateMatrixWorld();
+		for (const item of labels) {
+			if (!item.visible) {
+				item.el.hidden = true;
+				continue;
+			}
+			projected.copy(item.anchor).project(camera);
+			if (projected.z < -1 || projected.z > 1 || projected.x < -1.04 || projected.x > 1.04 || projected.y < -1.04 || projected.y > 1.04) {
+				item.el.hidden = true;
+				continue;
+			}
+			const x = (projected.x * 0.5 + 0.5) * width;
+			const y = (-projected.y * 0.5 + 0.5) * height;
+			item.el.hidden = false;
+			item.el.style.transform = `translate(-50%, -50%) translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+		}
+	}
+	let lastFrame = performance.now();
+	let simTime = 0;
 	renderer.setAnimationLoop(time => {
+		const dt = Math.min(Math.max(0, (time - lastFrame) / 1000), 0.1);
+		lastFrame = time;
+		if (playback.playing) {
+			if (!reduced.matches) simTime += dt * playback.speed;
+			if (onOrbitAdvance && !document.hidden) onOrbitAdvance(dt);
+		}
 		if (transition) {
 			const { start, eye, target, pose } = transition;
 			const f = reduced.matches ? 1 : T.MathUtils.smoothstep(time - start, 0, 450);
@@ -185,9 +322,10 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 			controls.target.lerpVectors(target, pose[1], f);
 			if (f === 1) transition = undefined;
 		}
-		draw(reduced.matches ? 0 : time / 1000);
+		draw(reduced.matches ? 0 : simTime);
 		controls.update();
 		renderer.render(scene, camera);
+		projectLabels();
 	});
 	signal.addEventListener("abort", () => {
 		renderer.setAnimationLoop(null);
@@ -199,6 +337,14 @@ export function createScene(host: HTMLElement, state: Progress, screen: HTMLCanv
 		texture?.dispose();
 		renderer.dispose();
 		renderer.domElement.remove();
+		labelsContainer.remove();
 	}, { once: true });
-	return view;
+	return {
+		setView: name => view(name, true),
+		resetView: () => view(currentView, true),
+		setLabelsVisible: visible => {
+			labelsVisible = visible;
+			labelsContainer.hidden = !visible;
+		},
+	};
 }

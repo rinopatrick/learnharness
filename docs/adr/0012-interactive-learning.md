@@ -28,7 +28,7 @@ With a recent Session about eclipses and no supporting imported Source, check th
 
 ### Search and topic request test
 
-Save a draft for “Kenapa gerhana tidak terjadi setiap bulan?” without adding it to the collection. Type “gerhana” into the Modules search field and verify that matching modules and the saved draft appear without a model call. Clear the field and verify that the uncollected draft disappears.
+Save a draft for “Kenapa gerhana tidak terjadi setiap bulan?” without adding it to the collection. Type “gerhana” into the Modules search field and verify that matching modules and the saved draft appear without a model call. Clear the field and verify that the uncollected draft leaves the primary shelves and appears only inside the collapsed **Saved drafts** disclosure (and remains absent from Recommendations).
 
 Enter a question with no suitable result. With a supporting imported Source and suitable 3D components, choose **Buat modul** and verify that the request uses the question as entered. Without a supporting Source, choose **Lanjut ke Teach** and verify that the same question appears in the editable composer. Neither case requires retyping the question.
 
@@ -81,14 +81,17 @@ Request additional suggestions with more than five Sessions available. Verify th
 
 ### Drafts and collection
 
-- The plugin automatically saves each successfully generated draft locally so its bookmark can reopen the same module and restore progress without generating it again. The draft appears in the learner's collection only after the learner chooses **Tambahkan**.
+- The plugin automatically saves each successfully generated draft locally so its bookmark can reopen the same module and restore progress without generating it again. The draft appears in the learner's collection only after the learner chooses **Tambahkan** (**Add to collection**).
 - Each new draft gets its own `moduleId`, bookmarkable URL, and progress. Repeating a question leaves earlier modules, bookmarks, and progress intact.
-- Until then, the launcher shows the saved draft only in results for a matching topic search. It stays out of recommendations and there is no separate draft list. A direct link or bookmark still opens it.
+- **Amended (2026-12-16):** While uncollected, a saved draft remains out of **Recommended** and model suggestion context, appears in results for a matching topic search, and is listed in a collapsible **Saved drafts (N)** disclosure below **Collection** on `/modules` (shown only when uncollected drafts exist, collapsed by default). A direct link or bookmark still opens it.
+- Generated modules can be added to or removed from **Collection**, renamed inline (validated to 1–100 safe characters without links, code, or formulas), or permanently deleted with an inline confirmation step (removing collection membership, definition, and saved progress). These actions are available in both the opened module header and compact quick actions below generated launcher cards. Built-in modules remain protected and cannot be removed, renamed, or deleted.
 - If the last supporting Source is removed, learners can still open the saved module and resume their progress. The plugin warns that the supporting reference is unavailable. This applies both to drafts and to modules added to the collection. Generating a new version still requires at least one imported Source supporting the core explanation.
 
-### Exploration and the double-slit pilot
+### Exploration, playback, overlays, and the double-slit pilot
 
 - Each module opens in free exploration. An optional guided tour can be skipped, paused, resumed, or completed without taking over the experiment.
+- **Amended (2026-12-16):** Modules expose ephemeral simulation playback controls (**Play simulation / Pause simulation** and **0.5×, 1×, 2×, 5×** speed; not persisted to disk). Double-slit opens playing at **1×** (20 hits/s); orbital modules with an orbital position control open paused at **1×** (30°/s when played) and pause automatically if the learner drags the orbital position slider.
+- **Amended (2026-12-16):** Visual inspection overlays include a **Reset view** camera button, toggleable 3D part labels projected onto the stage (on by default), and for double-slit a toggleable theoretical intensity distribution curve layered over both 2D detector canvases (on by default). All transitions and continuous wave animations respect `prefers-reduced-motion`.
 - The first pilot is a double-slit experiment focused on wave–particle duality, the interference pattern, and how measurement changes the observed result.
 - Learners can choose photons or electrons. Switching particles preserves the wavelength, slit separation, and which-path setting so learners can vary one factor at a time. The plugin recalculates the energy per photon or kinetic energy per electron at the same wavelength and displays it as a read-only value.
 - The experiment provides a slit separation control, a wavelength slider, and a which-path measurement toggle. The scene includes a detector screen, live pattern accumulation, parameter readouts, explanatory narrative, and Reset.

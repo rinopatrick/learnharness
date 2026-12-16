@@ -87,5 +87,11 @@ export function record<T>(directory: string, name: string, valid: (value: unknow
 		replace(file, JSON.stringify(next));
 		return next;
 	}
-	return { read, write };
+	function remove() {
+		for (const target of [file, backup]) {
+			try { unlinkSync(target); }
+			catch (error) { if (!missing(error)) throw error; }
+		}
+	}
+	return { read, write, remove };
 }

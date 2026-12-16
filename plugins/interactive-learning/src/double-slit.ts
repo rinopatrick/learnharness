@@ -49,6 +49,16 @@ export function intensity(settings: Settings, offsetMm: number) {
 	return settings.whichPath ? envelope : envelope * Math.cos(phase * settings.separationMm) ** 2;
 }
 
+export function intensityProfile(settings: Settings, widthMm: number, samples = 360) {
+	const values: number[] = [];
+	const count = Math.max(2, Math.floor(samples));
+	for (let i = 0; i < count; i++) {
+		const offsetMm = (i / (count - 1) - 0.5) * widthMm;
+		values.push(intensity(settings, offsetMm));
+	}
+	return values;
+}
+
 function validSettings(s: Settings) {
 	return (s.particle === "photon" || s.particle === "electron") && typeof s.whichPath === "boolean" &&
 		Number.isFinite(s.wavelengthNm) && s.wavelengthNm >= 400 && s.wavelengthNm <= 700 &&

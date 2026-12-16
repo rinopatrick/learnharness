@@ -36,4 +36,10 @@ test("independent snapshots, revision conflicts and recovery after an interrupte
 	writeFileSync(path + ".bak", "{");
 	assert.throws(() => open(moduleId).write(0, snapshot), /recover/);
 	assert.equal(readFileSync(path, "utf8"), "{");
+	open(moduleId).remove();
+	assert.equal(open(moduleId).read(), undefined);
+	assert.ok(!readdirSync(dir).includes(moduleId + ".json"));
+	assert.ok(!readdirSync(dir).includes(moduleId + ".json.bak"));
+	// Removing an already missing record is a safe no-op.
+	open(moduleId).remove();
 });
