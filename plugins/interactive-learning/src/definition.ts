@@ -1,4 +1,4 @@
-import { scenes, pilot, supports, type Evidence, type Scene } from "./catalog.ts";
+import { scenes, pilot, type Evidence, type Scene } from "./catalog.ts";
 import { doubleSlitTour } from "./double-slit.ts";
 import { fields } from "./progress.ts";
 
@@ -54,12 +54,14 @@ export function validDefinition(value: unknown): value is Definition {
 		typeof value.moduleId !== "string" || !draftId(value.moduleId) ||
 		typeof value.question !== "string" || !value.question.trim() ||
 		typeof value.scene !== "string" || !Object.hasOwn(scenes, value.scene)) return false;
-	const scene = value.scene as Scene, question = value.question;
+	const scene = value.scene as Scene;
 	if (!Array.isArray(value.evidence) || !value.evidence.length || value.evidence.length > 5 ||
 		!value.evidence.every(e => fields(e, ["sourceId", "source", "importedAt", "assertion", "statement"]) &&
-			typeof e.sourceId === "string" && e.sourceId.startsWith("src_") && typeof e.source === "string" &&
-			typeof e.importedAt === "string" && typeof e.assertion === "string" && typeof e.statement === "string" &&
-			supports(scene, question, e.statement))) return false;
+			typeof e.sourceId === "string" && e.sourceId.startsWith("src_") &&
+			typeof e.source === "string" && !!e.source.trim() &&
+			typeof e.importedAt === "string" && !!e.importedAt.trim() &&
+			typeof e.assertion === "string" && !!e.assertion.trim() &&
+			typeof e.statement === "string" && !!e.statement.trim())) return false;
 	return validLesson(value.lesson, scene, value.evidence.map((_, i) => "E" + (i + 1))) &&
 		value.lesson.references.length === value.evidence.length;
 }

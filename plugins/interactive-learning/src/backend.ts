@@ -2,9 +2,15 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { eligible, extract, pilot, recent, recommendations, sameEvidence, scenes, search, supports, topic, type Card, type Scene } from "./catalog.ts";
+import {
+	eligible, evidenceText, extract, extractSessionTexts, pilot, rankEvidenceForQuestion,
+	recent, recommendations, sameEvidence, sceneCoreMatch, scenes, search, topic, type Card, type Scene,
+} from "./catalog.ts";
 import { builtIn, draftId, safeText, validDefinition, type Definition } from "./definition.ts";
-import { contextEvidence, infer, parseLesson, parseSuggestions, requiredControls } from "./inference.ts";
+import {
+	contextEvidence, infer, inferModelCheck, parseLesson, parseModelCheckedLesson,
+	parseSuggestions, requiredControls,
+} from "./inference.ts";
 import { fields, validSlitProgress, validTour, type SlitProgress, type Tour } from "./progress.ts";
 import { record } from "./records.ts";
 
@@ -55,23 +61,27 @@ export function activate(ctx: PluginBackendContext) {
 		});
 		return [...cards, ...found];
 	}
-	const evidence = (graph = ctx.learning.graph()) => extract(graph, ctx.learning.readGraphFile("sources.json"));
+	function loadEvidence(graph = ctx.learning.graph()) {
+		const sources = ctx.learning.readGraphFile("sources.json");
+		return { items: extract(graph, sources), sessionTexts: extractSessionTexts(graph, sources) };
+	}
 	ctx.handle("search", input => {
 		if (typeof input !== "string") throw new Error("Invalid question.");
-		const cards = catalog(), graph = ctx.learning.graph(), items = evidence(graph);
+		const cards = catalog(), graph = ctx.learning.graph();
+		const { items, sessionTexts } = loadEvidence(graph);
 		const trimmed = input.trim();
 		return {
 			cards: search(cards, input),
 			drafts: trimmed ? [] : cards.filter(c => c.moduleId !== pilot.moduleId && !c.collected),
-			topics: trimmed ? [topic(input, "", cards, items)] :
-				recommendations(ctx.learning.listSessions(), graph.propositions, cards, items),
+			topics: trimmed ? [topic(input, "", cards, items, sessionTexts)] :
+				recommendations(ctx.learning.listSessions(), graph.propositions, cards, items, sessionTexts),
 		};
 	});
 	ctx.handle("open", id => {
 		const def = lookup(id);
 		if (!def) return null;
 		const saved = progress(def).read();
-		const current = def.evidence.length ? evidence() : [];
+		const current = def.evidence.length ? loadEvidence().items : [];
 		return { def, revision: saved?.revision ?? 0, progress: saved?.value ?? null,
 			collected: def !== builtIn && !!collection.read()?.value.includes(def.moduleId),
 			available: def.evidence.map(e => current.some(c => sameEvidence(e, c))) };
@@ -131,15 +141,21 @@ export function activate(ctx: PluginBackendContext) {
 	// A review freezes title strings. Only the selected indices are accepted
 	// from the UI, so a renamed or newly active Session cannot be substituted.
 	const requests = new Map<string, {
-		question?: string; titles: string[]; controller: AbortController; result?: Promise<unknown>;
+		question?: string; modelCheck: boolean; titles: string[]; controller: AbortController; result?: Promise<unknown>;
 	}>();
 	ctx.handle("review", input => {
-		if (!fields(input, ["question"]) || (input.question !== undefined &&
-			(typeof input.question !== "string" || !input.question.trim()))) throw new Error("Invalid review.");
+		if (!fields(input, ["question", "modelCheck"]) ||
+			(input.question !== undefined && (typeof input.question !== "string" || !input.question.trim())) ||
+			(input.modelCheck !== undefined && typeof input.modelCheck !== "boolean")) throw new Error("Invalid review.");
+		const modelCheck = Boolean(input.modelCheck);
+		if (modelCheck) {
+			if (!input.question) throw new Error("Invalid review.");
+			if (!loadEvidence().items.length) throw new Error("No imported Sources are available to check.");
+		}
 		const titles = recent(ctx.learning.listSessions()).map(s => s.title);
 		const id = randomUUID();
-		requests.set(id, { question: input.question, titles, controller: new AbortController() });
-		return { id, titles, checked: input.question === undefined };
+		requests.set(id, { question: input.question, modelCheck, titles, controller: new AbortController() });
+		return { id, titles, checked: input.question === undefined, modelCheck };
 	});
 	ctx.handle("cancel", id => {
 		if (typeof id === "string") {
@@ -152,31 +168,57 @@ export function activate(ctx: PluginBackendContext) {
 		if (!fields(input, ["id", "selected"]) || typeof input.id !== "string" || !Array.isArray(input.selected)) throw new Error("Invalid request.");
 		const request = requests.get(input.id);
 		if (!request) throw new Error("Review the Session titles again.");
-		const { question, titles, controller } = request;
+		const { question, modelCheck, titles, controller } = request;
 		const selected: unknown[] = input.selected;
 		if (!selected.every(i => typeof i === "number" && Number.isInteger(i) && i >= 0 && i < titles.length)) throw new Error("Invalid title selection.");
 		const sessionTitles = titles.filter((_, i) => selected.includes(i));
 		const signal = AbortSignal.any([ctx.signal, controller.signal]);
 		request.result ??= (async () => {
 			signal.throwIfAborted();
-			const items = evidence();
+			const { items, sessionTexts } = loadEvidence();
 			if (!question) {
 				const cards = search(catalog(), "");
-				const relevant = items.filter(item => (Object.keys(scenes) as Scene[]).some(key => supports(key, "", item.statement)));
+				const relevant = items.filter(item =>
+					(Object.keys(scenes) as Scene[]).some(key => sceneCoreMatch(key, evidenceText(item)))).slice(0, 25);
 				const answer = await infer(ctx, signal, { sessionTitles, evidence: contextEvidence(relevant),
 					modules: cards.map(c => c.title) });
-				const current = evidence();
-				return { topics: parseSuggestions(answer).map(s => topic(s.question, s.reason, cards, current)) };
+				const current = loadEvidence();
+				return { topics: parseSuggestions(answer).map(s => topic(s.question, s.reason, cards, current.items, current.sessionTexts)) };
 			}
-			const { scene, supporting, unavailable } = eligible(question, items);
-			if (!scene || unavailable) throw new Error(unavailable);
-			const response = await infer(ctx, signal, { question, sessionTitles, evidence: contextEvidence(supporting),
-				simulation: scene === "interference" ? "Two slits and a detector. Compare wavelength, slit separation, particles and which-path measurement." :
-					scene === "shadow" ? "Change lunar orbital inclination to see whether the Moon’s shadow reaches Earth." :
-					"Change lunar orbital position to observe the illuminated fraction visible from Earth.",
-				...scenes[scene], requiredControls: requiredControls(scene, question) }, scene);
-			const parsed = parseLesson(response, scene, question, supporting);
-			const current = evidence();
+			let scene: Scene;
+			let parsed: ReturnType<typeof parseLesson>;
+			if (modelCheck) {
+				if (!items.length) throw new Error("No imported Sources are available to check.");
+				const candidates = rankEvidenceForQuestion(question, items, 25);
+				const availableSimulations = (Object.keys(scenes) as Scene[]).map(key => ({
+					scene: key,
+					description: scenes[key].description,
+					components: scenes[key].components,
+					controls: scenes[key].controls,
+					views: scenes[key].views,
+				}));
+				const response = await inferModelCheck(ctx, signal, {
+					question, sessionTitles, evidence: contextEvidence(candidates), availableSimulations,
+				});
+				const matched = parseModelCheckedLesson(response, question, candidates);
+				scene = matched.scene;
+				parsed = { lesson: matched.lesson, evidence: matched.evidence };
+			} else {
+				const match = eligible(question, items, sessionTexts);
+				if (!match.scene || match.unavailable) throw new Error(match.unavailable);
+				scene = match.scene;
+				const supporting = rankEvidenceForQuestion(question, match.supporting, 25);
+				const response = await infer(ctx, signal, {
+					question, sessionTitles, evidence: contextEvidence(supporting),
+					simulation: scenes[scene].description,
+					components: scenes[scene].components,
+					controls: scenes[scene].controls,
+					views: scenes[scene].views,
+					requiredControls: requiredControls(scene, question),
+				}, scene);
+				parsed = parseLesson(response, scene, question, supporting);
+			}
+			const current = loadEvidence().items;
 			if (!parsed.evidence.every(e => current.some(c => sameEvidence(e, c)))) throw new Error("The supporting Source changed. Review your question again.");
 			signal.throwIfAborted();
 			const moduleId = randomUUID();

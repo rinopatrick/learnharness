@@ -152,28 +152,37 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 			const copy = el("div");
 			copy.append(el("strong", t.question));
 			if (t.reason) copy.append(el("p", t.reason));
+			if (t.summary) copy.append(el("p", t.summary, "il-match-summary"));
 			if (t.unavailable) copy.append(el("p", t.unavailable));
 			const actions = row();
 			if (!isSearch && t.match) {
 				const match = t.match;
 				actions.append(button("Open " + match.title, () => open(match.moduleId)));
 			}
-			actions.append(t.unavailable ? teach(t.question) : button("Create module", () => void request(t.question), "il-primary"));
+			if (t.unavailable) {
+				actions.append(teach(t.question));
+				if (t.canCheckWithModel) actions.append(button("Check with model", () => void request(t.question, true)));
+			} else {
+				actions.append(button("Create module", () => void request(t.question), "il-primary"));
+			}
 			item.append(copy, actions);
 			parent.append(item);
 		}
 	}
-	async function request(question?: string) {
+	async function request(question?: string, modelCheck = false) {
 		close();
 		const current = reviewing;
 		review.hidden = false;
 		review.append(el("h2", question ?? "Additional suggestions"));
 		review.scrollIntoView({ block: "nearest" });
 		try {
-			const data = await ctx.call<{ id: string; titles: string[]; checked: boolean }>("review", { question });
+			const payload = modelCheck ? { question, modelCheck: true } : { question };
+			const data = await ctx.call<{ id: string; titles: string[]; checked: boolean }>("review", payload);
 			if (current !== reviewing) { void ctx.call("cancel", data.id).catch(() => {}); return; }
 			pending = data.id;
-			review.append(el("p", "Review the Session titles to include. A title may contain your opening message. This request uses your strong model and may incur costs."));
+			review.append(el("p", (modelCheck ?
+				"Ask your strong model whether any imported Source and available 3D simulation can demonstrate this question. " : "") +
+				"Review the Session titles to include. A title may contain your opening message. This request uses your strong model and may incur costs."));
 			const boxes = data.titles.map(title => {
 				const label = el("label"), box = el("input");
 				box.type = "checkbox";
@@ -183,7 +192,8 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 				return box;
 			});
 			const cancel = button("Cancel", close);
-			const submit = button(question ? "Create module" : "Get suggestions", async () => {
+			const submitLabel = modelCheck ? "Check with model" : question ? "Create module" : "Get suggestions";
+			const submit = button(submitLabel, async () => {
 				if (submit.disabled) return;
 				submit.disabled = true;
 				submit.textContent = "Working…";

@@ -18,6 +18,7 @@
 .il-root small, .il-root article p, .il-controls p, .il-compare p, .il-shelf p {
 	color: var(--muted-foreground); font-size: .83rem;
 }
+.il-root article p.il-match-summary { color: var(--foreground); font-weight: 500; }
 .il-root button, .il-search, .il-inline-input {
 	border: 1px solid var(--border);
 	border-radius: .6rem;

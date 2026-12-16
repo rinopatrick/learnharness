@@ -142,7 +142,7 @@ async function smoke() {
 	assert.equal(await run('document.querySelector("h2").textContent'), "Eclipse Orbit Demo");
 	await run("mount.abort()");
 
-	// Mount launcher (/modules) and verify collapsible Saved drafts disclosure and card actions.
+	// Mount launcher (/modules) and verify collapsible Saved drafts disclosure, card actions, match summary, and Check with model.
 	await win.loadFile(page);
 	await mountView(null, "/modules");
 	await new Promise(resolve => setTimeout(resolve, 180));
@@ -155,6 +155,18 @@ async function smoke() {
 	await run('document.querySelector(".il-card-actions button").click()'); // Add to collection
 	await new Promise(resolve => setTimeout(resolve, 180));
 	assert.equal(await run('document.querySelector("details.il-drafts")'), null);
+	// Search an eligible topic -> verify match summary is shown.
+	await run('(() => { const s = document.querySelector(".il-search"); s.value = "Why don\'t solar eclipses happen every month?"; s.dispatchEvent(new Event("input")); })()');
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.match(await run('document.querySelector(".il-match-summary")?.textContent ?? ""'), /3D: Orbital shadow · 1 statement in Astronomy\.pdf/);
+	// Search an unrecognized topic while imported Sources exist -> verify Check with model button appears and opens review panel.
+	await run('(() => { const s = document.querySelector(".il-search"); s.value = "How do steam turbines work?"; s.dispatchEvent(new Event("input")); })()');
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('[...document.querySelectorAll("button")].some(b => b.textContent === "Check with model")'), true);
+	await run('clickButton("Check with model")');
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('document.querySelector(".il-review").hidden'), false);
+	assert.match(await run('document.querySelector(".il-review").innerText'), /Ask your strong model/);
 	await run("mount.abort()");
 
 	// Reopen module and verify inline Delete confirmation removes it cleanly without re-saving on abort.
