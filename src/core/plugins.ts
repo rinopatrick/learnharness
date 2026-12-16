@@ -459,8 +459,10 @@ export interface PluginFrontendContext {
 		openSession(id: string): void;
 		/** Navigate to the host home page. */
 		openHome(): void;
-		/** Navigate to this plugin's registered view ID, not another plugin's view. */
-		openView(id: string): void;
+		/** Navigate within this plugin. Query values are encoded separately from the view ID. */
+		openView(id: string, query?: Record<string, string>): void;
+		/** Prefill the editable composer in this window. Only manual submission creates a Session. */
+		openDraft(draft: { mode: "teach" | "practice"; text: string }): void;
 		/** Open this plugin's dedicated Settings page, not package management. */
 		openSettings(): void;
 	};

@@ -232,7 +232,7 @@ describe("desktop window chrome", () => {
 		runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), context);
 		assert.equal(bridge.platform, "win32");
 		assert.deepEqual(Object.keys(bridge).sort(), [
-			"chatgpt", "checkForUpdates", "chooseAttachmentFolder", "dismissStartupMessage", "expandWindow", "getPathForFile", "getUpdateState", "getZoom", "installUpdate", "onOpenSettings", "onUpdateStatus", "onZoom", "openPluginsFolder", "platform", "setAppearance", "subscriptions", "takeStartupMessage", "uiPreferences",
+			"chatgpt", "checkForUpdates", "chooseAttachmentFolder", "dismissStartupMessage", "expandWindow", "getPathForFile", "getUpdateState", "getZoom", "installUpdate", "onModuleLink", "onOpenSettings", "onUpdateStatus", "onZoom", "openPluginsFolder", "platform", "setAppearance", "subscriptions", "takeStartupMessage", "uiPreferences",
 		]);
 		const appearance = { mode: "light", background: "#eeeeee" };
 		(bridge.setAppearance as (a: unknown) => void)(appearance);
@@ -245,6 +245,33 @@ describe("desktop window chrome", () => {
 });
 
 describe("update preload bridge", () => {
+	it("announces readiness after attaching and forwards only the local ID", () => {
+		let bridge!: { onModuleLink(listener: (id: string) => void): () => void };
+		const listeners = new Map<string, (event: unknown, id: string) => void>();
+		runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), {
+			process: { platform: "win32" },
+			require: () => ({
+				contextBridge: { exposeInMainWorld: (_: string, value: typeof bridge) => { bridge = value; } },
+				ipcRenderer: {
+					on: (channel: string, fn: (event: unknown, id: string) => void) => listeners.set(channel, fn),
+					send(channel: string) {
+						assert.equal(channel, "lh:module-links-ready");
+						listeners.get("lh:module-link")!({ sender: "private" }, "double-slit");
+					},
+					removeListener(channel: string, fn: unknown) {
+						assert.equal(listeners.get(channel), fn);
+						listeners.delete(channel);
+					},
+				},
+			}),
+		});
+		const seen: unknown[][] = [];
+		const off = bridge.onModuleLink((...args) => seen.push(args));
+		assert.deepEqual(seen, [["double-slit"]]);
+		off();
+		assert.ok(!listeners.has("lh:module-link"));
+	});
+
 	it("buffers the menu request, unsubscribes safely, and uses the matching snapshot/check channels", async () => {
 		let bridge!: {
 			onOpenSettings: (cb: (section: string) => void) => () => void;

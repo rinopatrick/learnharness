@@ -34,6 +34,8 @@ jobs:
       - run: npm ci
       - run: npm run plugins:setup
       - run: npm run typecheck
+      - run: npm --prefix plugins/interactive-learning run typecheck
+      - run: npm --prefix plugins/interactive-learning test
       - run: npm test
       - name: Run Python skill tests (Linux)
         if: runner.os == 'Linux'

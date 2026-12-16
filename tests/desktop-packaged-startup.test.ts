@@ -241,6 +241,7 @@ describe("startup-recovery unit behavior", () => {
 });
 
 interface MainHarnessOptions {
+	launchLink?: string;
 	requestSingleInstanceLock?: boolean;
 	isReady?: boolean;
 	subscriptionsReady?: () => Promise<void>;
@@ -275,7 +276,9 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 	class MockWebContents extends EventEmitter {
 		zoom = 1;
 		setWindowOpenHandler() {}
-		send() {}
+		messages: unknown[][] = [];
+		send(...args: unknown[]) { this.messages.push(args); }
+		isDestroyed() { return false; }
 		getZoomFactor() { return this.zoom; }
 		setZoomFactor(z: number) { this.zoom = z; }
 		session = {};
@@ -331,10 +334,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 		},
 	};
 
-	const ipcMain = {
-		handle() {},
-		on() {},
-	};
+	const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
 
 	const session = {
 		defaultSession: {
@@ -416,7 +416,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 	delete fakeEnv.LH_DEV_URL;
 
 	const fakeProcess = Object.assign(new EventEmitter(), {
-		argv: ["electron", path.join(ELECTRON_DIR, "main.cjs")],
+		argv: ["electron", path.join(ELECTRON_DIR, "main.cjs"), ...(options.launchLink ? [options.launchLink] : [])],
 		env: fakeEnv,
 		platform: process.platform,
 		execPath: process.execPath,
@@ -520,6 +520,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 
 	return {
 		app,
+		ipcMain,
 		fakeProcess,
 		userDataDir,
 		createdWindows,
@@ -542,6 +543,42 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<vo
 }
 
 describe("real Electron main packaged startup recovery", () => {
+	it("delivers only local IDs after renderer discovery on cold, warm and restored launches", async () => {
+		const link = "learnharness://modules/";
+		const h = loadPackagedElectronMain({ launchLink: link + "double-slit", onSpawn() {}, httpShouldAnswer: () => true });
+		await waitUntil(() => h.createdWindows.length === 1);
+		const win = h.createdWindows[0]!;
+		const sender = win.webContents;
+		const messages = () => sender.messages.filter(([channel]) => channel === "lh:module-link");
+		h.ipcMain.emit("lh:module-links-ready", { sender: {} });
+		assert.deepEqual(messages(), []);
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		assert.deepEqual(messages(), [["lh:module-link", "double-slit"]]);
+		for (const bad of ["", "../file", "a/b", "a?source=x", "a#b", "%2F", "a\\b"]) {
+			h.app.emit("second-instance", {}, ["electron", link + bad]);
+		}
+		assert.equal(messages().length, 1);
+		let restored = false;
+		win.isMinimized = () => true;
+		win.restore = () => { restored = true; };
+		h.app.emit("second-instance", {}, ["electron", link + "draft-2"]);
+		assert.ok(restored);
+		assert.deepEqual(messages().at(-1), ["lh:module-link", "draft-2"]);
+		sender.emit("did-start-navigation", {}, win.loadedUrl, false, true);
+		h.app.emit("open-url", { preventDefault() {} }, link + "draft-3");
+		assert.equal(messages().length, 2);
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		assert.deepEqual(messages().at(-1), ["lh:module-link", "draft-3"]);
+		win.destroyed = true;
+		sender.emit("destroyed");
+		win.emit("closed");
+		h.app.emit("second-instance", {}, [link + "draft-4"]);
+		const replacement = h.createdWindows[1]!.webContents;
+		h.ipcMain.emit("lh:module-links-ready", { sender: replacement });
+		assert.deepEqual(replacement.messages.at(-1), ["lh:module-link", "draft-4"]);
+	});
+
 	it("recovers via Open log folder then Retry when the second spawn answers HTTP", async () => {
 		const dialogSequence = [{ response: 1 }, { response: 0 }];
 		const harness = loadPackagedElectronMain({

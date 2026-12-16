@@ -18,11 +18,12 @@ export const dynamic = "force-dynamic";
 export default async function NewSessionPage({
 	searchParams,
 }: {
-	searchParams: Promise<{ mode?: string }>;
+	searchParams: Promise<{ mode?: string; draft?: string | string[] }>;
 }) {
-	const { mode } = await searchParams;
+	const { mode, draft } = await searchParams;
 	return (
 		<NewSession
+			draftId={typeof draft === "string" ? draft : undefined}
 			initialConfigured={slotsConfigured(readSettingsRecord()?.models)}
 			mode={mode === "practice" ? "practice" : "teach"}
 		/>
