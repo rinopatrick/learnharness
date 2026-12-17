@@ -236,7 +236,7 @@ test("external native backend composes host, inference, persistent managed input
 	assert.deepEqual(final.pending, []);
 	assert.deepEqual(final.acceptedInputs, ["send_first", "answer_once"]);
 	assert.equal(final.messages.filter(message => message.role === "toolResult").length, 2);
-	assert.deepEqual(fs.readdirSync(path.join(dataDirectory, "agents")), [`${created.id}.json`]);
+	assert.deepEqual(fs.readdirSync(path.join(dataDirectory, "agents")).sort(), [`${created.id}.json`, `${created.id}.json.bak`]);
 	const artifact = { body: "Fixture artifact body", sourceTitles: [learningRecord.title] };
 	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dataDirectory, "publication.json"), "utf8")), artifact);
 	assert.equal(fs.readFileSync(path.join(dataDirectory, "publications.jsonl"), "utf8"), `${JSON.stringify(artifact)}\n`);
