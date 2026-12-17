@@ -6,6 +6,7 @@ import type { PluginTaskRecord } from "../core/plugin-workers.ts";
 import { COMMUNITY_STAGE_PREFIX } from "../core/plugins.ts";
 import { validatePluginInferenceOptions } from "../core/plugin-validation.ts";
 import { safePluginDataDirectory, type CorePluginDataLocation } from "./plugin-data-paths.ts";
+import { clearStorageIncident, recoverJsonFromBackupSync, writeRollingBackupSync } from "./storage-safety.ts";
 
 const safeId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -68,8 +69,39 @@ export function createPluginTaskRecordStore(directory: string): PluginTaskRecord
 			raw = fs.readFileSync(/* turbopackIgnore: true */ file, "utf8");
 		} catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 		let parsed: unknown;
-		try { parsed = JSON.parse(raw); } catch { throw new Error(`Corrupt plugin task JSON: ${id}`); }
-		return validate(parsed, id);
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			const recovery = recoverJsonFromBackupSync<PluginTaskRecord>(
+				file,
+				raw,
+				(candidate) => {
+					try { return { valid: true, value: validate(candidate, id) }; }
+					catch { return { valid: false }; }
+				},
+				{ store: "plugin-tasks", mode: 0o600, serialize: (v) => JSON.stringify(v, null, "\t") },
+			);
+			if (recovery.recovered) return recovery.value;
+			throw new Error(`Corrupt plugin task JSON: ${id}`);
+		}
+		if (object(parsed) && typeof parsed.version === "number" && parsed.version > 1) {
+			return validate(parsed, id);
+		}
+		try {
+			return validate(parsed, id);
+		} catch (error) {
+			const recovery = recoverJsonFromBackupSync<PluginTaskRecord>(
+				file,
+				raw,
+				(candidate) => {
+					try { return { valid: true, value: validate(candidate, id) }; }
+					catch { return { valid: false }; }
+				},
+				{ store: "plugin-tasks", mode: 0o600, serialize: (v) => JSON.stringify(v, null, "\t") },
+			);
+			if (recovery.recovered) return recovery.value;
+			throw error;
+		}
 	};
 	return {
 		get,
@@ -99,6 +131,13 @@ export function createPluginTaskRecordStore(directory: string): PluginTaskRecord
 			validate(JSON.parse(data), record.id);
 			if (!directoryExists()) fs.mkdirSync(root, { recursive: true });
 			directoryExists();
+			writeRollingBackupSync(file, {
+				mode: 0o600,
+				validate(candidate) {
+					try { validate(candidate, record.id); return true; }
+					catch { return false; }
+				},
+			});
 			const temp = path.join(root, `.${record.id}.${randomUUID()}.tmp`);
 			let descriptor: number | undefined;
 			try {
@@ -108,6 +147,7 @@ export function createPluginTaskRecordStore(directory: string): PluginTaskRecord
 				if (process.platform !== "win32") {
 					const dir = fs.openSync(root, "r"); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 				}
+				clearStorageIncident("plugin-tasks", path.basename(file));
 			} finally {
 				if (descriptor !== undefined) fs.closeSync(descriptor);
 				try { fs.unlinkSync(temp); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

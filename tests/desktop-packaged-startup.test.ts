@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -52,11 +53,50 @@ class MockChild extends EventEmitter {
 }
 
 class MockHttpRequest extends EventEmitter {
+	socket = Object.assign(new EventEmitter(), { connecting: true, readyState: "opening" });
 	destroyed = false;
 	destroy(): this {
 		this.destroyed = true;
 		return this;
 	}
+}
+
+async function withLoopbackServer(
+	handler: http.RequestListener,
+	run: (url: string) => Promise<void>,
+): Promise<void> {
+	const server = http.createServer(handler);
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		server.close();
+		throw new Error("Expected TCP address from loopback server");
+	}
+	try {
+		await run(`http://127.0.0.1:${address.port}`);
+	} finally {
+		server.closeAllConnections?.();
+		await new Promise<void>(resolve => server.close(() => resolve()));
+	}
+}
+
+function controlledStartup() {
+	const child = new MockChild();
+	const log: string[] = [];
+	const requests: Array<{ req: MockHttpRequest; respond: (status: number) => void }> = [];
+	const httpModule = {
+		get(_url: string, cb: (res: { statusCode: number; resume(): void }) => void) {
+			const req = new MockHttpRequest();
+			requests.push({ req, respond: statusCode => cb({ statusCode, resume() {} }) });
+			return req;
+		},
+	};
+	const waiting = waitForPackagedServer("http://127.0.0.1:45560", child, {
+		httpModule, log: (line: string) => log.push(line),
+	});
+	const { req, respond } = requests[0]!;
+	req.emit("socket", req.socket);
+	return { child, requests, req, respond, waiting, log };
 }
 
 function createWaitHarness({ respondAfterAttempts = Infinity }: { respondAfterAttempts?: number } = {}) {
@@ -119,6 +159,137 @@ describe("startup-recovery unit behavior", () => {
 		assert.equal(getAttempts(), 2);
 		assert.equal(child.listenerCount("exit"), 0);
 		assert.equal(child.listenerCount("error"), 0);
+	});
+
+	it("keeps one connected request alive past 30s and opens as soon as Home returns 200", async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { child, requests, req, respond, waiting, log } = controlledStartup();
+		t.mock.timers.tick(5_600);
+		req.socket.emit("connect");
+		t.mock.timers.tick(42_600);
+		assert.equal(req.destroyed, false);
+		assert.equal(requests.length, 1);
+		respond(200);
+		assert.equal(await waiting, true);
+		assert.match(log[0]!, /TCP connected/);
+		assert.match(log[1]!, /Home HTTP 200.*ms total/);
+		assert.equal(child.listenerCount("exit"), 0);
+		assert.equal(req.destroyed, true);
+	});
+
+	it("fails at 30s without a connection and removes the pending socket listener", async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { req, waiting } = controlledStartup();
+		t.mock.timers.tick(29_999);
+		assert.equal(req.destroyed, false);
+		t.mock.timers.tick(1);
+		await assert.rejects(waiting, /accept a connection after 30s/);
+		assert.equal(req.socket.listenerCount("connect"), 0);
+		assert.equal(req.destroyed, true);
+	});
+
+	it("bounds a stalled Home response at 120s total even across reconnections", async t => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { req, requests, child, waiting } = controlledStartup();
+		t.mock.timers.tick(29_000);
+		req.socket.emit("connect");
+		t.mock.timers.tick(60_000);
+		req.emit("error", new Error("ECONNRESET"));
+		t.mock.timers.tick(200);
+		const next = requests[1]!.req;
+		next.emit("socket", next.socket);
+		next.socket.emit("connect");
+		t.mock.timers.tick(30_799);
+		assert.equal(next.destroyed, false);
+		t.mock.timers.tick(1);
+		await assert.rejects(waiting, /serve Home after 120s/);
+		assert.equal(next.destroyed, true);
+		assert.equal(child.listenerCount("error"), 0);
+	});
+
+	it("reports HTTP errors and child exit immediately during a connected wait", async () => {
+		const failure = controlledStartup();
+		failure.req.socket.emit("connect");
+		failure.respond(500);
+		await assert.rejects(failure.waiting, /Home returned HTTP 500/);
+		assert.equal(failure.req.destroyed, true);
+		const crash = controlledStartup();
+		crash.req.socket.emit("connect");
+		crash.child.emit("exit", 1, null);
+		await assert.rejects(crash.waiting, /exited before ready/);
+		assert.equal(crash.req.destroyed, true);
+	});
+
+	it("keeps a real loopback HTTP connection alive past connectTimeoutMs and ignores body text", async () => {
+		let requestCount = 0;
+		const child = new MockChild();
+		const log: string[] = [];
+		await withLoopbackServer((_req, res) => {
+			requestCount++;
+			let endTimer: NodeJS.Timeout | undefined;
+			const startTimer = setTimeout(() => {
+				if (res.destroyed || res.writableEnded) return;
+				res.writeHead(200, { "Content-Type": "text/html" });
+				res.write("<!doctype html><html><body>CANARY_HOME_BODY_SECRET");
+				endTimer = setTimeout(() => {
+					if (!res.destroyed && !res.writableEnded) res.end("</body></html>");
+				}, 100);
+			}, 250);
+			res.on("close", () => {
+				clearTimeout(startTimer);
+				if (endTimer) clearTimeout(endTimer);
+			});
+		}, async (url) => {
+			const ok = await waitForPackagedServer(url, child, {
+				connectTimeoutMs: 100,
+				timeoutMs: 2000,
+				log: (line: string) => log.push(line),
+			});
+			assert.equal(ok, true);
+		});
+		assert.equal(requestCount, 1);
+		assert.ok(log.some(line => /startup: TCP connected in \d+ms, waiting for Home/.test(line)));
+		assert.ok(log.some(line => /startup: Home HTTP 200 in \d+ms \(\d+ms total\)/.test(line)));
+		assert.doesNotMatch(log.join("\n"), /CANARY_HOME_BODY_SECRET/);
+	});
+
+	it("times out a stalled connected loopback server on the serve-Home deadline", async () => {
+		const child = new MockChild();
+		const log: string[] = [];
+		await withLoopbackServer((_req, _res) => {
+			// Hold the TCP connection open without sending HTTP headers.
+		}, async (url) => {
+			await assert.rejects(
+				waitForPackagedServer(url, child, {
+					connectTimeoutMs: 100,
+					timeoutMs: 300,
+					log: (line: string) => log.push(line),
+				}),
+				/Timed out waiting for LearnHarness server to serve Home after 1s/,
+			);
+		});
+		assert.ok(log.some(line => /startup: TCP connected in \d+ms, waiting for Home/.test(line)));
+		assert.ok(log.some(line => /startup: failed after \d+ms while waiting for Home/.test(line)));
+	});
+
+	it("rejects immediately on a real non-200 HTTP response without logging body text", async () => {
+		const child = new MockChild();
+		const log: string[] = [];
+		await withLoopbackServer((_req, res) => {
+			res.writeHead(500, { "Content-Type": "text/plain" });
+			res.end("CANARY_500_BODY_SECRET");
+		}, async (url) => {
+			await assert.rejects(
+				waitForPackagedServer(url, child, {
+					connectTimeoutMs: 500,
+					timeoutMs: 2000,
+					log: (line: string) => log.push(line),
+				}),
+				/LearnHarness Home returned HTTP 500 during startup/,
+			);
+		});
+		assert.ok(log.some(line => /startup: Home HTTP 500/.test(line)));
+		assert.doesNotMatch(log.join("\n"), /CANARY_500_BODY_SECRET/);
 	});
 
 	it("waitForPackagedServer fails fast when child exits or errors before ready", async () => {
@@ -241,11 +412,13 @@ describe("startup-recovery unit behavior", () => {
 });
 
 interface MainHarnessOptions {
+	launchLink?: string;
 	requestSingleInstanceLock?: boolean;
 	isReady?: boolean;
 	subscriptionsReady?: () => Promise<void>;
 	onSpawn: (attempt: number, child: MockChild) => void;
 	httpShouldAnswer: (attempt: number) => boolean;
+	httpStatus?: (attempt: number) => number;
 	onShowMessageBox?: (opts: { title: string; message: string; detail: string; buttons: string[] }) => Promise<{ response: number }>;
 }
 
@@ -275,7 +448,9 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 	class MockWebContents extends EventEmitter {
 		zoom = 1;
 		setWindowOpenHandler() {}
-		send() {}
+		messages: unknown[][] = [];
+		send(...args: unknown[]) { this.messages.push(args); }
+		isDestroyed() { return false; }
 		getZoomFactor() { return this.zoom; }
 		setZoomFactor(z: number) { this.zoom = z; }
 		session = {};
@@ -331,10 +506,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 		},
 	};
 
-	const ipcMain = {
-		handle() {},
-		on() {},
-	};
+	const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
 
 	const session = {
 		defaultSession: {
@@ -382,7 +554,8 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 			queueMicrotask(() => {
 				if (req.destroyed) return;
 				if (options.httpShouldAnswer(attempt)) {
-					cb({ statusCode: 200, resume() {} });
+					const statusCode = options.httpStatus ? options.httpStatus(attempt) : 200;
+					cb({ statusCode, resume() {} });
 				} else {
 					req.emit("error", new Error("connect ECONNREFUSED"));
 				}
@@ -416,7 +589,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 	delete fakeEnv.LH_DEV_URL;
 
 	const fakeProcess = Object.assign(new EventEmitter(), {
-		argv: ["electron", path.join(ELECTRON_DIR, "main.cjs")],
+		argv: ["electron", path.join(ELECTRON_DIR, "main.cjs"), ...(options.launchLink ? [options.launchLink] : [])],
 		env: fakeEnv,
 		platform: process.platform,
 		execPath: process.execPath,
@@ -520,6 +693,7 @@ function loadPackagedElectronMain(options: MainHarnessOptions) {
 
 	return {
 		app,
+		ipcMain,
 		fakeProcess,
 		userDataDir,
 		createdWindows,
@@ -542,6 +716,42 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<vo
 }
 
 describe("real Electron main packaged startup recovery", () => {
+	it("delivers only local IDs after renderer discovery on cold, warm and restored launches", async () => {
+		const link = "learnharness://modules/";
+		const h = loadPackagedElectronMain({ launchLink: link + "double-slit", onSpawn() {}, httpShouldAnswer: () => true });
+		await waitUntil(() => h.createdWindows.length === 1);
+		const win = h.createdWindows[0]!;
+		const sender = win.webContents;
+		const messages = () => sender.messages.filter(([channel]) => channel === "lh:module-link");
+		h.ipcMain.emit("lh:module-links-ready", { sender: {} });
+		assert.deepEqual(messages(), []);
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		assert.deepEqual(messages(), [["lh:module-link", "double-slit"]]);
+		for (const bad of ["", "../file", "a/b", "a?source=x", "a#b", "%2F", "a\\b"]) {
+			h.app.emit("second-instance", {}, ["electron", link + bad]);
+		}
+		assert.equal(messages().length, 1);
+		let restored = false;
+		win.isMinimized = () => true;
+		win.restore = () => { restored = true; };
+		h.app.emit("second-instance", {}, ["electron", link + "draft-2"]);
+		assert.ok(restored);
+		assert.deepEqual(messages().at(-1), ["lh:module-link", "draft-2"]);
+		sender.emit("did-start-navigation", {}, win.loadedUrl, false, true);
+		h.app.emit("open-url", { preventDefault() {} }, link + "draft-3");
+		assert.equal(messages().length, 2);
+		h.ipcMain.emit("lh:module-links-ready", { sender });
+		assert.deepEqual(messages().at(-1), ["lh:module-link", "draft-3"]);
+		win.destroyed = true;
+		sender.emit("destroyed");
+		win.emit("closed");
+		h.app.emit("second-instance", {}, [link + "draft-4"]);
+		const replacement = h.createdWindows[1]!.webContents;
+		h.ipcMain.emit("lh:module-links-ready", { sender: replacement });
+		assert.deepEqual(replacement.messages.at(-1), ["lh:module-link", "draft-4"]);
+	});
+
 	it("recovers via Open log folder then Retry when the second spawn answers HTTP", async () => {
 		const dialogSequence = [{ response: 1 }, { response: 0 }];
 		const harness = loadPackagedElectronMain({
@@ -657,5 +867,29 @@ describe("real Electron main packaged startup recovery", () => {
 		assert.match(logText, /unhandledRejection/);
 		assert.doesNotMatch(logText, /sk-testsecret123456/);
 		assert.match(logText, /\[REDACTED_KEY\]/);
+	});
+
+	it("enters recovery dialog on HTTP 500, terminates first child, and opens window after Retry returns 200", async () => {
+		const harness = loadPackagedElectronMain({
+			onSpawn() {},
+			httpShouldAnswer: () => true,
+			httpStatus: (attempt) => (attempt === 1 ? 500 : 200),
+			onShowMessageBox: async (opts) => {
+				assert.deepEqual([...opts.buttons], ["Retry", "Open log folder", "Quit"]);
+				assert.match(opts.detail, /HTTP 500/);
+				return { response: 0 };
+			},
+		});
+
+		await waitUntil(() => harness.createdWindows.length === 1);
+
+		assert.equal(harness.spawnedChildren.length, 2);
+		assert.ok(harness.spawnedChildren[0]!.killedSignals.includes("SIGTERM"));
+		assert.equal(harness.dialogCalls.length, 1);
+		assert.equal(harness.app.exitCalls.length, 0);
+		const logText = fs.readFileSync(path.join(harness.userDataDir, "logs", "main.log"), "utf8");
+		assert.match(logText, /startup: TCP connected in \d+ms, waiting for Home/);
+		assert.match(logText, /startup: Home HTTP 500 in \d+ms \(\d+ms total\)/);
+		assert.match(logText, /startup: Home HTTP 200 in \d+ms \(\d+ms total\)/);
 	});
 });

@@ -73,6 +73,7 @@ export { antigravityInstallationResponse } from "./antigravity.ts";
 export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
 export * from "./storage-health.ts";
+export * from "./profile-backups.ts";
 export * from "./study-schedule.ts";
 export { browserHostAllowed } from "./desktop-access.ts";
 export { resolveDemoHtml } from "./demo.ts";

@@ -1,5 +1,4 @@
 import type { Api, AssistantMessage, Message, Model, SimpleStreamOptions, StreamFunction, TranscriptContext } from "@earendil-works/pi-ai";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-responses";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
 import { chatGPTAbortController, chatGPTScope, chatGPTScopeCurrent, chatGPTLease, chatGPTDenial } from "./chatgpt-bridge.ts";
@@ -102,6 +101,8 @@ export function chatGPTStream(background: () => boolean, lifecycle?: ChatGPTDisp
 				scope = chatGPTScope(logicalModel.id);
 				lifecycle?.captured(scope);
 				const credentials = await chatGPTLease(scope, purpose);
+				check();
+				const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-responses");
 				check();
 				// NEVER dispatch through Models under openai: that would expose ambient API-key fallback.
 				const transport: Model<"openai-responses"> = { ...logicalModel, api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1", headers: undefined, samplingParams: undefined, compat: { ...logicalModel.compat, supportsDeveloperRole: true } };

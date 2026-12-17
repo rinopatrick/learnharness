@@ -150,7 +150,7 @@ it("scale changes persist atomically, preserve independent colors, and refuse in
     const value = f.call("set-image-scale", { imageScale: 12.5 });
     assert.deepEqual(value, { revision: 3, darkInkColor: "#abcdef", lightInkColor: "#123456", imageScale: 12.5 });
     const file = path.join(f.directory, "settings.json"), saved = fs.readFileSync(file, "utf8");
-    assert.deepEqual(JSON.parse(saved), value); assert.deepEqual(fs.readdirSync(f.directory), ["settings.json"]);
+    assert.deepEqual(JSON.parse(saved), value); assert.deepEqual(fs.readdirSync(f.directory).sort(), ["settings.json", "settings.json.bak"]);
     assert.deepEqual(f.events, [
       { topic: "settings-changed", data: { revision: 1, darkInkColor: "#abcdef", lightInkColor: "#000000", imageScale: 50 } },
       { topic: "settings-changed", data: { revision: 2, darkInkColor: "#abcdef", lightInkColor: "#123456", imageScale: 50 } },
@@ -164,6 +164,20 @@ it("scale changes persist atomically, preserve independent colors, and refuse in
     fs.rmSync(f.directory, { recursive: true }); fs.writeFileSync(f.directory, "blocked");
     assert.throws(() => f.call("set-image-scale", { imageScale: 50 }));
     assert.deepEqual(f.call("get-settings"), changed); assert.equal(f.events.length, 4);
+  } finally { f.close(); }
+});
+it("recovers corrupt settings.json from rolling backup and quarantines corrupt bytes", () => {
+  const f = fixture(); try {
+    f.start();
+    f.call("set-ink-color", { darkInkColor: "#abcdef" });
+    f.call("set-image-scale", { imageScale: 25 });
+    const file = path.join(f.directory, "settings.json");
+    assert.equal(fs.existsSync(`${file}.bak`), true);
+    f.stop();
+    fs.writeFileSync(file, "{corrupt", "utf8");
+    f.start();
+    assert.deepEqual(f.call("get-settings"), { revision: 1, darkInkColor: "#abcdef", lightInkColor: "#000000", imageScale: 50 });
+    assert.ok(fs.readdirSync(f.directory).some(name => name.startsWith("settings.json.corrupt-")));
   } finally { f.close(); }
 });
 it("exposes read-only pose identities, never solutions or learner input", () => {

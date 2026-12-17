@@ -312,7 +312,7 @@ test('manual creation atomically makes a local target and first cue in the chose
   assert.equal(p.schedule.state, 0); assert.equal(p.firstReviewedAt, null); assert.equal(p.learningCueId, null);
   assert.deepEqual(created.state.statistics.states, { new: 1, learning: 0, review: 0, relearning: 0 });
   assert.equal(h.workers.starts, 0); assert.equal(h.catalogReads, 0); assert.deepEqual(h.graph, graphBefore);
-  assert.deepEqual(fs.readdirSync(h.directory), ['flashcards.json'], 'manual content needs neither file sources nor task records');
+  assert.deepEqual(fs.readdirSync(h.directory).sort(), ['flashcards.json', 'flashcards.json.bak'], 'manual content needs neither file sources nor task records');
   h.activate(); assert.equal(h.state().propositions[0].archived, false);
   await h.grade({ cueIds: [created.cueId] }, 1);
   assert.equal(h.state().decks[0].newToday, 1); assert.equal(h.state().propositions[0].schedule.state, 1);
@@ -1167,7 +1167,22 @@ test('accepted results survive a save failure and reconcile without another work
   assert.equal(h.workers.starts, 1);
   assert.equal(h.state().batch.status, 'completed');
   assert.equal(h.state().propositions[0].cues[0].question, 'Recoverable result');
-  assert.deepEqual(fs.readdirSync(h.directory), ['flashcards.json']);
+  assert.deepEqual(fs.readdirSync(h.directory).sort(), ['flashcards.json', 'flashcards.json.bak']);
+});
+
+test('corrupt flashcards.json recovers from rolling backup and quarantines corrupt bytes', async t => {
+  const h = harness(t);
+  await h.call('create-deck', { name: 'Physics' });
+  await h.call('create-card', { deckId: h.state().decks[0].id, name: 'Optics', question: 'Q?', answer: 'A.', requestId: 'bak-test' });
+  const file = path.join(h.directory, 'flashcards.json');
+  assert.equal(fs.existsSync(`${file}.bak`), true);
+  h.dispose();
+  fs.writeFileSync(file, '{broken', 'utf8');
+  h.activate();
+  assert.equal(h.state().decks.length, 1);
+  assert.equal(h.state().decks[0].name, 'Physics');
+  assert.ok(fs.readdirSync(h.directory).some(name => name.startsWith('flashcards.json.corrupt-')));
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).version, 1);
 });
 
 test('restart reconciles accepted durable results exactly once and never replays missing tasks', async t => {

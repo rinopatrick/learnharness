@@ -1,7 +1,9 @@
 const fs = require("node:fs");
 const http = require("node:http");
+const { performance } = require("node:perf_hooks");
 
-const STARTUP_TIMEOUT_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 30_000;
+const STARTUP_TIMEOUT_MS = 120_000;
 const POLL_RETRY_MS = 200;
 const MAX_LOG_REASON_LENGTH = 1200;
 const MAX_DIALOG_REASON_LENGTH = 240;
@@ -75,10 +77,14 @@ function wrapChildError(err) {
 }
 
 /**
- * Poll the packaged Next.js standalone server until it accepts HTTP connections,
- * failing immediately if the child process exits/errors or startup is aborted.
+ * Next listens before initializing the request handlers and rendering Home.
+ * Keep the first connected request alive during a cold start. Both deadlines
+ * run from the start of this attempt, even if a socket resets and we retry.
  */
-function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT_MS, retryMs = POLL_RETRY_MS, httpModule = http } = {}) {
+function waitForPackagedServer(url, child, {
+	signal, timeoutMs = STARTUP_TIMEOUT_MS, connectTimeoutMs = CONNECT_TIMEOUT_MS,
+	retryMs = POLL_RETRY_MS, httpModule = http, log,
+} = {}) {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			reject(abortError(signal));
@@ -97,12 +103,24 @@ function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT
 			return;
 		}
 
+		const startedAt = performance.now();
+		const elapsed = () => Math.round(performance.now() - startedAt);
+		let connectedAt = null;
 		let settled = false;
 		let retryTimer = null;
+		let connectTimer = null;
 		let deadlineTimer = null;
 		let activeRequest = null;
 
+		const onConnected = () => {
+			if (settled || connectedAt !== null) return;
+			connectedAt = elapsed();
+			clearTimeout(connectTimer);
+			log?.(`startup: TCP connected in ${connectedAt}ms, waiting for Home`);
+		};
+
 		const cleanup = () => {
+			clearTimeout(connectTimer);
 			if (retryTimer) {
 				clearTimeout(retryTimer);
 				retryTimer = null;
@@ -112,6 +130,7 @@ function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT
 				deadlineTimer = null;
 			}
 			if (activeRequest) {
+				activeRequest.socket?.removeListener?.("connect", onConnected);
 				try {
 					activeRequest.destroy();
 				} catch {
@@ -134,6 +153,7 @@ function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT
 		const fail = (err) => {
 			if (settled) return;
 			settled = true;
+			log?.(`startup: failed after ${elapsed()}ms while waiting for ${connectedAt === null ? "TCP connection" : "Home"}`);
 			cleanup();
 			reject(err);
 		};
@@ -162,17 +182,32 @@ function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT
 				return;
 			}
 			try {
-				const req = httpModule.get(url, (res) => {
+				const onResponse = (res) => {
+					res.on?.("error", () => {});
 					res.resume();
-					if (!settled && res.statusCode !== undefined) {
-						succeed();
-					} else if (!settled) {
-						scheduleRetry();
+					if (settled || activeRequest !== req) return;
+					onConnected();
+					const total = elapsed();
+					log?.(`startup: Home HTTP ${res.statusCode} in ${total - connectedAt}ms (${total}ms total)`);
+					if (res.statusCode !== 200) {
+						fail(new Error(`LearnHarness Home returned HTTP ${res.statusCode ?? "unknown"} during startup`));
+						return;
 					}
-				});
+					succeed();
+				};
+				const req = typeof httpModule.Agent === "function"
+					? httpModule.get(url, { agent: false }, onResponse)
+					: httpModule.get(url, onResponse);
 				activeRequest = req;
+				req.once("socket", (socket) => {
+					if (settled || activeRequest !== req || connectedAt !== null) return;
+					if (socket.connecting) socket.once("connect", onConnected);
+					else if (socket.readyState === "open") onConnected();
+				});
 				req.on("error", () => {
-					if (activeRequest === req) activeRequest = null;
+					if (settled || activeRequest !== req) return;
+					req.socket?.removeListener?.("connect", onConnected);
+					activeRequest = null;
 					try {
 						req.destroy();
 					} catch {
@@ -189,10 +224,13 @@ function waitForPackagedServer(url, child, { signal, timeoutMs = STARTUP_TIMEOUT
 		child.on?.("exit", onChildExit);
 		signal?.addEventListener?.("abort", onAbort, { once: true });
 
-		deadlineTimer = setTimeout(() => {
-			const seconds = Math.max(1, Math.round(timeoutMs / 1000));
-			fail(new Error(`Timed out waiting for LearnHarness server on ${url} after ${seconds}s`));
-		}, timeoutMs);
+		const timeout = (ms) => {
+			const seconds = Math.max(1, Math.round(ms / 1000));
+			const phase = connectedAt === null ? "to accept a connection" : "to serve Home";
+			fail(new Error(`Timed out waiting for LearnHarness server ${phase} after ${seconds}s`));
+		};
+		connectTimer = setTimeout(() => timeout(connectTimeoutMs), connectTimeoutMs);
+		deadlineTimer = setTimeout(() => timeout(timeoutMs), timeoutMs);
 
 		probe();
 	});
@@ -287,6 +325,7 @@ async function promptStartupFailure({
 }
 
 module.exports = {
+	CONNECT_TIMEOUT_MS,
 	STARTUP_TIMEOUT_MS,
 	POLL_RETRY_MS,
 	sanitizeDiagnosticText,

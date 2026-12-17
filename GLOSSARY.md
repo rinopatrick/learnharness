@@ -45,6 +45,20 @@ Use each canonical term below consistently in issues, PRs, ADRs, refactors, and 
 
 ---
 
+## Interactive Learning
+
+- **Interactive Learning**
+  The official **Plugin** that provides a collection of **Learning modules**. Learners can explore them independently and choose when to continue in Teach or Practice.
+  *Canonical:* [ADR 0012](docs/adr/0012-interactive-learning.md)
+  *Avoid:* using the plugin name for an individual module.
+
+- **Learning module**
+  A standalone learning experience in **Interactive Learning** that uses 3D exploration and experimentation to investigate a question across one or more subject areas.
+  *Canonical:* [ADR 0012](docs/adr/0012-interactive-learning.md)
+  *Avoid:* calling a module a **Session** or a **Plugin**. “Cartridge” refers only to its representation in the launcher.
+
+---
+
 ## Pedagogy, Phases, and Assessment
 
 - **Probe**
