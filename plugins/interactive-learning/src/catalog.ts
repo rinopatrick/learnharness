@@ -255,7 +255,7 @@ const conceptRules: Record<string, ConceptRule> = {
 			"sudut bias", "pembiasan cahaya", "fiber optic", "serat optik",
 		],
 		exact: ["snell", "snellius"],
-		prefixes: ["refract", "pembiasan", "membias", "dibiaskan", "prism", "prisma"],
+		prefixes: ["refract", "pembiasan", "membias", "dibiaskan", "prism", "prisma", "optic", "optik"],
 	},
 	opticsCause: {
 		phrases: [
@@ -401,7 +401,7 @@ export function capability(question: string): Scene | undefined {
 	if (c.has("phase") && !c.has("shadow")) return "phase";
 	if (c.has("shadow") && !/lunar eclipse|gerhana bulan|sundial|jam matahari/i.test(question) &&
 		(/eclipse|gerhana|umbra|penumbra/i.test(question) || c.has("orbit") || c.has("tilt") || c.has("celestial"))) return "shadow";
-	if (c.has("optics") && !c.has("slit")) return "optics";
+	if (c.has("optics") && !c.has("slit") && !c.has("bands")) return "optics";
 	if (c.has("slit") || (c.has("bands") && (c.has("wave") || c.has("measurement") || c.has("spacing") || c.has("particle")))) return "interference";
 	if (c.has("gradOpt") || (c.has("gradRate") && /loss|surface|minimum|minima|saddle|pelana|slope|lereng|rugi|biaya|cost/i.test(question))) return "gradient";
 	if (c.has("vsepr") || (c.has("vseprPairs") && /molecul|molekul|atom|ikatan|bond|shape|geometri|vsepr/i.test(question))) return "molecule";
@@ -673,11 +673,24 @@ const sceneSearchConcepts: Record<Scene, Concept[]> = {
 	linear: ["linearAlg", "linearOps"],
 };
 
+const STOPWORDS = new Set([
+	"the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "were", "has", "have", "had",
+	"how", "why", "what", "when", "where", "which", "who", "does", "did", "with", "from", "that", "this",
+	"these", "those", "into", "over", "under", "about", "across", "between", "through", "they", "their",
+	"them", "our", "your", "its", "one", "two", "will", "would", "could", "should",
+	"yang", "dan", "dari", "untuk", "pada", "dengan", "tidak", "bisa", "atau", "saat", "jika", "apa",
+	"bagaimana", "kenapa", "mengapa", "oleh", "agar", "karena", "dalam", "sebagai", "terhadap", "adalah",
+]);
+
+function contentTokens(text: string) {
+	return tokens(text).filter(w => w.length >= 3 && !STOPWORDS.has(w));
+}
+
 export function search(cards: Card[], query: string) {
 	const term = normalize(query);
 	if (!term) return cards.filter(c => isBuiltIn(c.moduleId) || c.collected);
 	const keys = concepts(query);
-	const queryWords = new Set(tokens(query).filter(w => w.length >= 3));
+	const queryWords = new Set(contentTokens(query));
 	function rank(card: Card) {
 		const title = normalize(card.title), question = normalize(card.question);
 		if (title === term || question === term) return 0;
@@ -687,7 +700,7 @@ export function search(cards: Card[], query: string) {
 		for (const key of sceneSearchConcepts[card.scene]) topics.add(key);
 		if ([...keys].some(key => topics.has(key))) return 2;
 		if (queryWords.size) {
-			const cardWords = new Set(tokens(title + " " + question));
+			const cardWords = new Set(contentTokens(title + " " + question));
 			if ([...queryWords].some(w => cardWords.has(w))) return 2.5;
 		}
 		return 3;
@@ -739,4 +752,114 @@ export function recommendations(
 	}
 	candidates.sort((a, b) => a.tier - b.tier || b.time.localeCompare(a.time));
 	return candidates.slice(0, 5).map(c => c.entry);
+}
+
+export interface ContextMatchResult {
+	detectedScene?: Scene;
+	sceneLabel?: string;
+	suggestedQuery: string;
+	matched: Card[];
+	builtIns: Card[];
+	topic: Topic | null;
+}
+
+function conciseQuery(raw: string, detectedScene?: Scene) {
+	const cleaned = raw.replace(/\s+/g, " ").trim();
+	if (!cleaned) return "";
+	if (cleaned.length <= 120) return cleaned;
+	const firstSentence = cleaned.split(/(?<=[.!?])\s+/)[0]?.trim() ?? "";
+	if (firstSentence.length >= 8 && firstSentence.length <= 120) return firstSentence;
+	if (detectedScene) return scenes[detectedScene].label;
+	return cleaned.slice(0, 120).trim();
+}
+
+export function matchContext(
+	query: string,
+	cards: Card[],
+	evidence: Evidence[],
+	sessionTexts: string[] = [],
+): ContextMatchResult {
+	const trimmed = query.trim().slice(0, 4000);
+	if (!trimmed) {
+		return { detectedScene: undefined, sceneLabel: undefined, suggestedQuery: "", matched: [], builtIns: builtInCards, topic: null };
+	}
+	const detectedScene = capability(trimmed);
+	const sceneLabel = detectedScene ? scenes[detectedScene].label : undefined;
+	const suggestedQuery = conciseQuery(trimmed, detectedScene);
+	const seen = new Set<string>();
+	const matched: Card[] = [];
+	const pushUnique = (card: Card) => {
+		if (seen.has(card.moduleId) || matched.length >= 6) return;
+		seen.add(card.moduleId);
+		matched.push(card);
+	};
+	if (detectedScene) {
+		for (const card of cards) if (card.scene === detectedScene && card.collected) pushUnique(card);
+		for (const card of cards) if (card.scene === detectedScene && isBuiltIn(card.moduleId)) pushUnique(card);
+		for (const card of cards) if (card.scene === detectedScene && !card.collected && !isBuiltIn(card.moduleId)) pushUnique(card);
+	}
+	for (const card of search(cards, suggestedQuery)) pushUnique(card);
+	const topicResult = topic(suggestedQuery, "", cards, evidence, sessionTexts);
+	return { detectedScene, sceneLabel, suggestedQuery, matched, builtIns: builtInCards, topic: topicResult };
+}
+
+export interface GraphOverviewResult {
+	readyModules: Card[];
+	readyToGenerate: Topic[];
+	builtIns: Card[];
+	stats: { sources: number; statements: number; propositions: number };
+}
+
+export function graphOverview(
+	nodes: GraphNode[],
+	cards: Card[],
+	evidence: Evidence[],
+	sessionTexts: string[] = [],
+): GraphOverviewResult {
+	const detectedScenes = new Set<Scene>();
+	for (const node of nodes) {
+		const sc = capability(node.name + " " + node.statement);
+		if (sc) detectedScenes.add(sc);
+	}
+	for (const item of evidence) {
+		const sc = capability(evidenceText(item));
+		if (sc) detectedScenes.add(sc);
+	}
+	const readyModules: Card[] = [];
+	const seenMod = new Set<string>();
+	for (const card of cards) {
+		if (!detectedScenes.has(card.scene) || seenMod.has(card.moduleId)) continue;
+		if (card.collected || isBuiltIn(card.moduleId)) {
+			seenMod.add(card.moduleId);
+			readyModules.push(card);
+		}
+	}
+	readyModules.sort((a, b) => Number(b.collected) - Number(a.collected));
+
+	const sourceByAssertion = new Map(evidence.map(e => [e.assertion, e.source]));
+	const sortedNodes = [...nodes].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+	const readyToGenerate: Topic[] = [];
+	const seenTopics = new Set<string>();
+	for (const node of sortedNodes) {
+		const key = normalize(node.name);
+		if (!key || seenTopics.has(key)) continue;
+		const reason = sourceByAssertion.has(node.id) ? "From " + sourceByAssertion.get(node.id)! : "From your knowledge graph";
+		const entry = topic(node.name, reason, cards, evidence, sessionTexts);
+		if (!entry.unavailable) {
+			seenTopics.add(key);
+			readyToGenerate.push(entry);
+			if (readyToGenerate.length >= 8) break;
+		}
+	}
+
+	return {
+		readyModules,
+		readyToGenerate,
+		builtIns: builtInCards,
+		stats: {
+			sources: new Set(evidence.map(e => e.sourceId)).size,
+			statements: evidence.length,
+			propositions: nodes.length,
+		},
+	};
 }

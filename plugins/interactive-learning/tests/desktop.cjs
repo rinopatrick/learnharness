@@ -235,8 +235,97 @@ async function smoke() {
 		await run("mount.abort()");
 	}
 
+	// Verify /modules?q= prefill and Visualize in 3D desktop bridge (selection action, live 3D side panel, graph dialog).
+	await win.loadFile(page, { query: { q: "optics" } });
+	await mountView(null, "/modules");
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.equal(await run('document.querySelector(".il-search").value'), "optics");
+	assert.match(await run("document.body.innerText"), /Snell's law & refraction/);
+	await run("mount.abort()");
+
+	await win.loadFile(page);
+	const bridgeCheck = await run(`(async () => {
+		window.lh = { platform: "win32" };
+		document.body.innerHTML = "";
+		const plugin = await import(${JSON.stringify(pathToFileURL(path.join(dist, "main.js")).href)});
+		let selectionAction, sidePanel, graphAction, openedFullView = null, dialogContent = null;
+		const actions = new Map();
+		const panelHost = document.createElement("div");
+		panelHost.style.width = "420px";
+		document.body.append(panelHost);
+		let panelCleanup = null;
+		const actCtrl = new AbortController();
+		const panelCtrl = new AbortController();
+		const target = {};
+		const ctx = {
+			signal: actCtrl.signal,
+			registerView: () => () => {},
+			registerSidePanel: def => {
+				sidePanel = def;
+				return {
+					open: t => {
+						if (!panelCleanup) panelCleanup = def.mount(panelHost, { surface: "session", sessionId: "s1", kind: "teaching", surfaceTarget: t, signal: panelCtrl.signal });
+						return { dispose: () => {} };
+					},
+					dispose: () => {},
+				};
+			},
+			registerAction: a => { actions.set(a.id, a); return () => {}; },
+			placeAction: () => () => {},
+			registerSelectionAction: a => { selectionAction = a; return () => {}; },
+			ui: {
+				openDialog: props => {
+					const host = document.createElement("div");
+					document.body.append(host);
+					const c = new AbortController();
+					dialogContent = { host, dispose: () => { c.abort(); host.remove(); } };
+					props.content(host, c.signal);
+					return { update: () => {}, dispose: dialogContent.dispose };
+				},
+			},
+			app: { pathname: () => "/chat/s1", openDraft: () => {}, openView: (_id, q) => { openedFullView = q?.moduleId ?? null; } },
+			call: (op, input) => window.__remoteCall(op, input),
+		};
+		plugin.activate(ctx);
+		const visMatch = selectionAction.visible({ text: "Total internal reflection under Snell's law" });
+		const visUnrelated = selectionAction.visible({ text: "Ancient Roman poetry" });
+		await selectionAction.run({ text: "Total internal reflection under Snell's law", surfaceTarget: target });
+		await new Promise(r => setTimeout(r, 260));
+		const panelCanvases = panelHost.querySelectorAll(".il-stage canvas").length;
+		const panelText = panelHost.innerText;
+		// Switch module inside side panel via dropdown and verify WebGL stays single-canvas without leaks.
+		const sel = panelHost.querySelector(".il-bridge-select");
+		sel.value = "linear-transforms";
+		sel.dispatchEvent(new Event("change"));
+		await new Promise(r => setTimeout(r, 260));
+		const switchedText = panelHost.innerText;
+		const switchedCanvases = panelHost.querySelectorAll(".il-stage canvas").length;
+		[...panelHost.querySelectorAll("button")].find(b => b.textContent === "Open full view").click();
+		panelCtrl.abort();
+		await new Promise(r => setTimeout(r, 60));
+		const afterAbortCanvases = panelHost.querySelectorAll(".il-stage canvas").length;
+
+		// Test Knowledge Graph rail dialog.
+		graphAction = actions.get("visualize-3d-graph");
+		graphAction.run({ placement: "graph", surface: "graph" });
+		await new Promise(r => setTimeout(r, 180));
+		const graphText = dialogContent?.host.innerText ?? "";
+		dialogContent?.dispose();
+		return { visMatch, visUnrelated, panelCanvases, panelText, switchedText, switchedCanvases, openedFullView, afterAbortCanvases, graphText };
+	})()`);
+	assert.equal(bridgeCheck.visMatch, true);
+	assert.equal(bridgeCheck.visUnrelated, false);
+	assert.equal(bridgeCheck.panelCanvases, 1);
+	assert.match(bridgeCheck.panelText, /Snell's law/);
+	assert.equal(bridgeCheck.switchedCanvases, 1);
+	assert.match(bridgeCheck.switchedText, /det\(A\)/);
+	assert.equal(bridgeCheck.openedFullView, "linear-transforms");
+	assert.equal(bridgeCheck.afterAbortCanvases, 0);
+	assert.match(bridgeCheck.graphText, /Built-in 3D simulations/);
+	assert.match(bridgeCheck.graphText, /Double-slit experiment/);
+
 	assert.deepEqual(errors, []);
-	console.log("Electron WebGL, all 7 built-in 3D families, playback, curve, labels, comparison, tour, Practice draft, reset, restore, launcher drafts, rename, collection toggle, and delete passed.");
+	console.log("Electron WebGL, all 7 built-in 3D families, Predict -> Test, Visualize in 3D bridge, playback, curve, labels, comparison, tour, Practice draft, reset, restore, launcher drafts, rename, collection toggle, and delete passed.");
 	win.destroy();
 }
 app.whenReady().then(smoke).then(() => finish(0), error => { console.error(error); finish(1); });

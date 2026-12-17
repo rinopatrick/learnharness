@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { registerBridge } from "./bridge.ts";
 import { isBuiltIn, type Card, type Topic } from "./catalog.ts";
 import { experiment } from "./experiment.ts";
 import { button, el, row, errorText } from "./ui.ts";
@@ -19,6 +20,7 @@ export function activate(ctx: PluginFrontendContext) {
 			});
 		} catch (error) { if (!signal.aborted) root.append(el("p", errorText(error))); }
 	} });
+	registerBridge(ctx);
 }
 
 function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSignal) {
@@ -255,6 +257,8 @@ function launcher(ctx: PluginFrontendContext, root: HTMLElement, signal: AbortSi
 			if (!signal.aborted && sequence === id) results.append(el("p", errorText(e)), button("Retry", refresh));
 		}
 	}
+	const initialQuery = new URLSearchParams(location.search).get("q")?.trim();
+	if (initialQuery) search.value = initialQuery;
 	search.oninput = refresh;
 	void refresh();
 }

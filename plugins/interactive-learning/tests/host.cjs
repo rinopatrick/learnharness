@@ -86,6 +86,9 @@ async function smoke() {
 	await click("Continue in Practice");
 	await until('document.querySelector("[contenteditable=true]")?.innerText.includes("Electrons")');
 	assert.ok(!wc.getURL().includes("Electrons"));
+	await win.loadURL(origin + "/modules?q=gradient");
+	await until('document.querySelector(".il-search")?.value === "gradient"');
+	await until('document.body.innerText.includes("Gradient descent")');
 	await win.loadURL(origin + "/modules");
 	await until('document.querySelector(".il-search")');
 	await run('const field = document.querySelector(".il-search"); field.value = "Why do solar eclipses happen?"; field.dispatchEvent(new Event("input"))');

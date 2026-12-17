@@ -48,13 +48,24 @@ function initialState(scene: Scene, moduleId: string, tour: Tour): Progress {
 	return initialLinear(moduleId, tour);
 }
 
+export interface ExperimentOptions {
+	compact?: boolean;
+	onDeleted?: () => void;
+	onOpenFullView?: (moduleId: string) => void;
+}
+
 export async function experiment(
 	ctx: PluginFrontendContext,
 	root: HTMLElement,
 	signal: AbortSignal,
 	moduleId: string | null,
-	onDeleted?: () => void,
+	onDeletedOrOptions?: (() => void) | ExperimentOptions,
 ) {
+	const options: ExperimentOptions = typeof onDeletedOrOptions === "function" ?
+		{ onDeleted: onDeletedOrOptions } : (onDeletedOrOptions ?? {});
+	const compact = Boolean(options.compact);
+	const onDeleted = options.onDeleted;
+	if (compact) root.classList.add("il-compact");
 	const data = await ctx.call<Opened | null>("open", moduleId);
 	if (signal.aborted) return;
 	if (!data || !moduleId) { root.append(el("h2", "Module not found in this profile.")); return; }
@@ -82,14 +93,19 @@ export async function experiment(
 			}
 		} finally { saving = false; }
 	}
-	const titleHeading = el("h2", lesson.title);
+	const titleHeading = el(compact ? "h3" : "h2", lesson.title);
 	const copy = button("Copy link", async () => {
 		try {
 			await navigator.clipboard.writeText("learnharness://modules/" + moduleId);
 			copy.textContent = "Link copied";
 		} catch { notice.textContent = "Could not copy this link."; }
 	});
-	const header = row(titleHeading, copy);
+	const header = compact ?
+		row(titleHeading, button("Open full view", () => {
+			if (options.onOpenFullView) options.onOpenFullView(moduleId);
+			else ctx.app.openView("explore", { moduleId });
+		}, "il-primary")) :
+		row(titleHeading, copy);
 	const managePanel = el("div", "", "il-manage-panel");
 	managePanel.hidden = true;
 	const timers: ReturnType<typeof setInterval>[] = [];
@@ -97,7 +113,7 @@ export async function experiment(
 		for (const timer of timers) clearInterval(timer);
 		timers.length = 0;
 	}
-	if (!isBuiltIn(moduleId)) {
+	if (!compact && !isBuiltIn(moduleId)) {
 		let collected = data.collected;
 		let activePanel: "rename" | "delete" | null = null;
 		const closeManage = () => {
@@ -178,12 +194,14 @@ export async function experiment(
 		}, "il-danger");
 		header.append(toggleCollection, renameBtn, deleteBtn);
 	}
-	root.append(header, managePanel, notice, el("p", lesson.explanation, "il-explanation"));
+	if (compact) root.append(header, notice);
+	else root.append(header, managePanel, notice, el("p", lesson.explanation, "il-explanation"));
 	if (available.includes(false)) root.append(el("p", "A supporting Source is no longer available or has changed. Your saved experiment is still accessible."));
 	const layout = el("div", "", "il-layout"), stage = el("div", "", "il-stage"), controls = el("div", "", "il-controls");
 	const views = row(), guide = el("div", "", "il-guide");
 	const visual = el("div", "", "il-visual");
-	visual.append(views, stage, guide);
+	if (compact) visual.append(views, stage);
+	else visual.append(views, stage, guide);
 	layout.append(visual, controls);
 	root.append(layout);
 
@@ -200,18 +218,20 @@ export async function experiment(
 		for (const canvas of [live, frozen, liveCurve, frozenCurve]) { canvas.width = 900; canvas.height = 400; }
 		liveCurve.setAttribute("aria-hidden", "true");
 		frozenCurve.setAttribute("aria-hidden", "true");
-		for (const [name, label, canvas, curve, isFrozen] of [
-			["Live detector", liveLabel, live, liveCurve, false],
-			["Previous pattern", frozenLabel, frozen, frozenCurve, true],
-		] as const) {
-			const figure = el("figure");
-			const wrap = el("div", "", "il-canvas-wrap");
-			wrap.append(canvas, curve);
-			if (isFrozen) frozenWrap = wrap;
-			figure.append(el("strong", name), label, wrap);
-			comparison.append(figure);
+		if (!compact) {
+			for (const [name, label, canvas, curve, isFrozen] of [
+				["Live detector", liveLabel, live, liveCurve, false],
+				["Previous pattern", frozenLabel, frozen, frozenCurve, true],
+			] as const) {
+				const figure = el("figure");
+				const wrap = el("div", "", "il-canvas-wrap");
+				wrap.append(canvas, curve);
+				if (isFrozen) frozenWrap = wrap;
+				figure.append(el("strong", name), label, wrap);
+				comparison.append(figure);
+			}
+			root.append(comparison);
 		}
-		root.append(comparison);
 	} else if ("stiffness" in state) {
 		oscCanvas = el("canvas", "", "il-wave-canvas");
 		oscCanvas.width = 900;
@@ -285,7 +305,7 @@ export async function experiment(
 		if (state.detector.frozen) paintIntensityCurve(frozenCurve, state.detector.frozen, curveVisible);
 		else frozenCurve.getContext("2d")!.clearRect(0, 0, frozenCurve.width, frozenCurve.height);
 	}
-	if ("detector" in state) {
+	if ("detector" in state && !compact) {
 		const curveBtn = button("Intensity curve", () => {
 			curveVisible = !curveVisible;
 			curveBtn.setAttribute("aria-pressed", String(curveVisible));
@@ -594,6 +614,7 @@ export async function experiment(
 			label.append(check, " Which-path measurement");
 			controls.append(label);
 		}
+		if (compact) controls.append(liveLabel);
 		controls.append(readout, button("Reset", () => { state.detector = resetDetector(state.detector); updateReadout(); void save(); }),
 			el("p", "Idealized comparison at equal wavelength. Slit width 0.04 mm · screen distance 1 m · detector width 30 mm. Geometry is enlarged for clarity."));
 	} else if ("inclination" in state) {
@@ -698,10 +719,12 @@ export async function experiment(
 	}
 
 	updateReadout();
-	for (const evidence of def.evidence) {
-		const ref = el("details");
-		ref.append(el("summary", evidence.source), el("strong", "Extracted evidence"), el("p", evidence.statement));
-		root.append(ref);
+	if (!compact) {
+		for (const evidence of def.evidence) {
+			const ref = el("details");
+			ref.append(el("summary", evidence.source), el("strong", "Extracted evidence"), el("p", evidence.statement));
+			root.append(ref);
+		}
 	}
 	function observationText() {
 		if ("detector" in state) return describe(state.detector.active);
@@ -716,7 +739,9 @@ export async function experiment(
 	function handoff(mode: "teach" | "practice") {
 		ctx.app.openDraft({ mode, text: [def.question, observationText(), readout.textContent].join("\n") });
 	}
-	root.append(row(button("Continue in Teach", () => handoff("teach")), button("Continue in Practice", () => handoff("practice"))));
+	if (!compact) {
+		root.append(row(button("Continue in Teach", () => handoff("teach")), button("Continue in Practice", () => handoff("practice"))));
+	}
 	if ("detector" in state) {
 		let hitCarry = 0;
 		timers.push(setInterval(() => {

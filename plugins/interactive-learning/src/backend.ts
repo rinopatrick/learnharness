@@ -3,8 +3,8 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
 import {
-	builtInCards, eligible, evidenceText, extract, extractSessionTexts, isBuiltIn,
-	rankEvidenceForQuestion, recent, recommendations, sameEvidence, sceneCoreMatch,
+	builtInCards, eligible, evidenceText, extract, extractSessionTexts, graphOverview, isBuiltIn,
+	matchContext, rankEvidenceForQuestion, recent, recommendations, sameEvidence, sceneCoreMatch,
 	scenes, search, topic, type Card, type Scene,
 } from "./catalog.ts";
 import { challengesForModule } from "./challenges.ts";
@@ -107,6 +107,17 @@ export function activate(ctx: PluginBackendContext) {
 			topics: trimmed ? [topic(input, "", cards, items, sessionTexts)] :
 				recommendations(ctx.learning.listSessions(), graph.propositions, cards, items, sessionTexts),
 		};
+	});
+	ctx.handle("matchContext", input => {
+		if (!fields(input, ["query"]) || typeof input.query !== "string") throw new Error("Invalid context query.");
+		const cards = catalog(), graph = ctx.learning.graph();
+		const { items, sessionTexts } = loadEvidence(graph);
+		return matchContext(input.query, cards, items, sessionTexts);
+	});
+	ctx.handle("graphOverview", () => {
+		const cards = catalog(), graph = ctx.learning.graph();
+		const { items, sessionTexts } = loadEvidence(graph);
+		return graphOverview(graph.propositions, cards, items, sessionTexts);
 	});
 	ctx.handle("open", id => {
 		const def = lookup(id);

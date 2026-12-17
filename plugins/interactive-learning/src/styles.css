@@ -112,6 +112,20 @@
 .il-challenge-test p, .il-challenge-result p { margin: 0; }
 .il-challenge-result.il-match { border-color: color-mix(in srgb, #16a34a 55%, var(--border)); }
 .il-challenge-result.il-surprise { border-color: color-mix(in srgb, #d97706 55%, var(--border)); }
+.il-bridge { padding: .85rem; gap: .8rem; width: 100%; }
+.il-bridge-head .il-row { justify-content: space-between; }
+.il-bridge-status { display: grid; gap: .45rem; }
+.il-bridge-switcher { display: grid; gap: .5rem; }
+.il-bridge-select {
+	width: 100%; border: 1px solid var(--border); border-radius: .6rem;
+	padding: .42rem .7rem; background: var(--card); color: var(--foreground); font-size: .84rem;
+}
+.il-root.il-compact { padding: 0; gap: .8rem; width: 100%; }
+.il-compact .il-layout { grid-template-columns: 1fr; gap: .85rem; }
+.il-compact .il-stage { height: clamp(14rem, 30vh, 20rem); }
+.il-compact .il-controls { padding: .95rem; gap: .95rem; }
+.il-graph-dialog { padding: 1.25rem; max-height: 76vh; overflow-y: auto; width: min(100%, 44rem); }
+.il-graph-dialog h2 { font-size: 1.45rem; }
 .il-explanation { max-width: 80ch; }
 @media (max-width: 900px) {
 	.il-layout { grid-template-columns: 1fr; }
