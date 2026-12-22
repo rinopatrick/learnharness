@@ -23,6 +23,7 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
+import { toPublicParserDraftView } from "./parser-worker.ts";
 import type {
 	AddNodeOutput,
 	StateMutationOutput,
@@ -30,6 +31,7 @@ import type {
 	StudioState,
 } from "./protocol.ts";
 import { createOlympiadStores, type LoadedOlympiadStores } from "./storage.ts";
+import { toPublicTaskView } from "./tasks.ts";
 
 function requireInputObject(
 	input: unknown,
@@ -113,7 +115,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	function buildState(): StudioState {
 		assertActive();
-		const { settings, syllabus, tasks, attempts, recoveryNotices } = stores.loadAll();
+		const { settings, syllabus, tasks, attempts, drafts, recoveryNotices } = stores.loadAll();
 		const graph = ctx.learning.graph();
 		const coverage = computeGraphCoverageByTrack(syllabus.value, graph);
 		return {
@@ -122,6 +124,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 			settings: settings.value,
 			syllabi: syllabus.value,
 			coverage,
+			tasks: tasks.value.map((task) => toPublicTaskView(task, attempts.value)),
+			attempts: attempts.value,
+			drafts: drafts.value.map((draft) => toPublicParserDraftView(draft)),
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -129,6 +134,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 			revisions: {
 				syllabus: syllabus.revision,
 				settings: settings.revision,
+				tasks: tasks.revision,
+				attempts: attempts.revision,
+				drafts: drafts.revision,
 			},
 			recoveryNotices,
 		};

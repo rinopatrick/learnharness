@@ -4,16 +4,22 @@ import path from "node:path";
 import {
 	defaultSettings,
 	isPlainObject,
-	isValidReservedAttemptList,
-	isValidReservedTaskList,
 	isValidSettings,
 	isValidSyllabiByTrack,
 	type OlympiadSettings,
-	type ReservedAttemptRecord,
-	type ReservedTaskRecord,
 	type SyllabiByTrack,
 } from "./domain.ts";
+import {
+	isValidStoredParserDraftList,
+	type StoredParserDraftRecord,
+} from "./parser-worker.ts";
 import { createSeedSyllabi } from "./seed-syllabus.ts";
+import {
+	isValidAttemptList,
+	isValidStoredTaskList,
+	type AttemptRecord,
+	type StoredTaskRecord,
+} from "./tasks.ts";
 
 export const STORE_VERSION = 1 as const;
 
@@ -73,16 +79,18 @@ export interface VersionedStore<T> {
 export interface LoadedOlympiadStores {
 	settings: VersionedEnvelope<OlympiadSettings>;
 	syllabus: VersionedEnvelope<SyllabiByTrack>;
-	tasks: VersionedEnvelope<ReservedTaskRecord[]>;
-	attempts: VersionedEnvelope<ReservedAttemptRecord[]>;
+	tasks: VersionedEnvelope<StoredTaskRecord[]>;
+	attempts: VersionedEnvelope<AttemptRecord[]>;
+	drafts: VersionedEnvelope<StoredParserDraftRecord[]>;
 	recoveryNotices: string[];
 }
 
 export interface OlympiadStores {
 	readonly syllabus: VersionedStore<SyllabiByTrack>;
 	readonly settings: VersionedStore<OlympiadSettings>;
-	readonly tasks: VersionedStore<ReservedTaskRecord[]>;
-	readonly attempts: VersionedStore<ReservedAttemptRecord[]>;
+	readonly tasks: VersionedStore<StoredTaskRecord[]>;
+	readonly attempts: VersionedStore<AttemptRecord[]>;
+	readonly drafts: VersionedStore<StoredParserDraftRecord[]>;
 	seedMissingStoresSafely(): void;
 	loadAll(): LoadedOlympiadStores;
 }
@@ -470,11 +478,17 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 	const storeOptions: VersionedStoreOptions = { onRecovery: recordRecovery };
 	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidSettings, storeOptions);
 	const syllabus = createVersionedStore<SyllabiByTrack>(dir, "syllabus", isValidSyllabiByTrack, storeOptions);
-	const tasks = createVersionedStore<ReservedTaskRecord[]>(dir, "tasks", isValidReservedTaskList, storeOptions);
-	const attempts = createVersionedStore<ReservedAttemptRecord[]>(
+	const tasks = createVersionedStore<StoredTaskRecord[]>(dir, "tasks", isValidStoredTaskList, storeOptions);
+	const attempts = createVersionedStore<AttemptRecord[]>(
 		dir,
 		"attempts",
-		isValidReservedAttemptList,
+		isValidAttemptList,
+		storeOptions,
+	);
+	const drafts = createVersionedStore<StoredParserDraftRecord[]>(
+		dir,
+		"drafts",
+		isValidStoredParserDraftList,
 		storeOptions,
 	);
 
@@ -485,18 +499,26 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		const existingSyllabus = syllabus.read();
 		const existingTasks = tasks.read();
 		const existingAttempts = attempts.read();
+		const existingDrafts = drafts.read();
 
 		const resolvedSettings = existingSettings ?? settings.write(0, defaultSettings());
 		const resolvedSyllabus =
 			existingSyllabus ?? syllabus.write(0, createSeedSyllabi(resolvedSettings.value.tierSoloMinutes));
 		const resolvedTasks = existingTasks ?? tasks.write(0, []);
 		const resolvedAttempts = existingAttempts ?? attempts.write(0, []);
+		// Keep drafts.json lazy on fresh boot so only the 4 base stores exist before any parser draft is saved.
+		const resolvedDrafts: VersionedEnvelope<StoredParserDraftRecord[]> = existingDrafts ?? {
+			version: STORE_VERSION,
+			revision: 0,
+			value: [],
+		};
 
 		return {
 			settings: resolvedSettings,
 			syllabus: resolvedSyllabus,
 			tasks: resolvedTasks,
 			attempts: resolvedAttempts,
+			drafts: resolvedDrafts,
 			recoveryNotices: [...sessionRecoveryNotices],
 		};
 	}
@@ -510,6 +532,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		settings,
 		tasks,
 		attempts,
+		drafts,
 		seedMissingStoresSafely,
 		loadAll,
 	};
