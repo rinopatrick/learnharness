@@ -11,18 +11,25 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
-import { lockIcon, uploadIcon } from "./icon.ts";
-import type { ReadTaskSpoilerOutput, StateMutationOutput, StudioState } from "./protocol.ts";
+import { lockIcon, playIcon, uploadIcon } from "./icon.ts";
+import type {
+	ReadTaskSpoilerOutput,
+	StartAttemptOutput,
+	StateMutationOutput,
+	StudioState,
+} from "./protocol.ts";
 import { openSpoilerUnlockDialog } from "./spoiler-dialog.ts";
 import {
 	TASK_PROVENANCES,
 	TASK_PROVENANCE_LABELS,
 	TASK_STATUSES,
 	TASK_STATUS_LABELS,
+	computeTimerSnapshot,
 	filterPublicTasks,
 	isTaskProvenance,
 	isTaskStatus,
 	isValidCspImageSrc,
+	type AttemptRecord,
 	type PublicTaskView,
 	type RevealedSpoilerPayload,
 	type TaskFilterCriteria,
@@ -32,6 +39,7 @@ import {
 import {
 	el,
 	errorMessage,
+	formatDurationMs,
 	lifetime,
 	mountButton,
 	mountMarkdownBlock,
@@ -46,6 +54,7 @@ export interface TaskBankViewDeps {
 	signal: AbortSignal;
 	onOpenImport: () => void;
 	onResumeDraft: (draftId: string) => void;
+	onOpenAttempt: (attemptId: string) => void;
 }
 
 export interface TaskBankController {
@@ -79,7 +88,7 @@ function provenancePillClass(provenance: TaskProvenance): string {
 }
 
 export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
-	const { ctx, getSnapshot, publish, signal, onOpenImport, onResumeDraft } = deps;
+	const { ctx, getSnapshot, publish, signal, onOpenImport, onResumeDraft, onOpenAttempt } = deps;
 
 	const root = el("div", "os-task-bank");
 	const draftsBanner = el("section", "os-pending-drafts");
@@ -179,6 +188,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		syllabus: number;
 		drafts: number;
 		tasksCount: number;
+		attemptsCount: number;
 		draftsCount: number;
 	} | null = null;
 	let draftsScope = lifetime(signal);
@@ -502,7 +512,125 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		}
 		header.append(attemptStats);
 
+		const taskAttempts = currentState.attempts
+			.filter((entry) => entry.taskId === task.id)
+			.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+		const activeAttempt = taskAttempts.find((entry) => entry.status === "in_progress");
+
+		const launchBox = el("div", "os-attempt-launch");
+		const launchError = el("p", "os-error");
+		if (activeAttempt) {
+			const modeText = activeAttempt.timer.strictTimed ? "Strict Timed" : "Flexible";
+			const timerText = activeAttempt.timer.state === "paused" ? "Paused" : "Running";
+			launchBox.append(
+				el("p", "os-attempt-launch-status", `In progress · ${modeText} · ${timerText}`),
+			);
+			const launchActions = el("div", "os-actions");
+			mountButton(
+				ctx.ui,
+				launchActions,
+				"Resume Solo Attempt",
+				() => {
+					onOpenAttempt(activeAttempt.id);
+				},
+				detailSignal,
+				{ variant: "default", icon: playIcon },
+			);
+			launchBox.append(launchActions);
+		} else {
+			const strictLabel = el("label", "os-checkbox-label");
+			const strictCheckbox = el("input");
+			strictCheckbox.type = "checkbox";
+			strictCheckbox.name = "strictTimed";
+			strictLabel.append(strictCheckbox, el("span", undefined, "Strict Timed (disables pause)"));
+
+			const provenanceText =
+				task.nextAttemptProvenance === "blind_solo"
+					? "Next attempt records as: blind solo"
+					: "Next attempt records as: re-attempt (after solution)";
+			const launchActions = el("div", "os-actions");
+			mountButton(
+				ctx.ui,
+				launchActions,
+				"Start Solo Attempt",
+				async () => {
+					const latest = getSnapshot();
+					if (!latest || detailSignal.aborted) return;
+					launchError.textContent = "";
+					launchError.removeAttribute("role");
+					try {
+						const res = await ctx.call<StartAttemptOutput>("start-attempt", {
+							taskId: task.id,
+							strictTimed: strictCheckbox.checked,
+							expectedRevision: latest.revisions.attempts,
+						});
+						if (signal.aborted) return;
+						publish(res.state);
+						onOpenAttempt(res.attempt.id);
+					} catch (cause) {
+						if (!detailSignal.aborted) {
+							launchError.textContent = errorMessage(cause);
+							launchError.setAttribute("role", "alert");
+						}
+					}
+				},
+				detailSignal,
+				{ variant: "default", icon: playIcon },
+			);
+			launchBox.append(strictLabel, el("p", "os-muted", provenanceText), launchError, launchActions);
+		}
+		header.append(launchBox);
+
 		detailPanel.append(header);
+
+		if (taskAttempts.length > 0) {
+			const historySection = el("section", "os-task-detail-section os-attempt-history-section");
+			historySection.append(el("h4", "os-section-heading", "Attempts"));
+			const historyList = el("div", "os-attempt-history-list");
+			const refNowMs = Date.parse(currentState.serverNow);
+			const effectiveNow = Number.isFinite(refNowMs) ? refNowMs : Date.now();
+			const formatOutcome = (att: AttemptRecord): string => {
+				if (att.status === "in_progress") {
+					return att.timer.state === "paused" ? "Paused" : "In progress";
+				}
+				if (att.outcome === "solved") return "Solved";
+				if (att.outcome === "partial") return "Partial";
+				return "Abandoned";
+			};
+			for (const att of taskAttempts) {
+				const row = el("div", "os-attempt-history-row");
+				row.dataset.osAttemptId = att.id;
+				const snap = computeTimerSnapshot(att.timer, effectiveNow);
+				const meta = el("div", "os-attempt-history-meta");
+				meta.append(
+					el(
+						"span",
+						"os-pill",
+						att.provenance === "blind_solo" ? "Blind solo" : "Re-attempt (after solution)",
+					),
+					el("span", "os-pill", att.timer.strictTimed ? "Strict Timed" : "Flexible"),
+					el("span", "os-pill", formatOutcome(att)),
+					el(
+						"span",
+						"os-muted os-timer-inline",
+						`Active ${formatDurationMs(snap.activeTimeMs)} · Wall ${formatDurationMs(snap.wallTimeMs)}`,
+					),
+				);
+				const rowActions = el("div", "os-actions");
+				mountButton(
+					ctx.ui,
+					rowActions,
+					"Open",
+					() => onOpenAttempt(att.id),
+					detailSignal,
+					{ variant: "outline" },
+				);
+				row.append(meta, rowActions);
+				historyList.append(row);
+			}
+			historySection.append(historyList);
+			detailPanel.append(historySection);
+		}
 
 		const statementSection = el("section", "os-task-detail-section");
 		statementSection.append(el("h4", "os-section-heading", "Statement"));
@@ -799,6 +927,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				lastRenderedRevs.syllabus === state.revisions.syllabus &&
 				lastRenderedRevs.drafts === state.revisions.drafts &&
 				lastRenderedRevs.tasksCount === state.tasks.length &&
+				lastRenderedRevs.attemptsCount === state.attempts.length &&
 				lastRenderedRevs.draftsCount === state.drafts.length;
 			currentState = state;
 			if (unchanged) return;
@@ -808,6 +937,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				syllabus: state.revisions.syllabus,
 				drafts: state.revisions.drafts,
 				tasksCount: state.tasks.length,
+				attemptsCount: state.attempts.length,
 				draftsCount: state.drafts.length,
 			};
 			render();

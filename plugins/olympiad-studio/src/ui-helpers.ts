@@ -460,6 +460,15 @@ export function formatGraphCoverageStatus(coverage: NodeGraphCoverage | undefine
 	return coverage.status === "covered" ? "Covered" : "Partial";
 }
 
+export function formatDurationMs(ms: number): string {
+	const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+	const totalSeconds = Math.floor(safeMs / 1000);
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+	return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
 export function rowKey(trackId: TrackId, nodeId: string): string {
 	return `${trackId}:${nodeId}`;
 }
