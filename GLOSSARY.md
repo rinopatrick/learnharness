@@ -59,6 +59,35 @@ Use each canonical term below consistently in issues, PRs, ADRs, refactors, and 
 
 ---
 
+## Olympiad Studio
+
+- **Olympiad Studio**
+  The fork Core **Plugin** for multi-track STEM olympiad search training across **Tracks**, with independent syllabus/attempt tracking and handoffs into **Teach** and **Practice**.
+  *Canonical:* [ADR 0013](docs/adr/0013-olympiad-studio.md)
+  *Avoid:* conflating with core **Practice** or calling an individual **Task** or **Attempt** by the plugin name.
+
+- **Track**
+  One competition discipline profile inside **Olympiad Studio** (`IMO`, `IPhO`, `IOI`, or `IAIO`) that defines its syllabus structure, workspace media, and rubric/verification profile.
+  *Canonical:* [ADR 0013](docs/adr/0013-olympiad-studio.md)
+  *Avoid:* "course", "subject", "category".
+
+- **Task**
+  A problem inside **Olympiad Studio** assigned to a **Track** and **Tier** (imported from external archives or textbooks, or a verified AI warm-up at `T1`–`T2`), carrying optional sub-parts, syllabus tags, and a spoiler-locked reference solution or marking scheme.
+  *Canonical:* [ADR 0013](docs/adr/0013-olympiad-studio.md)
+  *Avoid:* bare **Problem** (reserved for native **Practice**), "question", "source".
+
+- **Tier**
+  One of five progression rungs (`T1` Foundation/Warm-up through `T5` International Peak) used inside **Olympiad Studio** to calibrate **Task** difficulty, solo time budgets, and readiness transitions from **Teach** up to international olympiad level.
+  *Canonical:* [ADR 0013](docs/adr/0013-olympiad-studio.md)
+  *Avoid:* "level", "difficulty score", "rating".
+
+- **Attempt**
+  A single timed solving run on a **Task** inside **Olympiad Studio**, capturing the learner's solo work, staged hints used, rubric critique, and post-mortem.
+  *Canonical:* [ADR 0013](docs/adr/0013-olympiad-studio.md)
+  *Avoid:* **Session** (reserved for native `ChatRecord`), "run", "trial".
+
+---
+
 ## Pedagogy, Phases, and Assessment
 
 - **Probe**
