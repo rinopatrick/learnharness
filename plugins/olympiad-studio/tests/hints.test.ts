@@ -269,7 +269,6 @@ describe("hint ladder metadata and friction gate state machine", () => {
 			text: "How does a^3 + b^3 compare with ab(a + b) for positive a and b?",
 			groundingSource: "official_reference",
 			deliveredAt: T0,
-			triggeringObservations: [readyH1.triggeringObservations[0]!],
 			visionMode: "none",
 			model: COACH_MODEL,
 		});
@@ -634,6 +633,89 @@ describe("recordAttemptHint lifecycle, invariants, and completion status", () =>
 		});
 		assert.equal(completedExplicitHigher.hintsUsed, 3);
 		assert.equal(isValidAttemptRecord(completedExplicitHigher), true);
+	});
+
+	test("snapshots only preflight triggeringObservations in attempt order, leaving mid-flight observations unconsumed and rejecting deleted or duplicate IDs", () => {
+		const task = makeTask();
+		let attempt = createAttemptRecord(task, { id: "att-midflight", createdAt: T0 });
+		attempt = addAttemptObservation(task, attempt, {
+			id: "obs-pre-1",
+			kind: "observation",
+			text: "First preflight observation.",
+			createdAt: plusMinutes(1),
+		}).attempt;
+		attempt = addAttemptObservation(task, attempt, {
+			id: "obs-pre-2",
+			kind: "dead_end",
+			text: "Second preflight observation.",
+			createdAt: plusMinutes(2),
+		}).attempt;
+
+		const preflightGate = computeHintGateState(attempt);
+		assert.equal(preflightGate.status, "ready");
+		const preflightObs = preflightGate.triggeringObservations;
+
+		attempt = addAttemptObservation(task, attempt, {
+			id: "obs-midflight",
+			kind: "hypothesis",
+			text: "Added while H1 was in flight.",
+			createdAt: plusMinutes(3),
+		}).attempt;
+
+		assert.throws(
+			() =>
+				recordAttemptHint(task, attempt, {
+					id: "hint-dup-obs",
+					rung: "H1",
+					text: "Should reject duplicates.",
+					groundingSource: "official_reference",
+					deliveredAt: plusMinutes(4),
+					triggeringObservations: [preflightObs[0]!, preflightObs[0]!],
+					visionMode: "none",
+					model: COACH_MODEL,
+				}),
+			/Duplicate triggering observation ID/,
+		);
+
+		const h1 = recordAttemptHint(task, attempt, {
+			id: "hint-mid-1",
+			rung: "H1",
+			text: "Focus on the symmetry you noticed first.",
+			groundingSource: "official_reference",
+			deliveredAt: plusMinutes(4),
+			triggeringObservations: [preflightObs[1]!, preflightObs[0]!],
+			visionMode: "none",
+			model: COACH_MODEL,
+		});
+		assert.deepEqual(
+			h1.hint.triggeringObservations.map((o) => o.id),
+			["obs-pre-1", "obs-pre-2"],
+			"Matched preflight observations should be snapshotted in attempt order without consuming obs-midflight",
+		);
+
+		const gateAfterH1 = computeHintGateState(h1.attempt);
+		assert.equal(gateAfterH1.status, "ready");
+		assert.equal(gateAfterH1.nextRung, "H2");
+		assert.deepEqual(
+			gateAfterH1.triggeringObservations.map((o) => o.id),
+			["obs-midflight"],
+		);
+
+		const afterPreflightDeleted = removeAttemptObservation(attempt, "obs-pre-1", plusMinutes(4));
+		assert.throws(
+			() =>
+				recordAttemptHint(task, afterPreflightDeleted, {
+					id: "hint-deleted-pre",
+					rung: "H1",
+					text: "Should reject deleted preflight observation.",
+					groundingSource: "official_reference",
+					deliveredAt: plusMinutes(5),
+					triggeringObservations: preflightObs,
+					visionMode: "none",
+					model: COACH_MODEL,
+				}),
+			/not an unconsumed observation/,
+		);
 	});
 
 	test("validates hint records, hint lists, and attempt records strictly at the disk boundary", () => {

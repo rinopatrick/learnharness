@@ -48,6 +48,8 @@ export interface HintPanelController {
 
 const UNGROUNDED_PROVENANCE_TEXT =
 	"Ungrounded (AI-derived) task: requesting H1 runs and commits a confidential AI-derived pre-solve first. Hints in this stream are AI-derived and do not modify Spoiler Lock.";
+const PRIOR_PRESOLVE_PROVENANCE_TEXT =
+	"Earlier hints in this attempt were grounded in an AI-derived pre-solve before a reference solution was attached.";
 
 function findSubpartLabel(
 	subparts: readonly TaskSubpart[],
@@ -166,6 +168,8 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 	let latestAttempt = initialAttempt;
 	let latestTask = initialTask;
 	let inFlight = false;
+	let cancelRequested = false;
+	let backendRequestDispatched = false;
 	let lastErrorFromLock = false;
 
 	const exhaustedNotice = el(
@@ -250,9 +254,11 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 				}
 
 				inFlight = true;
+				cancelRequested = false;
+				backendRequestDispatched = false;
 				setHintError("");
 				const statusLine =
-					latestTask.provenance !== "official" && latestAttempt.hints.length === 0
+					latestTask.spoilerLock.state === "none" && latestAttempt.hints.length === 0
 						? "Running AI pre-solve and generating H1 hint..."
 						: `Generating ${gate.nextRung} hint...`;
 				setPendingUi(true, statusLine);
@@ -260,6 +266,10 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 				try {
 					await flushBeforeRequest();
 					if (signal.aborted) return;
+					if (cancelRequested) {
+						setHintError("Staged hint request was cancelled.");
+						return;
+					}
 
 					const latest = getSnapshot();
 					if (!latest) {
@@ -282,6 +292,7 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 					const selectedSubpartId =
 						subpartSelect && subpartSelect.value ? subpartSelect.value : undefined;
 
+					backendRequestDispatched = true;
 					const result = await ctx.call<RequestStagedHintOutput>("request-staged-hint", {
 						attemptId: freshAttempt.id,
 						rung: freshGate.nextRung,
@@ -294,10 +305,12 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 					publish(result.state);
 				} catch (cause) {
 					if (!signal.aborted) {
-						setHintError(errorMessage(cause));
+						setHintError(cancelRequested ? "Staged hint request was cancelled." : errorMessage(cause));
 					}
 				} finally {
 					inFlight = false;
+					cancelRequested = false;
+					backendRequestDispatched = false;
 					if (!signal.aborted) {
 						setPendingUi(false);
 						syncControls(latestAttempt);
@@ -333,8 +346,12 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 			"Cancel hint",
 			async () => {
 				if (!inFlight || signal.aborted) return;
+				cancelRequested = true;
 				if (pendingTextEl) {
 					pendingTextEl.textContent = "Cancelling hint request...";
+				}
+				if (!backendRequestDispatched) {
+					return;
 				}
 				try {
 					await ctx.call<CancelStagedHintOutput>("cancel-staged-hint", {
@@ -560,10 +577,20 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 		}
 		countPill.dataset.osHintsCount = String(attempt.hints.length);
 
-		const showProvenance =
-			task.provenance !== "official" ||
-			attempt.hints.some((hint) => hint.groundingSource === "ai_presolve");
-		provenanceBanner.hidden = !showProvenance;
+		const needsPresolve = task.spoilerLock.state === "none";
+		if (needsPresolve) {
+			if (provenanceBanner.textContent !== UNGROUNDED_PROVENANCE_TEXT) {
+				provenanceBanner.textContent = UNGROUNDED_PROVENANCE_TEXT;
+			}
+			provenanceBanner.hidden = false;
+		} else if (attempt.hints.some((hint) => hint.groundingSource === "ai_presolve")) {
+			if (provenanceBanner.textContent !== PRIOR_PRESOLVE_PROVENANCE_TEXT) {
+				provenanceBanner.textContent = PRIOR_PRESOLVE_PROVENANCE_TEXT;
+			}
+			provenanceBanner.hidden = false;
+		} else {
+			provenanceBanner.hidden = true;
+		}
 
 		syncControls(attempt);
 		renderHintsList(attempt, task);

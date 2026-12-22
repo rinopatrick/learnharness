@@ -17,6 +17,7 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import type { TrackId } from "./domain.ts";
+import { HINT_LADDER } from "./hints.ts";
 import { mountHintPanel } from "./hint-panel-view.ts";
 import { checkIcon, pauseIcon, penIcon, playIcon, uploadIcon } from "./icon.ts";
 import { ALLOWED_DIAGRAM_MIME_TYPES, isValidCspImageSrc } from "./media.ts";
@@ -1802,12 +1803,19 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			latestTask = task;
 			titleEl.textContent = task.title;
 			renderBadges(attempt, task);
-			const nextSoloBanner =
-				attempt.hints.length === 0
-					? "Solo mode — AI coach remains silent until you explicitly request a hint or submit for critique."
-					: `Hinting active (${attempt.hints.length}/4 staged hints used) — log a new observation or dead end before unlocking the next rung.`;
-			if (soloBanner.textContent !== nextSoloBanner) {
-				soloBanner.textContent = nextSoloBanner;
+			if (attempt.status !== "in_progress") {
+				soloBanner.hidden = true;
+			} else {
+				soloBanner.hidden = false;
+				const nextSoloBanner =
+					attempt.hints.length === 0
+						? "Solo mode — AI coach remains silent until you explicitly request a hint or submit for critique."
+						: attempt.hints.length >= HINT_LADDER.length
+							? "All 4 staged hints (H1-H4) have been dispensed for this attempt."
+							: `Hinting active (${attempt.hints.length}/4 staged hints used) — log a new observation or dead end before unlocking the next rung.`;
+				if (soloBanner.textContent !== nextSoloBanner) {
+					soloBanner.textContent = nextSoloBanner;
+				}
 			}
 			syncTimerModeControls(attempt);
 			updateCompletedSummary(attempt);

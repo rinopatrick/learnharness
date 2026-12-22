@@ -22,10 +22,10 @@ const ANTIGRAVITY_PROVIDER = "antigravity";
 
 const VISION_TRANSCRIBER_PROMPT = [
 	"You are a precise mathematical, scientific, and algorithmic visual transcriber for Olympiad Studio.",
-	"Inspect every supplied problem diagram, handwritten proof photo, or learner sketch carefully.",
+	"Inspect every supplied Task diagram, handwritten proof photo, or learner sketch carefully.",
 	"Transcribe all visible equations, symbolic notation, geometric labels, axes, units, tables, diagrams, crossed-out work, and visual structure accurately in Markdown and LaTeX.",
 	"Identify each item by its provided ID. Note any illegible regions explicitly rather than guessing.",
-	"Do NOT solve the olympiad problem or give hints; provide only faithful visual transcription and structural observations.",
+	"Do NOT solve the olympiad Task or give hints; provide only faithful visual transcription and structural observations.",
 ].join("\n");
 
 export interface VisualItem {
@@ -246,7 +246,9 @@ export function resolveVisionRoutingPlan(
 	const hasDistinctVisionOverride = Boolean(
 		visionOverride &&
 			(visionOverride.provider !== coachModel.spec.provider ||
-				visionOverride.id !== coachModel.spec.id),
+				visionOverride.id !== coachModel.spec.id ||
+				(visionOverride.thinkingLevel !== undefined &&
+					visionOverride.thinkingLevel !== coachModel.spec.thinkingLevel)),
 	);
 
 	if (coachModel.entry.input.includes("image") && !hasDistinctVisionOverride) {

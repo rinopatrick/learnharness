@@ -219,6 +219,9 @@ describe("collectVisualItems and resolveVisionRoutingPlan", () => {
 			attachmentIds: ["sketch-1"],
 		});
 		assert.deepEqual(filteredBoth.map((i) => i.id), ["diag-1", "sketch-1"]);
+
+		assert.deepEqual(collectVisualItems(task, attempt, { attachmentIds: [] }), []);
+		assert.deepEqual(collectVisualItems(task, attempt, { diagramIds: [] }), []);
 	});
 
 	test("resolves routing across none, native_tool_images, vision_slot_summary, Antigravity fallback, and missing vision slot/key", () => {
@@ -244,6 +247,38 @@ describe("collectVisualItems and resolveVisionRoutingPlan", () => {
 			resolveVisionRoutingPlan(multimodalCoach, sameOverrideSettings, catalog, true).mode,
 			"native_tool_images",
 		);
+
+		const sameModelSameThinkingSettings: Pick<OlympiadSettings, "modelOverrides"> = {
+			modelOverrides: {
+				...defaultModelOverrides(),
+				vision: { provider: "anthropic", id: "claude-opus-4-6", thinkingLevel: "high" },
+			},
+		};
+		assert.equal(
+			resolveVisionRoutingPlan(multimodalCoach, sameModelSameThinkingSettings, catalog, true).mode,
+			"native_tool_images",
+		);
+
+		const sameModelDistinctThinkingSettings: Pick<OlympiadSettings, "modelOverrides"> = {
+			modelOverrides: {
+				...defaultModelOverrides(),
+				vision: { provider: "anthropic", id: "claude-opus-4-6", thinkingLevel: "low" },
+			},
+		};
+		const distinctThinkingPlan = resolveVisionRoutingPlan(
+			multimodalCoach,
+			sameModelDistinctThinkingSettings,
+			catalog,
+			true,
+		);
+		assert.equal(distinctThinkingPlan.mode, "vision_slot_summary");
+		if (distinctThinkingPlan.mode === "vision_slot_summary") {
+			assert.deepEqual(distinctThinkingPlan.visionModel.spec, {
+				provider: "anthropic",
+				id: "claude-opus-4-6",
+				thinkingLevel: "low",
+			});
+		}
 
 		const distinctVisionSettings: Pick<OlympiadSettings, "modelOverrides"> = {
 			modelOverrides: {
@@ -482,6 +517,8 @@ describe("createVisionBridge().inspectVisuals", () => {
 		assert.equal(sentReq.purpose, "user");
 		assert.deepEqual(sentReq.options, { maxRetries: 0 });
 		assert.ok(sentReq.context.systemPrompt && sentReq.context.systemPrompt.length > 20);
+		assert.match(sentReq.context.systemPrompt, /\bTask\b/);
+		assert.doesNotMatch(sentReq.context.systemPrompt, /\bproblem\b/i);
 		const userMsg = sentReq.context.messages[0];
 		assert.equal(userMsg?.role, "user");
 		assert.ok(Array.isArray(userMsg.content));

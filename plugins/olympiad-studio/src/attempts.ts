@@ -1252,6 +1252,7 @@ export function recordAttemptHint(
 	}
 
 	const freshIds = new Set(gate.triggeringObservations.map((obs) => obs.id));
+	let selectedObservations: readonly AttemptObservation[];
 	if (input.triggeringObservations !== undefined) {
 		if (!Array.isArray(input.triggeringObservations) || input.triggeringObservations.length === 0) {
 			throw new Error("triggeringObservations must be a non-empty array.");
@@ -1268,19 +1269,20 @@ export function recordAttemptHint(
 			}
 			seenInputObsIds.add(rawObs.id);
 		}
+		// Snapshot only the preflight-matched observations so mid-flight additions remain unconsumed for the next rung.
+		selectedObservations = gate.triggeringObservations.filter((obs) => seenInputObsIds.has(obs.id));
+	} else {
+		selectedObservations = gate.triggeringObservations;
 	}
 
-	// Snapshot every currently unconsumed observation so pre-stuffed observations before H1 cannot leak into H2+.
-	const triggeringObservations: AttemptObservationSnapshot[] = gate.triggeringObservations.map(
-		(obs) => ({
-			id: obs.id,
-			kind: obs.kind,
-			text: obs.text,
-			...(obs.subpartId !== undefined ? { subpartId: obs.subpartId } : {}),
-			createdAt: obs.createdAt,
-			activeTimeMsAtLog: obs.activeTimeMsAtLog,
-		}),
-	);
+	const triggeringObservations: AttemptObservationSnapshot[] = selectedObservations.map((obs) => ({
+		id: obs.id,
+		kind: obs.kind,
+		text: obs.text,
+		...(obs.subpartId !== undefined ? { subpartId: obs.subpartId } : {}),
+		createdAt: obs.createdAt,
+		activeTimeMsAtLog: obs.activeTimeMsAtLog,
+	}));
 
 	if (!isHintVisionMode(input.visionMode)) {
 		throw new Error(

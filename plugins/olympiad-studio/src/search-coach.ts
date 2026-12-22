@@ -47,7 +47,10 @@ export const DEFAULT_COACH_TIMEOUT_MS = 120_000;
 
 const MAX_PRESOLVE_WRITE_ATTEMPTS = 4;
 const MAX_AGENT_IDENTIFIER_LENGTH = 128;
+const MAX_VISION_FOCUS_PROMPT_LENGTH = 1000;
 const DEFAULT_PRESOLVE_CAVEAT = "AI-derived pre-solve without an official marking scheme.";
+const PRESOLVE_MISSED_DIAGRAMS_CAVEAT =
+	"Pre-solver did not inspect inline task diagrams; pre-solve relies on text and captions only.";
 
 export const SEARCH_COACH_INSTRUCTIONS = [
 	"You are Olympiad Studio's dedicated Search Training Coach.",
@@ -59,7 +62,7 @@ export const SEARCH_COACH_INSTRUCTIONS = [
 	"- Never ask the learner to unlock Spoiler Lock, never quote or reveal the confidential reference solution, marking scheme, or pre-solve verbatim, and never mention internal tool or vault names.",
 	"",
 	"## Strict Anti-Spoiler Ladder (H1-H4)",
-	"- H1 (Observational question): Ask ONE focused observational question or highlight ONE structural feature from the problem or the learner's notes. Do NOT name a strategy, invariant, lemma, or outline.",
+	"- H1 (Observational question): Ask ONE focused observational question or highlight ONE structural feature from the Task or the learner's notes. Do NOT name a strategy, invariant, lemma, or outline.",
 	"- H2 (General strategy / pattern): Suggest a general method family, invariant, symmetry, or representation shift aligned with the learner's exploration. Do NOT state the decisive lemma, construction, or step-by-step derivation.",
 	"- H3 (Key lemma / crux idea): State the pivotal intermediate lemma, construction, or crux idea clearly while leaving its proof, calculations, and downstream execution to the learner.",
 	"- H4 (Main step outline): Provide an ordered high-level milestone outline connecting the main steps without line-by-line execution and NEVER dumping the complete official solution or verbatim proof.",
@@ -191,6 +194,8 @@ interface ActiveCoachRun {
 	readonly triggeringObservationIds: ReadonlySet<string>;
 	readonly visionPlan: VisionRoutingPlan;
 	readonly signal: AbortSignal;
+	groundingToolCalled: boolean;
+	learnerWorkToolCalled: boolean;
 	visualToolCalled: boolean;
 	visionMode: HintVisionMode;
 	readonly inspectedIds: Set<string>;
@@ -201,6 +206,7 @@ interface ActivePresolveRun {
 	readonly task: StoredTaskRecord;
 	readonly visionPlan: VisionRoutingPlan;
 	readonly signal: AbortSignal;
+	taskToolCalled: boolean;
 	visualToolCalled: boolean;
 	readonly warnings: string[];
 }
@@ -226,6 +232,23 @@ function createAbortError(reason?: unknown): Error {
 function combineSignals(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
 	if (!secondary) return primary;
 	return AbortSignal.any([primary, secondary]);
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	void promise.catch(() => {});
+	if (signal.aborted) {
+		throw createAbortError(signal.reason);
+	}
+	let onAbort!: () => void;
+	const aborted = new Promise<never>((_resolve, reject) => {
+		onAbort = () => reject(createAbortError(signal.reason));
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([promise, aborted]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
 }
 
 function toHintModelMeta(spec: PluginModelSpec): AttemptHintModelMeta {
@@ -272,21 +295,14 @@ export function buildModelKeyedAgentId(prefix: string, model: PluginModelSpec): 
 	return `${prefix}_${digest}`;
 }
 
-function extractMessageText(message: PluginAgentSnapshot["messages"][number]): string {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") {
-		return content.trim();
-	}
-	if (!Array.isArray(content)) return "";
+function extractMessageText(
+	message: Extract<PluginAgentSnapshot["messages"][number], { role: "assistant" }>,
+): string {
+	if (!Array.isArray(message.content)) return "";
 	const chunks: string[] = [];
-	for (const block of content) {
-		if (
-			block &&
-			typeof block === "object" &&
-			(block as { type?: unknown }).type === "text" &&
-			typeof (block as { text?: unknown }).text === "string"
-		) {
-			const trimmed = (block as { text: string }).text.trim();
+	for (const block of message.content) {
+		if (block.type === "text") {
+			const trimmed = block.text.trim();
 			if (trimmed.length > 0) {
 				chunks.push(trimmed);
 			}
@@ -299,16 +315,21 @@ function extractFinalAssistantTextAfter(
 	messages: readonly PluginAgentSnapshot["messages"][number][],
 	sentPromptIndex: number,
 ): string {
-	for (let i = messages.length - 1; i > sentPromptIndex; i--) {
-		const msg = messages[i];
-		if (!msg || msg.role !== "assistant") continue;
-		const stopReason = (msg as { stopReason?: unknown }).stopReason;
-		if (stopReason === "error" || stopReason === "aborted") {
-			return "";
-		}
-		return extractMessageText(msg);
+	if (messages.length <= sentPromptIndex + 1) {
+		return "";
 	}
-	return "";
+	const last = messages[messages.length - 1];
+	if (!last || last.role !== "assistant") {
+		return "";
+	}
+	if (
+		last.stopReason === "error" ||
+		last.stopReason === "aborted" ||
+		last.stopReason === "toolUse"
+	) {
+		return "";
+	}
+	return extractMessageText(last);
 }
 
 export function parsePresolverOutput(rawText: string): {
@@ -631,6 +652,7 @@ export function createSearchCoachService(
 					if (!run) {
 						throw new Error(`Unauthorized or inactive attemptId "${rawParams.attemptId}".`);
 					}
+					run.groundingToolCalled = true;
 					const { task } = run;
 					const grounding =
 						run.groundingSource === "official_reference"
@@ -686,6 +708,7 @@ export function createSearchCoachService(
 					if (!run) {
 						throw new Error(`Unauthorized or inactive attemptId "${rawParams.attemptId}".`);
 					}
+					run.learnerWorkToolCalled = true;
 					const { attempt } = run;
 					const payload = {
 						attemptId: attempt.id,
@@ -746,7 +769,7 @@ export function createSearchCoachService(
 					const diagramIds = sanitizeOptionalIdList(rawParams.diagramIds, "diagramIds");
 					const focusPrompt =
 						typeof rawParams.focusPrompt === "string" && rawParams.focusPrompt.trim().length > 0
-							? rawParams.focusPrompt.trim()
+							? rawParams.focusPrompt.trim().slice(0, MAX_VISION_FOCUS_PROMPT_LENGTH)
 							: buildStableVisionFocusPrompt(run.subpartId);
 
 					const filter =
@@ -765,9 +788,13 @@ export function createSearchCoachService(
 						signal: combineSignals(run.signal, toolSignal),
 					});
 
-					run.visualToolCalled = true;
-					if (result.mode !== "none" || run.visionMode === "none") {
+					if (result.inspectedIds.length > 0) {
+						run.visualToolCalled = true;
+					}
+					if (result.mode === "native_tool_images" || result.mode === "vision_slot_summary") {
 						run.visionMode = result.mode;
+					} else if (result.mode === "unavailable_fallback" && run.inspectedIds.size === 0) {
+						run.visionMode = "unavailable_fallback";
 					}
 					for (const id of result.inspectedIds) {
 						if (run.inspectedIds.size < MAX_HINT_INSPECTED_ATTACHMENTS) {
@@ -805,6 +832,7 @@ export function createSearchCoachService(
 					if (!run) {
 						throw new Error(`Unauthorized or inactive taskId "${rawParams.taskId}".`);
 					}
+					run.taskToolCalled = true;
 					const { task } = run;
 					const payload = {
 						id: task.id,
@@ -843,7 +871,7 @@ export function createSearchCoachService(
 					const diagramIds = sanitizeOptionalIdList(rawParams.diagramIds, "diagramIds");
 					const focusPrompt =
 						typeof rawParams.focusPrompt === "string" && rawParams.focusPrompt.trim().length > 0
-							? rawParams.focusPrompt.trim()
+							? rawParams.focusPrompt.trim().slice(0, MAX_VISION_FOCUS_PROMPT_LENGTH)
 							: buildStableVisionFocusPrompt();
 					const items = collectVisualItems(
 						run.task,
@@ -857,7 +885,9 @@ export function createSearchCoachService(
 						inference: ctx.inference,
 						signal: combineSignals(run.signal, toolSignal),
 					});
-					run.visualToolCalled = true;
+					if (result.inspectedIds.length > 0) {
+						run.visualToolCalled = true;
+					}
 					addBoundedWarning(run.warnings, result.warning);
 					return {
 						content: result.toolContent,
@@ -937,6 +967,7 @@ export function createSearchCoachService(
 			task,
 			visionPlan: presolveVisionPlan,
 			signal: runSignal,
+			taskToolCalled: false,
 			visualToolCalled: false,
 			warnings: [],
 		};
@@ -988,26 +1019,53 @@ export function createSearchCoachService(
 			const presolveRequestId = `presolve_${randomUUID().replace(/-/g, "")}`;
 			let turn = await sendAndAwaitTurn(agents, session.id, prompt, presolveRequestId, runSignal);
 
-			if (
-				inlineDiagramIds.length > 0 &&
-				presolveVisionPlan.mode === "native_tool_images" &&
-				!presolveRun.visualToolCalled
-			) {
+			const needsDiagramInspection =
+				inlineDiagramIds.length > 0 && presolveVisionPlan.mode === "native_tool_images";
+			const missingPresolveTools: string[] = [];
+			if (!presolveRun.taskToolCalled) {
+				missingPresolveTools.push(`- Call \`read_task_for_presolve\` with {"taskId": "${task.id}"}`);
+			}
+			if (needsDiagramInspection && !presolveRun.visualToolCalled) {
+				missingPresolveTools.push(
+					`- Call \`inspect_task_diagrams\` with {"taskId": "${task.id}"} to inspect inline diagrams (${inlineDiagramIds.join(", ")})`,
+				);
+			}
+			if (missingPresolveTools.length > 0) {
 				const correctivePrompt = [
-					`You did not inspect the inline task diagrams (${inlineDiagramIds.join(", ")}) yet.`,
-					`Call \`inspect_task_diagrams\` with {"taskId": "${task.id}"} now, then provide the complete pre-solve with Confidence and Caveats.`,
+					"You did not complete all required tool calls before finalizing the pre-solve.",
+					"Call every missing tool now:",
+					...missingPresolveTools,
+					"Then provide the complete pre-solve with Confidence and Caveats.",
 				].join("\n");
 				turn = await sendAndAwaitTurn(
 					agents,
 					session.id,
 					correctivePrompt,
-					buildFollowUpRequestId(presolveRequestId, "_vis"),
+					buildFollowUpRequestId(presolveRequestId, "_check"),
 					runSignal,
+				);
+			}
+
+			if (!presolveRun.taskToolCalled) {
+				throw new Error(
+					"Pre-solver completed without calling read_task_for_presolve; refusing to commit an ungrounded pre-solve.",
 				);
 			}
 
 			assertActive();
 			const parsed = parsePresolverOutput(turn.text);
+			const caveats = [...parsed.caveats];
+			if (needsDiagramInspection && !presolveRun.visualToolCalled) {
+				addBoundedWarning(presolveRun.warnings, PRESOLVE_MISSED_DIAGRAMS_CAVEAT);
+				if (!caveats.includes(PRESOLVE_MISSED_DIAGRAMS_CAVEAT)) {
+					if (caveats.length < MAX_PRESOLVE_CAVEATS) {
+						caveats.push(PRESOLVE_MISSED_DIAGRAMS_CAVEAT);
+					} else {
+						caveats[caveats.length - 1] = PRESOLVE_MISSED_DIAGRAMS_CAVEAT;
+					}
+				}
+			}
+
 			const timestamp = nowIso();
 			const record: StoredPresolveRecord = {
 				id: `presolve_${randomUUID()}`,
@@ -1015,15 +1073,20 @@ export function createSearchCoachService(
 				contentHash: computeTaskPresolveContentHash(task),
 				solutionMarkdown: parsed.solutionMarkdown,
 				confidence: parsed.confidence,
-				caveats: parsed.caveats,
+				caveats,
 				model: toHintModelMeta(coachModel.spec),
 				createdAt: timestamp,
 				updatedAt: timestamp,
 			};
+			if (runSignal.aborted) {
+				throw createAbortError(runSignal.reason);
+			}
 			persistPresolveRecord(record);
 			return { record, warnings: presolveRun.warnings };
 		} finally {
-			activePresolveRuns.delete(task.id);
+			if (activePresolveRuns.get(task.id) === presolveRun) {
+				activePresolveRuns.delete(task.id);
+			}
 			if (control.activeSessionId === session.id) {
 				control.activeSessionId = undefined;
 			}
@@ -1058,7 +1121,7 @@ export function createSearchCoachService(
 		]);
 
 		try {
-			const catalog = await ctx.inference.catalog();
+			const catalog = await raceWithAbort(ctx.inference.catalog(), runSignal);
 			assertActive();
 			if (runSignal.aborted) {
 				throw createAbortError(runSignal.reason);
@@ -1120,6 +1183,8 @@ export function createSearchCoachService(
 				triggeringObservationIds: new Set(triggeringObservations.map((obs) => obs.id)),
 				visionPlan,
 				signal: runSignal,
+				groundingToolCalled: false,
+				learnerWorkToolCalled: false,
 				visualToolCalled: false,
 				visionMode: "none",
 				inspectedIds: new Set<string>(),
@@ -1164,8 +1229,6 @@ export function createSearchCoachService(
 				coachRun.visionMode = "unavailable_fallback";
 				addBoundedWarning(coachRun.warnings, vis.warning);
 				proactiveVisualSummary = vis.summaryText;
-			} else {
-				coachRun.visionMode = "native_tool_images";
 			}
 
 			const coachDefId = buildModelKeyedAgentId(SEARCH_COACH_AGENT_PREFIX, coachModel.spec);
@@ -1177,15 +1240,23 @@ export function createSearchCoachService(
 				maxTurns: SEARCH_COACH_MAX_TURNS,
 			});
 
+			const lastDeliveredHint = attempt.hints[attempt.hints.length - 1];
+			const groundingMatchesSession =
+				!lastDeliveredHint ||
+				(lastDeliveredHint.groundingSource === groundingSource &&
+					(lastDeliveredHint.presolveId ?? undefined) === presolve?.id);
+			const followUpRequestId = buildFollowUpRequestId(requestId, "_check");
+
 			let sessionId: string | undefined;
-			if (attempt.coachSessionId) {
+			if (attempt.coachSessionId && groundingMatchesSession) {
 				try {
 					const existingSession = agents.get(attempt.coachSessionId);
 					if (
 						existingSession.definitionId === coachDefId &&
 						existingSession.status === "idle" &&
 						existingSession.pending.length === 0 &&
-						!existingSession.acceptedInputs.includes(requestId)
+						!existingSession.acceptedInputs.includes(requestId) &&
+						!existingSession.acceptedInputs.includes(followUpRequestId)
 					) {
 						sessionId = existingSession.id;
 					}
@@ -1214,30 +1285,56 @@ export function createSearchCoachService(
 
 				let turn = await sendAndAwaitTurn(agents, sessionId, hintPrompt, requestId, runSignal);
 
-				if (
-					hasInlineImages &&
-					visionPlan.mode === "native_tool_images" &&
-					!coachRun.visualToolCalled
-				) {
+				const needsNativeVisualInspection =
+					hasInlineImages && visionPlan.mode === "native_tool_images";
+				const missingCoachTools: string[] = [];
+				if (!coachRun.groundingToolCalled) {
+					missingCoachTools.push(`- Call \`read_task_grounding\` with {"attemptId": "${attempt.id}"}`);
+				}
+				if (!coachRun.learnerWorkToolCalled) {
+					missingCoachTools.push(`- Call \`read_learner_work\` with {"attemptId": "${attempt.id}"}`);
+				}
+				if (needsNativeVisualInspection && !coachRun.visualToolCalled) {
+					missingCoachTools.push(
+						`- Call \`inspect_visual_attachments\` with {"attemptId": "${attempt.id}"} to inspect the attached inline visuals (${inlineVisualIds.join(", ")})`,
+					);
+				}
+
+				if (missingCoachTools.length > 0) {
 					const correctivePrompt = [
-						`You have not called \`inspect_visual_attachments\` yet for the attached inline visuals (${inlineVisualIds.join(", ")}).`,
-						`Call \`inspect_visual_attachments\` with {"attemptId": "${attempt.id}"} first to inspect the diagrams/handwritten work, then deliver your strictly scoped ${rung} hint.`,
+						`You did not complete all required tool calls before delivering the ${rung} hint.`,
+						"Call every missing tool now:",
+						...missingCoachTools,
+						`Then deliver your strictly scoped ${rung} hint.`,
 					].join("\n");
 					turn = await sendAndAwaitTurn(
 						agents,
 						sessionId,
 						correctivePrompt,
-						buildFollowUpRequestId(requestId, "_vis"),
+						followUpRequestId,
 						runSignal,
 					);
+				}
 
-					if (!coachRun.visualToolCalled) {
-						coachRun.visionMode = "unavailable_fallback";
-						addBoundedWarning(
-							coachRun.warnings,
-							"Coach did not inspect inline visual attachments; hint relies on text and captions only.",
-						);
-					}
+				const stillMissingMandatory: string[] = [];
+				if (!coachRun.groundingToolCalled) {
+					stillMissingMandatory.push("read_task_grounding");
+				}
+				if (!coachRun.learnerWorkToolCalled) {
+					stillMissingMandatory.push("read_learner_work");
+				}
+				if (stillMissingMandatory.length > 0) {
+					throw new Error(
+						`Search coach completed without calling required tool(s): ${stillMissingMandatory.join(", ")}; refusing to commit an ungrounded hint.`,
+					);
+				}
+
+				if (needsNativeVisualInspection && !coachRun.visualToolCalled) {
+					coachRun.visionMode = "unavailable_fallback";
+					addBoundedWarning(
+						coachRun.warnings,
+						"Coach did not inspect inline visual attachments; hint relies on text and captions only.",
+					);
 				}
 
 				let finalText = turn.text.trim();
@@ -1263,7 +1360,9 @@ export function createSearchCoachService(
 					coachSessionId: sessionId,
 				};
 			} finally {
-				activeCoachRuns.delete(attempt.id);
+				if (activeCoachRuns.get(attempt.id) === coachRun) {
+					activeCoachRuns.delete(attempt.id);
+				}
 				if (control.activeSessionId === sessionId) {
 					control.activeSessionId = undefined;
 				}

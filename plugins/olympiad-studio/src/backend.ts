@@ -161,6 +161,7 @@ const SPOILER_UNLOCK_WARNING =
 const PARSER_MAX_TURNS = 4;
 const PARSER_TIMEOUT_MS = 120_000;
 const MAX_DRAFT_MUTATION_ATTEMPTS = 4;
+const MAX_PRESOLVE_WRITE_ATTEMPTS = 4;
 const MAX_HINT_COMMIT_ATTEMPTS = 4;
 const MAX_FILTER_QUERY_LENGTH = 500;
 const MAX_REQUEST_ID_LENGTH = 120;
@@ -460,7 +461,7 @@ export function activate(
 	});
 
 	function cleanupPresolveForTaskIfPresent(taskId: string): void {
-		for (let attempt = 0; attempt < MAX_DRAFT_MUTATION_ATTEMPTS; attempt++) {
+		for (let attempt = 0; attempt < MAX_PRESOLVE_WRITE_ATTEMPTS; attempt++) {
 			const envelope = stores.presolves.read();
 			if (!envelope || !envelope.value.some((record) => record.taskId === taskId)) {
 				return;
@@ -469,7 +470,7 @@ export function activate(
 				stores.presolves.write(envelope.revision, removePresolveForTask(envelope.value, taskId));
 				return;
 			} catch (error) {
-				if (error instanceof VersionConflictError && attempt < MAX_DRAFT_MUTATION_ATTEMPTS - 1) {
+				if (error instanceof VersionConflictError && attempt < MAX_PRESOLVE_WRITE_ATTEMPTS - 1) {
 					continue;
 				}
 				throw error;
@@ -1971,9 +1972,9 @@ export function activate(
 						`Conflicting hint requestId "${requestId}": already delivered rung "${existingByRequest.rung}", not "${requestedRung}".`,
 					);
 				}
-				if (subpartId !== undefined && existingByRequest.subpartId !== subpartId) {
+				if ((existingByRequest.subpartId ?? undefined) !== subpartId) {
 					throw new Error(
-						`Conflicting hint requestId "${requestId}": already delivered for subpart "${existingByRequest.subpartId ?? "(none)"}".`,
+						`Conflicting hint requestId "${requestId}": already delivered for subpart "${existingByRequest.subpartId ?? "(none)"}", not "${subpartId ?? "(none)"}".`,
 					);
 				}
 				const replayNowMs = nowMs();
@@ -2024,6 +2025,7 @@ export function activate(
 
 			const targetRung = gate.nextRung;
 			const preflightHintsLength = attempt.hints.length;
+			const preflightTriggeringObservations = gate.triggeringObservations;
 			inFlightHints.add(attemptId);
 
 			try {
@@ -2032,7 +2034,7 @@ export function activate(
 					attempt,
 					settings: current.settings.value,
 					rung: targetRung,
-					triggeringObservations: gate.triggeringObservations,
+					triggeringObservations: preflightTriggeringObservations,
 					requestId,
 					...(subpartId !== undefined ? { subpartId } : {}),
 				});
@@ -2084,6 +2086,7 @@ export function activate(
 						...(coachResult.presolveId !== undefined ? { presolveId: coachResult.presolveId } : {}),
 						...(subpartId !== undefined ? { subpartId } : {}),
 						deliveredAt: commitNowIso,
+						triggeringObservations: preflightTriggeringObservations,
 						visionMode: coachResult.visionMode,
 						inspectedAttachmentIds: coachResult.inspectedAttachmentIds,
 						...(coachResult.warnings.length > 0 ? { warnings: coachResult.warnings } : {}),
@@ -2173,18 +2176,21 @@ export function activate(
 			const notes = record.notes;
 			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
 
-			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: completedAt }) => {
-				const completed = completeAttemptRecord(task, attempt, {
-					outcome,
-					...(hintsUsed !== undefined ? { hintsUsed } : {}),
-					...(scratchpad !== undefined ? { scratchpad } : {}),
-					...(notes !== undefined ? { notes } : {}),
-					...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
-					completedAt,
-				});
-				searchCoach.cancelAttemptHint(attemptId);
-				return completed;
-			});
+			const result = mutateAttempt(
+				attemptId,
+				expectedRevision,
+				({ attempt, task, nowIso: completedAt }) =>
+					completeAttemptRecord(task, attempt, {
+						outcome,
+						...(hintsUsed !== undefined ? { hintsUsed } : {}),
+						...(scratchpad !== undefined ? { scratchpad } : {}),
+						...(notes !== undefined ? { notes } : {}),
+						...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
+						completedAt,
+					}),
+			);
+			searchCoach.cancelAttemptHint(attemptId);
+			return result;
 		}),
 	);
 

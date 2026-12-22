@@ -17,7 +17,7 @@ import type {
 	PluginWorkerService,
 } from "learnharness-plugin-api";
 import { activate, type BackendClock } from "../src/backend.ts";
-import type { StoredPresolveRecord } from "../src/hints.ts";
+import { computeHintGateState, type StoredPresolveRecord } from "../src/hints.ts";
 import type {
 	AddAttemptAttachmentOutput,
 	AddAttemptObservationOutput,
@@ -202,13 +202,25 @@ interface FakeAgentTurnContext {
 	readonly prompt: string;
 	readonly requestId: string;
 	readonly signal: AbortSignal;
-	callTool(name: string, args: Record<string, unknown>): Promise<{
+	callTool(
+		name: string,
+		args: Record<string, unknown>,
+		narrationText?: string,
+	): Promise<{
 		readonly content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 		readonly details: unknown;
 	}>;
 }
 
-type FakeAgentTurnHandler = (ctx: FakeAgentTurnContext) => Promise<string>;
+type FakeAgentTurnOutcome =
+	| string
+	| {
+			readonly text: string;
+			readonly stopReason?: "stop" | "toolUse" | "error" | "aborted";
+			readonly skipFinalAssistantMessage?: boolean;
+	  };
+
+type FakeAgentTurnHandler = (ctx: FakeAgentTurnContext) => Promise<FakeAgentTurnOutcome>;
 
 interface FakeAgentSessionState {
 	record: PluginAgentSnapshot;
@@ -365,13 +377,13 @@ class FakePluginAgentService implements PluginAgentService {
 
 		void (async () => {
 			try {
-				const replyText = await this.turnHandler({
+				const outcome = await this.turnHandler({
 					definition,
 					sessionId: id,
 					prompt: text,
 					requestId: options.requestId,
 					signal: controller.signal,
-					callTool: async (toolName, args) => {
+					callTool: async (toolName, args, narrationText) => {
 						if (controller.signal.aborted) {
 							throw new DOMException("Aborted", "AbortError");
 						}
@@ -380,6 +392,42 @@ class FakePluginAgentService implements PluginAgentService {
 							throw new Error(`Unknown server tool: ${toolName}`);
 						}
 						const toolCallId = `tc_${randomUUID().replace(/-/g, "")}`;
+						if (narrationText !== undefined) {
+							session.record = {
+								...session.record,
+								updatedAt: new Date().toISOString(),
+								messages: [
+									...session.record.messages,
+									{
+										role: "assistant",
+										api: "anthropic-messages",
+										provider: definition.model.provider,
+										model: definition.model.id,
+										content: [
+											...(narrationText.length > 0
+												? [{ type: "text" as const, text: narrationText }]
+												: []),
+											{
+												type: "toolCall" as const,
+												id: toolCallId,
+												name: toolName,
+												arguments: args as Record<string, never>,
+											},
+										],
+										usage: {
+											input: 20,
+											output: 10,
+											cacheRead: 0,
+											cacheWrite: 0,
+											totalTokens: 30,
+											cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+										},
+										stopReason: "toolUse",
+										timestamp: Date.now(),
+									},
+								],
+							};
+						}
 						const result = await tool.execute(toolCallId, args, controller.signal);
 						const content = (result.content ?? []) as Array<
 							{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
@@ -416,30 +464,43 @@ class FakePluginAgentService implements PluginAgentService {
 					return;
 				}
 				session.activeController = undefined;
+				const normalizedOutcome =
+					typeof outcome === "string"
+						? { text: outcome, stopReason: "stop" as const, skipFinalAssistantMessage: false }
+						: {
+								text: outcome.text,
+								stopReason: outcome.stopReason ?? ("stop" as const),
+								skipFinalAssistantMessage: outcome.skipFinalAssistantMessage ?? false,
+							};
 				session.record = {
 					...session.record,
 					status: "idle",
 					updatedAt: new Date().toISOString(),
-					messages: [
-						...session.record.messages,
-						{
-							role: "assistant",
-							api: "anthropic-messages",
-							provider: definition.model.provider,
-							model: definition.model.id,
-							content: replyText.length > 0 ? [{ type: "text", text: replyText }] : [],
-							usage: {
-								input: 50,
-								output: 30,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 80,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-							stopReason: "stop",
-							timestamp: Date.now(),
-						},
-					],
+					messages: normalizedOutcome.skipFinalAssistantMessage
+						? session.record.messages
+						: [
+								...session.record.messages,
+								{
+									role: "assistant",
+									api: "anthropic-messages",
+									provider: definition.model.provider,
+									model: definition.model.id,
+									content:
+										normalizedOutcome.text.length > 0
+											? [{ type: "text", text: normalizedOutcome.text }]
+											: [],
+									usage: {
+										input: 50,
+										output: 30,
+										cacheRead: 0,
+										cacheWrite: 0,
+										totalTokens: 80,
+										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+									},
+									stopReason: normalizedOutcome.stopReason,
+									timestamp: Date.now(),
+								},
+							],
 				};
 				this.notify(session);
 			} catch (error) {
@@ -536,6 +597,7 @@ function createHarness(options: {
 	dataDirectory: string;
 	clock: FakeClock;
 	catalog?: ModelCatalogResponse;
+	catalogResponder?: () => Promise<ModelCatalogResponse>;
 	agentService?: FakePluginAgentService;
 	visionResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
 	coachTimeoutMs?: number;
@@ -581,6 +643,9 @@ function createHarness(options: {
 		inference: {
 			async catalog() {
 				catalogCalls.push(Date.now());
+				if (options.catalogResponder) {
+					return structuredClone(await options.catalogResponder());
+				}
 				return structuredClone(catalog);
 			},
 			stream() {
@@ -688,7 +753,7 @@ function extractAttemptIdFromPrompt(prompt: string): string {
 }
 
 function extractTaskIdFromPrompt(prompt: string): string {
-	const match = /task "([^"]+)"/.exec(prompt);
+	const match = /"taskId":\s*"([^"]+)"/.exec(prompt) ?? /task "([^"]+)"/.exec(prompt);
 	assert.ok(match?.[1], `Could not find taskId in prompt: ${prompt}`);
 	return match[1];
 }
@@ -815,6 +880,7 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			const regDef = first.agents.registeredHistory[0]!;
 			assert.ok(regDef.id.startsWith(`${SEARCH_COACH_AGENT_PREFIX}_`));
 			assert.match(regDef.instructions, /Search Training Coach/i);
+			assert.doesNotMatch(regDef.instructions, /\bproblem\b/i);
 			assert.deepEqual(
 				regDef.tools?.map((t) => t.name),
 				["read_task_grounding", "read_learner_work", "inspect_visual_attachments"],
@@ -865,6 +931,17 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 				/Conflicting hint requestId/,
 			);
 
+			await assert.rejects(
+				() =>
+					first.call("request-staged-hint", {
+						attemptId,
+						rung: "H1",
+						requestId: "req_h1_fixed",
+						expectedRevision: rev,
+					}),
+				/Conflicting hint requestId.*subpart/i,
+			);
+
 			const sendsBeforeLockedH2 = first.agents.sendCalls.length;
 			const catalogCallsBeforeLockedH2 = first.catalogCalls.length;
 			await assert.rejects(
@@ -892,9 +969,23 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 				clock.advanceMinutes(2);
 				const delivered = await first.call<RequestStagedHintOutput>("request-staged-hint", {
 					attemptId,
+					...(nextRung === "H2" ? { requestId: "req_h2_whole" } : {}),
 					expectedRevision: rev,
 				});
 				rev = delivered.state.revisions.attempts;
+				if (nextRung === "H2") {
+					await assert.rejects(
+						() =>
+							first.call("request-staged-hint", {
+								attemptId,
+								rung: "H2",
+								subpartId: "part-1",
+								requestId: "req_h2_whole",
+								expectedRevision: rev,
+							}),
+						/Conflicting hint requestId.*subpart/i,
+					);
+				}
 				assert.equal(delivered.hint.rung, nextRung);
 				assert.deepEqual(
 					delivered.hint.triggeringObservations.map((o) => o.id),
@@ -1199,12 +1290,12 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			await turn.callTool("read_task_grounding", { attemptId });
 			await turn.callTool("read_learner_work", { attemptId });
 
-			if (!h1InitialAttemptSkippedTool && !turn.requestId.endsWith("_vis")) {
+			if (!h1InitialAttemptSkippedTool && !turn.requestId.endsWith("_check")) {
 				h1InitialAttemptSkippedTool = true;
 				return "Premature hint without inspecting the attached diagram.";
 			}
 
-			if (turn.requestId.endsWith("_vis")) {
+			if (turn.requestId.endsWith("_check")) {
 				const visResult = await turn.callTool("inspect_visual_attachments", { attemptId });
 				const imageBlocks = visResult.content.filter((block) => block.type === "image");
 				assert.equal(imageBlocks.length, 2, "Expected both inline diagram and handwritten photo");
@@ -1280,7 +1371,7 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			assert.match(h1.hint.text, /Visual-aware H1 hint/);
 			assert.equal(harness.visionRequests.length, 0, "Multimodal native path must not call inference.complete");
 			assert.equal(
-				harness.agents.sendCalls.some((c) => c.requestId === "req_vis_h1_vis"),
+				harness.agents.sendCalls.some((c) => c.requestId === "req_vis_h1_check"),
 				true,
 				"Expected 1-shot corrective visual follow-up when coach initially skipped tool",
 			);
@@ -1404,6 +1495,9 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 		});
 
 		const agentService = new FakePluginAgentService(async (turn) => {
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			await turn.callTool("read_task_grounding", { attemptId });
+			await turn.callTool("read_learner_work", { attemptId });
 			firstHintStarted();
 			await new Promise<void>((resolve, reject) => {
 				releaseFirstHint = resolve;
@@ -1630,6 +1724,9 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			coachCalls += 1;
 			if (coachCalls === 1) return "   ";
 			if (coachCalls === 2) throw new Error("Simulated provider failure");
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			await turn.callTool("read_task_grounding", { attemptId });
+			await turn.callTool("read_learner_work", { attemptId });
 			return "Recovered H1 hint after transient error.";
 		});
 
@@ -1696,6 +1793,692 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			assert.equal(recovered.hint.text, "Recovered H1 hint after transient error.");
 		} finally {
 			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("rejects incomplete toolUse narration and maxTurns toolResult endings cleanly for both coach and pre-solver", async () => {
+		const dataDir = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		let mode: "presolve_toolUse" | "presolve_maxTurns" | "coach_toolUse" | "coach_maxTurns" =
+			"presolve_toolUse";
+
+		const agentService = new FakePluginAgentService(async (turn) => {
+			if (turn.definition.id.startsWith(`${PRESOLVER_AGENT_PREFIX}_`)) {
+				const taskId = extractTaskIdFromPrompt(turn.prompt);
+				if (mode === "presolve_toolUse") {
+					await turn.callTool("read_task_for_presolve", { taskId });
+					return { text: "Let me double-check the statement...", stopReason: "toolUse" };
+				}
+				if (mode === "presolve_maxTurns") {
+					await turn.callTool("read_task_for_presolve", { taskId }, "Narration before tool call.");
+					return { text: "", skipFinalAssistantMessage: true };
+				}
+				await turn.callTool("read_task_for_presolve", { taskId });
+				return "Confidence: high\n\nVerified pre-solve proof.";
+			}
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			if (mode === "coach_toolUse") {
+				await turn.callTool("read_task_grounding", { attemptId });
+				await turn.callTool("read_learner_work", { attemptId });
+				return { text: "I am going to inspect one more detail...", stopReason: "toolUse" };
+			}
+			await turn.callTool("read_task_grounding", { attemptId }, "Checking grounding first...");
+			await turn.callTool("read_learner_work", { attemptId }, "Reading learner scratchpad...");
+			return { text: "", skipFinalAssistantMessage: true };
+		});
+
+		const harness = createHarness({ dataDirectory: dataDir, clock, agentService });
+		try {
+			const s0 = await harness.call<StudioState>("get-state");
+			const task = await harness.call<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T3",
+				title: "ToolUse Rejection Task",
+				statement: "Prove $2^n > n$.",
+				sourceKind: "curated_external",
+				originFormat: "manual",
+				soloMinutes: 45,
+				expectedRevision: s0.revisions.tasks,
+			});
+			const started = await harness.call<StartAttemptOutput>("start-attempt", {
+				taskId: task.task.id,
+				expectedRevision: task.state.revisions.attempts,
+			});
+			const obs = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId: started.attempt.id,
+				kind: "observation",
+				text: "Base case n=1 gives 2 > 1.",
+				expectedRevision: started.state.revisions.attempts,
+			});
+			const rev = obs.state.revisions.attempts;
+			const attemptsBefore = fs.readFileSync(path.join(dataDir, "attempts.json"), "utf8");
+
+			mode = "presolve_toolUse";
+			await assert.rejects(
+				() => harness.call("request-staged-hint", { attemptId: started.attempt.id, expectedRevision: rev }),
+				/without producing a text response/i,
+			);
+			assert.equal(fs.existsSync(path.join(dataDir, "presolves.json")), false);
+
+			mode = "presolve_maxTurns";
+			await assert.rejects(
+				() => harness.call("request-staged-hint", { attemptId: started.attempt.id, expectedRevision: rev }),
+				/without producing a text response/i,
+			);
+			assert.equal(fs.existsSync(path.join(dataDir, "presolves.json")), false);
+
+			mode = "coach_toolUse";
+			await assert.rejects(
+				() => harness.call("request-staged-hint", { attemptId: started.attempt.id, expectedRevision: rev }),
+				/without producing a text response/i,
+			);
+			assert.equal(fs.readFileSync(path.join(dataDir, "attempts.json"), "utf8"), attemptsBefore);
+
+			mode = "coach_maxTurns";
+			await assert.rejects(
+				() => harness.call("request-staged-hint", { attemptId: started.attempt.id, expectedRevision: rev }),
+				/without producing a text response/i,
+			);
+			assert.equal(fs.readFileSync(path.join(dataDir, "attempts.json"), "utf8"), attemptsBefore);
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("enforces mandatory grounding, learner-work, and presolver tools with 1-shot _check follow-up, fails closed, records presolve diagram caveats, and resets coach sessions on grounding change", async () => {
+		const dataDir = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		let presolveBehavior: "skip_all" | "skip_diagrams" | "full" = "skip_all";
+		let coachBehavior: "skip_all" | "recover_on_check" | "full" = "skip_all";
+
+		const agentService = new FakePluginAgentService(async (turn) => {
+			if (turn.definition.id.startsWith(`${PRESOLVER_AGENT_PREFIX}_`)) {
+				const taskId = extractTaskIdFromPrompt(turn.prompt);
+				if (presolveBehavior === "skip_all") {
+					return "Confidence: low\n\nUngrounded guess without reading task.";
+				}
+				await turn.callTool("read_task_for_presolve", { taskId });
+				if (presolveBehavior === "full") {
+					await turn.callTool("inspect_task_diagrams", { taskId });
+				}
+				return "Confidence: medium\n\nWorked proof from task text.";
+			}
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			if (coachBehavior === "skip_all") {
+				return "Blind hint without reading task grounding or learner work.";
+			}
+			if (coachBehavior === "recover_on_check") {
+				if (!turn.requestId.endsWith("_check")) {
+					await turn.callTool("read_task_grounding", { attemptId });
+					return "Forgot to read learner work on turn 1.";
+				}
+				await turn.callTool("read_learner_work", { attemptId });
+				await turn.callTool("inspect_visual_attachments", { attemptId });
+				return "Grounded H1 hint after _check follow-up.";
+			}
+			await turn.callTool("read_task_grounding", { attemptId });
+			await turn.callTool("read_learner_work", { attemptId });
+			await turn.callTool("inspect_visual_attachments", { attemptId });
+			return "Fully grounded hint.";
+		});
+
+		const harness = createHarness({ dataDirectory: dataDir, clock, agentService });
+		try {
+			const s0 = await harness.call<StudioState>("get-state");
+			const task = await harness.call<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T3",
+				title: "Mandatory Tool Enforcement Task",
+				statement: "Prove triangle $ABC$ has equal altitudes.",
+				diagrams: [
+					{
+						id: "diag-tri",
+						src: PNG_URI,
+						mimeType: "image/png",
+						caption: "Triangle ABC",
+					},
+				],
+				sourceKind: "curated_external",
+				originFormat: "manual",
+				soloMinutes: 60,
+				expectedRevision: s0.revisions.tasks,
+			});
+			let tasksRev = task.state.revisions.tasks;
+			const started = await harness.call<StartAttemptOutput>("start-attempt", {
+				taskId: task.task.id,
+				expectedRevision: task.state.revisions.attempts,
+			});
+			const obs1 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId: started.attempt.id,
+				kind: "observation",
+				text: "Checked isosceles symmetry first.",
+				expectedRevision: started.state.revisions.attempts,
+			});
+			let rev = obs1.state.revisions.attempts;
+
+			presolveBehavior = "skip_all";
+			await assert.rejects(
+				() => harness.call("request-staged-hint", { attemptId: started.attempt.id, expectedRevision: rev }),
+				/read_task_for_presolve/i,
+			);
+			assert.equal(fs.existsSync(path.join(dataDir, "presolves.json")), false);
+			assert.equal(
+				harness.agents.sendCalls.some((c) => c.requestId.endsWith("_check")),
+				true,
+				"Presolver skipping read_task_for_presolve should get 1-shot _check follow-up",
+			);
+
+			presolveBehavior = "skip_diagrams";
+			coachBehavior = "skip_all";
+			await assert.rejects(
+				() =>
+					harness.call("request-staged-hint", {
+						attemptId: started.attempt.id,
+						requestId: "req_blind_coach",
+						expectedRevision: rev,
+					}),
+				/read_task_grounding.*read_learner_work/i,
+			);
+			assert.equal(
+				harness.agents.sendCalls.some((c) => c.requestId === "req_blind_coach_check"),
+				true,
+				"Blind coach should get 1-shot _check follow-up before failing closed",
+			);
+			const storedPresolves = JSON.parse(
+				fs.readFileSync(path.join(dataDir, "presolves.json"), "utf8"),
+			) as { value: StoredPresolveRecord[] };
+			assert.equal(
+				storedPresolves.value[0]?.caveats.includes(
+					"Pre-solver did not inspect inline task diagrams; pre-solve relies on text and captions only.",
+				),
+				true,
+				"Pre-solver skipping inline diagrams must append caveat to presolve record",
+			);
+
+			const editedForFreshPresolve = await harness.call<UpdateTaskOutput>("update-task", {
+				taskId: task.task.id,
+				statement: "Prove triangle $ABC$ has equal altitudes (v2).",
+				expectedRevision: tasksRev,
+			});
+			tasksRev = editedForFreshPresolve.state.revisions.tasks;
+
+			coachBehavior = "recover_on_check";
+			const h1 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId: started.attempt.id,
+				requestId: "req_recover_h1",
+				expectedRevision: rev,
+			});
+			rev = h1.state.revisions.attempts;
+			assert.equal(h1.hint.rung, "H1");
+			assert.equal(h1.presolveGenerated, true);
+			assert.ok(
+				h1.hint.warnings?.includes(
+					"Pre-solver did not inspect inline task diagrams; pre-solve relies on text and captions only.",
+				),
+				"Presolve diagram caveat must propagate into hint warnings",
+			);
+			const sessionH1 = h1.attempt.coachSessionId;
+
+			const editedStatement = await harness.call<UpdateTaskOutput>("update-task", {
+				taskId: task.task.id,
+				statement: "Prove triangle $ABC$ has equal altitudes (v3).",
+				expectedRevision: tasksRev,
+			});
+			tasksRev = editedStatement.state.revisions.tasks;
+
+			const obs2 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId: started.attempt.id,
+				kind: "hypothesis",
+				text: "Updated hypothesis for v3 statement.",
+				expectedRevision: rev,
+			});
+			rev = obs2.state.revisions.attempts;
+
+			presolveBehavior = "full";
+			coachBehavior = "full";
+			const h2 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId: started.attempt.id,
+				expectedRevision: rev,
+			});
+			rev = h2.state.revisions.attempts;
+			assert.notEqual(
+				h2.attempt.coachSessionId,
+				sessionH1,
+				"Changing presolveId must start a fresh coach session",
+			);
+			const sessionH2 = h2.attempt.coachSessionId;
+
+			const attachedVault = await harness.call<UpdateTaskOutput>("update-task", {
+				taskId: task.task.id,
+				spoilerVault: { referenceSolution: SECRET_REF_SOLUTION },
+				expectedRevision: tasksRev,
+			});
+			tasksRev = attachedVault.state.revisions.tasks;
+
+			const obs3 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId: started.attempt.id,
+				kind: "sub_result",
+				text: "Checking official reference grounding switch.",
+				expectedRevision: rev,
+			});
+			rev = obs3.state.revisions.attempts;
+
+			const h3 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId: started.attempt.id,
+				expectedRevision: rev,
+			});
+			assert.equal(h3.hint.groundingSource, "official_reference");
+			assert.notEqual(
+				h3.attempt.coachSessionId,
+				sessionH2,
+				"Switching groundingSource from ai_presolve to official_reference must start a fresh coach session",
+			);
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("preserves mid-flight observations for the next rung and rejects commit cleanly when a preflight observation is deleted mid-flight", async () => {
+		const dataDir = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		let turnEntered!: () => void;
+		let releaseTurn!: () => void;
+		let holdCurrentTurn = true;
+
+		const resetGate = (): Promise<void> =>
+			new Promise<void>((resolve) => {
+				turnEntered = resolve;
+			});
+
+		const agentService = new FakePluginAgentService(async (turn) => {
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			await turn.callTool("read_task_grounding", { attemptId });
+			const workRes = await turn.callTool("read_learner_work", { attemptId });
+			const workJson = JSON.parse(
+				(workRes.content[0] as { type: "text"; text: string }).text,
+			) as { requestedRung: string };
+			if (holdCurrentTurn) {
+				turnEntered();
+				await new Promise<void>((resolve) => {
+					releaseTurn = resolve;
+				});
+			}
+			return `Delivered ${workJson.requestedRung} hint.`;
+		});
+
+		const harness = createHarness({ dataDirectory: dataDir, clock, agentService });
+		try {
+			const s0 = await harness.call<StudioState>("get-state");
+			const task = await harness.call<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T3",
+				title: "Mid-flight Observation Attribution Task",
+				statement: "Find all primes $p$ such that $p^2 + 2$ is prime.",
+				sourceKind: "curated_external",
+				originFormat: "manual",
+				soloMinutes: 45,
+				spoilerVault: { referenceSolution: SECRET_REF_SOLUTION },
+				expectedRevision: s0.revisions.tasks,
+			});
+			const started = await harness.call<StartAttemptOutput>("start-attempt", {
+				taskId: task.task.id,
+				expectedRevision: task.state.revisions.attempts,
+			});
+			const attemptId = started.attempt.id;
+			let rev = started.state.revisions.attempts;
+
+			const obs1 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "observation",
+				text: "Checked p = 2 and p = 3 directly.",
+				expectedRevision: rev,
+			});
+			rev = obs1.state.revisions.attempts;
+
+			const h1Entered = resetGate();
+			holdCurrentTurn = true;
+			const h1Promise = harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				expectedRevision: rev,
+			});
+			await h1Entered;
+
+			const obs2 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "hypothesis",
+				text: "Added mid-flight: for p > 3, p^2 = 1 mod 3.",
+				expectedRevision: rev,
+			});
+			rev = obs2.state.revisions.attempts;
+
+			releaseTurn();
+			const h1 = await h1Promise;
+			rev = h1.state.revisions.attempts;
+
+			assert.deepEqual(
+				h1.hint.triggeringObservations.map((o) => o.id),
+				[obs1.observation.id],
+				"Mid-flight obs2 must NOT be falsely attributed to H1",
+			);
+			assert.equal(h1.hintGate.status, "ready");
+			if (h1.hintGate.status === "ready") {
+				assert.equal(h1.hintGate.nextRung, "H2");
+				assert.deepEqual(
+					h1.hintGate.triggeringObservations.map((o) => o.id),
+					[obs2.observation.id],
+				);
+			}
+
+			holdCurrentTurn = false;
+			const h2 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				expectedRevision: rev,
+			});
+			rev = h2.state.revisions.attempts;
+			assert.equal(h2.hint.rung, "H2");
+			assert.deepEqual(
+				h2.hint.triggeringObservations.map((o) => o.id),
+				[obs2.observation.id],
+			);
+
+			const obs3 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "observation",
+				text: "Preflight obs3 that will be deleted mid-flight.",
+				expectedRevision: rev,
+			});
+			rev = obs3.state.revisions.attempts;
+
+			const h3Entered = resetGate();
+			holdCurrentTurn = true;
+			const h3Promise = harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				expectedRevision: rev,
+			});
+			await h3Entered;
+
+			const removed = await harness.call<AttemptMutationOutput>("remove-attempt-observation", {
+				attemptId,
+				observationId: obs3.observation.id,
+				expectedRevision: rev,
+			});
+			rev = removed.state.revisions.attempts;
+			const obs4 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "sub_result",
+				text: "Replacement obs4 logged mid-flight.",
+				expectedRevision: rev,
+			});
+			rev = obs4.state.revisions.attempts;
+
+			releaseTurn();
+			await assert.rejects(() => h3Promise, /not an unconsumed observation/i);
+
+			const loaded = await harness.call<GetAttemptOutput>("get-attempt", { attemptId });
+			assert.equal(loaded.attempt.hints.length, 2, "Failed H3 commit must not misattribute obs4");
+			const gateAfterFailedH3 = computeHintGateState(loaded.attempt);
+			assert.equal(gateAfterFailedH3.status, "ready");
+			if (gateAfterFailedH3.status === "ready") {
+				assert.deepEqual(
+					gateAfterFailedH3.triggeringObservations.map((o) => o.id),
+					[obs4.observation.id],
+				);
+			}
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("skips presolve for ai_generated tasks with spoilerVault, closes visual tool loopholes, preserves in-flight hints on failed complete-attempt, and aborts hung catalog()", async () => {
+		const dataDir = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		let presolveRuns = 0;
+		let visionCompleteCalls = 0;
+		let failSecondVisionCall = false;
+		let visualScenario: "empty_and_mismatched" | "second_call_fails" | "hold_for_complete" =
+			"empty_and_mismatched";
+		let holdEntered!: () => void;
+		let releaseHold!: () => void;
+
+		const agentService = new FakePluginAgentService(async (turn) => {
+			if (turn.definition.id.startsWith(`${PRESOLVER_AGENT_PREFIX}_`)) {
+				presolveRuns += 1;
+				const taskId = extractTaskIdFromPrompt(turn.prompt);
+				await turn.callTool("read_task_for_presolve", { taskId });
+				return "Confidence: high\n\nShould not run.";
+			}
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			await turn.callTool("read_task_grounding", { attemptId });
+			await turn.callTool("read_learner_work", { attemptId });
+
+			if (visualScenario === "empty_and_mismatched") {
+				if (!turn.requestId.endsWith("_check")) {
+					const emptyRes = await turn.callTool("inspect_visual_attachments", {
+						attemptId,
+						attachmentIds: [],
+						focusPrompt: "x".repeat(1500),
+					});
+					assert.deepEqual((emptyRes.details as { inspectedIds: string[] }).inspectedIds, []);
+					return "Called with empty attachmentIds.";
+				}
+				const ghostRes = await turn.callTool("inspect_visual_attachments", {
+					attemptId,
+					attachmentIds: ["ghost-id"],
+				});
+				assert.deepEqual((ghostRes.details as { inspectedIds: string[] }).inspectedIds, []);
+				return "Still missed real diagram on _check.";
+			}
+
+			if (visualScenario === "second_call_fails") {
+				failSecondVisionCall = true;
+				await turn.callTool("inspect_visual_attachments", {
+					attemptId,
+					focusPrompt: "y".repeat(1400),
+				});
+				return "Hint after proactive vision succeeded and second tool call degraded.";
+			}
+
+			holdEntered();
+			await new Promise<void>((resolve, reject) => {
+				releaseHold = resolve;
+				turn.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+					once: true,
+				});
+			});
+			return "Completed despite stale complete-attempt conflict.";
+		});
+
+		const harness = createHarness({
+			dataDirectory: dataDir,
+			clock,
+			agentService,
+			visionResponder: (request) => {
+				visionCompleteCalls += 1;
+				if (failSecondVisionCall && visionCompleteCalls >= 2) {
+					const userText = (
+						request.context.messages[0]?.content as Array<{ type: string; text?: string }>
+					).find((b) => b.type === "text")?.text;
+					assert.ok(userText && userText.includes("y".repeat(1000)));
+					assert.equal(userText.includes("y".repeat(1001)), false, "focusPrompt must clamp to 1000 chars");
+					throw new Error("Transient secondary vision failure");
+				}
+				return "Initial proactive transcription of diag-prism.";
+			},
+		});
+
+		try {
+			const s0 = await harness.call<StudioState>("get-state");
+			const aiTask = await harness.call<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T2",
+				title: "AI-Generated Warmup With Vault",
+				statement: "Find the remainder of $3^{100}$ modulo $7$.",
+				diagrams: [
+					{
+						id: "diag-mod",
+						src: PNG_URI,
+						mimeType: "image/png",
+						caption: "Cycle diagram",
+					},
+				],
+				sourceKind: "ai_generated",
+				originFormat: "ai_generated",
+				soloMinutes: 30,
+				spoilerVault: { referenceSolution: SECRET_REF_SOLUTION },
+				expectedRevision: s0.revisions.tasks,
+			});
+			assert.equal(aiTask.task.provenance, "ai_generated");
+			assert.equal(aiTask.task.spoilerLock.state, "locked");
+
+			const started = await harness.call<StartAttemptOutput>("start-attempt", {
+				taskId: aiTask.task.id,
+				expectedRevision: aiTask.state.revisions.attempts,
+			});
+			const attemptId = started.attempt.id;
+			let rev = started.state.revisions.attempts;
+			let settingsRev = started.state.revisions.settings;
+
+			const obs1 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "observation",
+				text: "3^6 = 1 mod 7 by Fermat's Little Theorem.",
+				expectedRevision: rev,
+			});
+			rev = obs1.state.revisions.attempts;
+
+			visualScenario = "empty_and_mismatched";
+			const h1 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				requestId: "req_empty_vis",
+				expectedRevision: rev,
+			});
+			rev = h1.state.revisions.attempts;
+			assert.equal(presolveRuns, 0, "ai_generated task with spoilerVault must skip pre-solve");
+			assert.equal(h1.presolveGenerated, false);
+			assert.equal(h1.hint.groundingSource, "official_reference");
+			assert.equal(fs.existsSync(path.join(dataDir, "presolves.json")), false);
+			assert.equal(
+				harness.agents.sendCalls.some((c) => c.requestId === "req_empty_vis_check"),
+				true,
+				"Empty attachmentIds must not mark visualToolCalled or skip _check follow-up",
+			);
+			assert.equal(
+				h1.hint.visionMode,
+				"unavailable_fallback",
+				"Mismatched visual calls must not report native_tool_images",
+			);
+			assert.deepEqual(h1.hint.inspectedAttachmentIds, []);
+			assert.ok(h1.hint.warnings?.some((w) => /did not inspect inline visual/i.test(w)));
+
+			const savedOverride = await harness.call<StateMutationOutput>("save-settings", {
+				modelOverrides: {
+					vision: { provider: "openai", id: "gpt-4.1-vision" },
+				},
+				expectedRevision: settingsRev,
+			});
+			settingsRev = savedOverride.state.revisions.settings;
+
+			const obs2 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "hypothesis",
+				text: "100 = 6 * 16 + 4.",
+				expectedRevision: rev,
+			});
+			rev = obs2.state.revisions.attempts;
+
+			visualScenario = "second_call_fails";
+			const h2 = await harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				expectedRevision: rev,
+			});
+			rev = h2.state.revisions.attempts;
+			assert.equal(
+				h2.hint.visionMode,
+				"vision_slot_summary",
+				"Failed second visual tool call must preserve prior successful vision_slot_summary",
+			);
+			assert.deepEqual(h2.hint.inspectedAttachmentIds, ["diag-mod"]);
+			assert.ok(h2.hint.warnings?.some((w) => /Transient secondary vision failure/i.test(w)));
+
+			const obs3 = await harness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "sub_result",
+				text: "3^4 = 81 = 4 mod 7.",
+				expectedRevision: rev,
+			});
+			rev = obs3.state.revisions.attempts;
+
+			const heldReady = new Promise<void>((resolve) => {
+				holdEntered = resolve;
+			});
+			visualScenario = "hold_for_complete";
+			const h3Promise = harness.call<RequestStagedHintOutput>("request-staged-hint", {
+				attemptId,
+				expectedRevision: rev,
+			});
+			await heldReady;
+
+			const abortsBeforeStaleComplete = harness.agents.abortedSessionIds.length;
+			await assert.rejects(
+				() =>
+					harness.call("complete-attempt", {
+						attemptId,
+						outcome: "solved",
+						expectedRevision: rev - 1,
+					}),
+				/Version conflict/i,
+			);
+			assert.equal(
+				harness.agents.abortedSessionIds.length,
+				abortsBeforeStaleComplete,
+				"Failed complete-attempt must NOT cancel an in-flight hint",
+			);
+
+			releaseHold();
+			const h3 = await h3Promise;
+			assert.equal(h3.hint.rung, "H3");
+		} finally {
+			await harness.deactivate();
+		}
+
+		let catalogEntered!: () => void;
+		const catalogReady = new Promise<void>((resolve) => {
+			catalogEntered = resolve;
+		});
+		const hungCatalogHarness = createHarness({
+			dataDirectory: dataDir,
+			clock,
+			catalogResponder: () => {
+				catalogEntered();
+				return new Promise<ModelCatalogResponse>(() => {});
+			},
+		});
+		try {
+			const state = await hungCatalogHarness.call<StudioState>("get-state");
+			const attemptId = state.attempts[0]!.id;
+			const obs4 = await hungCatalogHarness.call<AddAttemptObservationOutput>("add-attempt-observation", {
+				attemptId,
+				kind: "observation",
+				text: "Triggering hung catalog cancellation test.",
+				expectedRevision: state.revisions.attempts,
+			});
+			const pendingHung = hungCatalogHarness.call("request-staged-hint", {
+				attemptId,
+				expectedRevision: obs4.state.revisions.attempts,
+			});
+			await catalogReady;
+
+			const cancelRes = await hungCatalogHarness.call<CancelStagedHintOutput>("cancel-staged-hint", {
+				attemptId,
+			});
+			assert.equal(cancelRes.cancelled, true);
+			await assert.rejects(() => pendingHung, /cancelled|abort/i);
+		} finally {
+			await hungCatalogHarness.deactivate();
 			cleanupDir(dataDir);
 		}
 	});
