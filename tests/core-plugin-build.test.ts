@@ -8,6 +8,7 @@ import { sanitizePluginSvg } from "../lib/sanitize-plugin-svg.ts";
 import {
 	actionsIcon,
 	checkIcon,
+	hintIcon,
 	lockIcon,
 	olympiadStudioIcon,
 	pauseIcon,
@@ -120,6 +121,7 @@ test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforc
 		pauseIcon,
 		penIcon,
 		checkIcon,
+		hintIcon,
 	]) {
 		const clean = sanitizePluginSvg(svg);
 		assert.ok(clean?.startsWith("<svg"), "Olympiad Studio SVG icons must pass host sanitization");
