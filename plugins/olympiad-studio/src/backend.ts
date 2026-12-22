@@ -523,6 +523,13 @@ export function activate(
 		}) => AttemptRecord | { updated: AttemptRecord; extra: TExtra },
 	): AttemptMutationOutput | (AttemptMutationOutput & TExtra) {
 		const current = stores.loadAll();
+		if (current.attempts.revision !== expectedRevision) {
+			throw new VersionConflictError(
+				"attempts.json",
+				expectedRevision,
+				current.attempts.revision,
+			);
+		}
 		const existingAttempt = current.attempts.value.find((entry) => entry.id === attemptId);
 		if (!existingAttempt) {
 			throw new Error(`Attempt "${attemptId}" not found.`);
@@ -1602,6 +1609,13 @@ export function activate(
 			const expectedRevision = requireExpectedRevision(record, "start-attempt");
 
 			const current = stores.loadAll();
+			if (current.attempts.revision !== expectedRevision) {
+				throw new VersionConflictError(
+					"attempts.json",
+					expectedRevision,
+					current.attempts.revision,
+				);
+			}
 			const task = current.tasks.value.find((entry) => entry.id === taskId);
 			if (!task) {
 				throw new Error(`Task "${taskId}" not found.`);

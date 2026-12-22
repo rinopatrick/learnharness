@@ -1,4 +1,5 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { computeTimerSnapshot, type AttemptRecord } from "./attempts.ts";
 import {
 	TIER_IDS,
 	TRACK_IDS,
@@ -24,12 +25,10 @@ import {
 	TASK_PROVENANCE_LABELS,
 	TASK_STATUSES,
 	TASK_STATUS_LABELS,
-	computeTimerSnapshot,
 	filterPublicTasks,
 	isTaskProvenance,
 	isTaskStatus,
 	isValidCspImageSrc,
-	type AttemptRecord,
 	type PublicTaskView,
 	type RevealedSpoilerPayload,
 	type TaskFilterCriteria,
@@ -55,6 +54,7 @@ export interface TaskBankViewDeps {
 	onOpenImport: () => void;
 	onResumeDraft: (draftId: string) => void;
 	onOpenAttempt: (attemptId: string) => void;
+	beforeStartAttempt?: () => Promise<void>;
 }
 
 export interface TaskBankController {
@@ -88,7 +88,16 @@ function provenancePillClass(provenance: TaskProvenance): string {
 }
 
 export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
-	const { ctx, getSnapshot, publish, signal, onOpenImport, onResumeDraft, onOpenAttempt } = deps;
+	const {
+		ctx,
+		getSnapshot,
+		publish,
+		signal,
+		onOpenImport,
+		onResumeDraft,
+		onOpenAttempt,
+		beforeStartAttempt,
+	} = deps;
 
 	const root = el("div", "os-task-bank");
 	const draftsBanner = el("section", "os-pending-drafts");
@@ -182,6 +191,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 
 	let lastSyllabusRev = -1;
 	let lastSyllabusTrackKey: TrackId | "ALL" | null = null;
+	let lastRenderedServerNow: string | null = null;
 	let lastRenderedRevs: {
 		tasks: number;
 		attempts: number;
@@ -554,14 +564,19 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				launchActions,
 				"Start Solo Attempt",
 				async () => {
-					const latest = getSnapshot();
-					if (!latest || detailSignal.aborted) return;
+					if (detailSignal.aborted) return;
+					const strictTimed = strictCheckbox.checked;
 					launchError.textContent = "";
 					launchError.removeAttribute("role");
 					try {
+						if (beforeStartAttempt) {
+							await beforeStartAttempt();
+						}
+						const latest = getSnapshot();
+						if (!latest || signal.aborted) return;
 						const res = await ctx.call<StartAttemptOutput>("start-attempt", {
 							taskId: task.id,
-							strictTimed: strictCheckbox.checked,
+							strictTimed,
 							expectedRevision: latest.revisions.attempts,
 						});
 						if (signal.aborted) return;
@@ -919,9 +934,17 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	return {
 		element: root,
 		update(state: StudioState): void {
+			const selectedHasInProgressAttempt =
+				selectedTaskId !== null &&
+				state.attempts.some(
+					(entry) => entry.taskId === selectedTaskId && entry.status === "in_progress",
+				);
+			const serverNowChangedForActive =
+				selectedHasInProgressAttempt && state.serverNow !== lastRenderedServerNow;
 			const unchanged =
 				currentState !== null &&
 				lastRenderedRevs !== null &&
+				!serverNowChangedForActive &&
 				lastRenderedRevs.tasks === state.revisions.tasks &&
 				lastRenderedRevs.attempts === state.revisions.attempts &&
 				lastRenderedRevs.syllabus === state.revisions.syllabus &&
@@ -931,6 +954,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				lastRenderedRevs.draftsCount === state.drafts.length;
 			currentState = state;
 			if (unchanged) return;
+			lastRenderedServerNow = state.serverNow;
 			lastRenderedRevs = {
 				tasks: state.revisions.tasks,
 				attempts: state.revisions.attempts,

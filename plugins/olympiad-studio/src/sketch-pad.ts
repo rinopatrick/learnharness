@@ -30,6 +30,7 @@ export interface SketchPadDialogDeps {
 	ctx: PluginFrontendContext;
 	parentSignal: AbortSignal;
 	subparts: readonly TaskSubpart[];
+	initialCaption?: string;
 	initialSubpartId?: string;
 	onSave: (payload: SketchPadSavePayload) => Promise<void>;
 }
@@ -161,7 +162,7 @@ function renderSketchToCanvas(
 }
 
 export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
-	const { ctx, parentSignal, subparts, initialSubpartId, onSave } = deps;
+	const { ctx, parentSignal, subparts, initialCaption, initialSubpartId, onSave } = deps;
 	if (parentSignal.aborted || ctx.signal.aborted) return;
 
 	openStudioDialog(
@@ -221,7 +222,7 @@ export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
 				"change",
 				() => {
 					const parsed = Number(widthSelect.value);
-					if (parsed === 2 || parsed === 4 || parsed === 6) {
+					if ((SKETCH_WIDTHS as readonly number[]).includes(parsed)) {
 						activeWidth = parsed;
 					}
 				},
@@ -286,8 +287,16 @@ export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
 				{ variant: "outline", disabled: true },
 			);
 
-			const finishPointerGesture = (): void => {
+			const finishPointerGesture = (event: Event): void => {
 				if (activeInputMode !== "pointer") return;
+				const pe = event as Partial<PointerEvent>;
+				if (
+					activePointerId !== null &&
+					typeof pe.pointerId === "number" &&
+					pe.pointerId !== activePointerId
+				) {
+					return;
+				}
 				lastPointerAt = Date.now();
 				state = finishSketchStroke(state);
 				activeInputMode = null;
@@ -305,8 +314,9 @@ export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
 			canvas.addEventListener(
 				"pointerdown",
 				(event) => {
-					if (activeInputMode !== null) return;
 					const pe = event as Partial<PointerEvent>;
+					if (typeof pe.button === "number" && pe.button !== 0) return;
+					if (activeInputMode !== null) return;
 					activeInputMode = "pointer";
 					activePointerId = typeof pe.pointerId === "number" ? pe.pointerId : null;
 					lastPointerAt = Date.now();
@@ -347,6 +357,8 @@ export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
 			canvas.addEventListener(
 				"mousedown",
 				(event) => {
+					const pe = event as Partial<MouseEvent>;
+					if (typeof pe.button === "number" && pe.button !== 0) return;
 					if (activeInputMode !== null) return;
 					// Ignore synthetic mouse events emitted after a pointerdown/pointerup gesture.
 					if (Date.now() - lastPointerAt < MOUSE_FALLBACK_SUPPRESS_MS) return;
@@ -380,6 +392,7 @@ export function openSketchPadDialog(deps: SketchPadDialogDeps): void {
 			captionInput.type = "text";
 			captionInput.name = "sketchCaption";
 			captionInput.placeholder = "Optional caption (e.g. Auxiliary circle construction)";
+			captionInput.value = initialCaption ?? "";
 
 			let subpartSelect: HTMLSelectElement | null = null;
 			if (subparts.length > 0) {

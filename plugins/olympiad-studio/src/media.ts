@@ -54,14 +54,17 @@ function extensionToMimeType(ext: string): DiagramMimeType | undefined {
 	}
 }
 
-export function estimateDataUriBytes(src: string): number | null {
-	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
-	if (!dataMatch) return null;
-	const payload = dataMatch[2];
+function decodedBase64Bytes(payload: string): number | null {
 	if (!payload || payload.length % 4 !== 0) return null;
 	const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
 	const decodedBytes = (payload.length / 4) * 3 - padding;
 	return decodedBytes > 0 ? decodedBytes : null;
+}
+
+export function estimateDataUriBytes(src: string): number | null {
+	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
+	if (!dataMatch) return null;
+	return decodedBase64Bytes(dataMatch[2] ?? "");
 }
 
 export function isValidCspImageSrc(src: unknown, mimeType?: DiagramMimeType): src is string {
@@ -73,7 +76,7 @@ export function isValidCspImageSrc(src: unknown, mimeType?: DiagramMimeType): sr
 	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
 	if (dataMatch) {
 		const detectedMime = dataMatch[1] as DiagramMimeType;
-		const decodedBytes = estimateDataUriBytes(src);
+		const decodedBytes = decodedBase64Bytes(dataMatch[2] ?? "");
 		if (decodedBytes === null || decodedBytes > MAX_DIAGRAM_BYTES) return false;
 		if (mimeType !== undefined && detectedMime !== mimeType) return false;
 		return true;

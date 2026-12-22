@@ -253,6 +253,7 @@ async function createAttemptHarness(options: { dataDirectory: string; clock: Fak
 
 	const calls: Array<{ operation: string; input: unknown }> = [];
 	const handles: TrackedHandle[] = [];
+	let markdownUpdateCalls = 0;
 
 	const manifest = {
 		apiVersion: 1 as const,
@@ -450,9 +451,16 @@ async function createAttemptHarness(options: { dataDirectory: string; clock: Fak
 			md.className = "host-markdown";
 			md.dataset.hostMarkdown = "true";
 			container.append(md);
-			return makeHandle("markdown", container, props, signal, (p) => {
+			const base = makeHandle("markdown", container, props, signal, (p) => {
 				md.textContent = p.text;
 			});
+			return {
+				...base,
+				update(next: Partial<PluginMarkdownProps>) {
+					markdownUpdateCalls += 1;
+					base.update(next);
+				},
+			};
 		},
 
 		mountSegmentedControl(
@@ -669,6 +677,9 @@ async function createAttemptHarness(options: { dataDirectory: string; clock: Fak
 		get createObjectUrlCalls() {
 			return createObjectUrlCalls;
 		},
+		get markdownUpdateCalls() {
+			return markdownUpdateCalls;
+		},
 		callBackend<T = unknown>(operation: string, input?: unknown): Promise<T> {
 			return frontendCtx.call<T>(operation, input);
 		},
@@ -722,12 +733,43 @@ function attachFakeFile(input: HTMLInputElement, file: FakeFileInput): void {
 function dispatchCanvasEvent(
 	canvas: HTMLCanvasElement,
 	type: string,
-	coords: { clientX: number; clientY: number; pointerId?: number },
+	coords: { clientX: number; clientY: number; pointerId?: number; button?: number },
 ): void {
 	const ctor = canvas.ownerDocument.defaultView?.Event ?? Event;
 	const event = new ctor(type, { bubbles: true });
 	Object.assign(event, coords);
 	canvas.dispatchEvent(event);
+}
+
+function spyInputValueSets(
+	element: HTMLInputElement | HTMLTextAreaElement,
+): { count: () => number; restore: () => void } {
+	let proto: object | null = Object.getPrototypeOf(element);
+	let desc: PropertyDescriptor | undefined;
+	while (proto && !desc) {
+		desc = Object.getOwnPropertyDescriptor(proto, "value");
+		if (!desc) proto = Object.getPrototypeOf(proto);
+	}
+	assert.ok(desc?.get && desc?.set, "Expected value accessor on input prototype");
+	let sets = 0;
+	const origGet = desc.get;
+	const origSet = desc.set;
+	Object.defineProperty(element, "value", {
+		configurable: true,
+		get() {
+			return origGet.call(this);
+		},
+		set(next: string) {
+			sets += 1;
+			origSet.call(this, next);
+		},
+	});
+	return {
+		count: () => sets,
+		restore: () => {
+			delete (element as unknown as Record<string, unknown>).value;
+		},
+	};
 }
 
 function switchSection(app: HTMLElement, section: "syllabus" | "tasks" | "attempt"): void {
@@ -860,8 +902,11 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			assert.ok(obsItem.textContent?.includes("00:03:00"));
 			assert.ok(obsItem.textContent?.includes("Direct AM-GM loses homogeneity margin."));
 
-			// Background update must not clobber dirty unsaved scratchpad edits.
-			assert.equal(scratchpad.value, latexText);
+			assert.equal(
+				scratchpad.value,
+				latexText,
+				"Background update must not clobber dirty unsaved scratchpad edits.",
+			);
 
 			const diskAfterAdd = JSON.parse(fs.readFileSync(path.join(dataDir, "attempts.json"), "utf8")) as {
 				value: Array<{ observations: Array<{ text: string }> }>;
@@ -1000,16 +1045,36 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			const pauseBtn = findButton(attemptSection, "Pause");
 			assert.equal(pauseBtn.disabled, true);
 			assert.ok(attemptSection.textContent?.includes("Strict Timed — pause disabled"));
-			assert.equal(attemptSection.querySelector(".os-budget-alert[role=alert]"), null);
+			assert.equal(attemptSection.querySelector('.os-budget-alert [role="alert"]'), null);
+			assert.equal((attemptSection.querySelector(".os-budget-alert") as HTMLElement).hidden, true);
 			assert.equal(readTimerValue(first.app, "budget"), "00:20:00");
 
 			clock.advanceMinutes(25);
 			first.triggerResync();
 			await settleUi();
 
-			const liveAlert = attemptSection.querySelector('.os-budget-alert[role="alert"]');
+			const liveAlert = attemptSection.querySelector('.os-budget-alert .os-budget-alert-text[role="alert"]');
+			const overtimeReadout = attemptSection.querySelector(".os-budget-alert .os-budget-overtime");
 			assert.ok(liveAlert);
-			assert.match(liveAlert.textContent ?? "", /budget elapsed.*00:05:00/i);
+			assert.ok(overtimeReadout);
+			assert.equal(liveAlert.textContent, "Target Tier time budget elapsed.");
+			assert.equal(overtimeReadout.getAttribute("role"), null);
+			assert.equal(overtimeReadout.textContent, " (+00:05:00 overtime)");
+
+			clock.advanceMinutes(1);
+			first.triggerResync();
+			await settleUi();
+
+			assert.equal(
+				attemptSection.querySelector('.os-budget-alert .os-budget-alert-text[role="alert"]'),
+				liveAlert,
+			);
+			assert.equal(
+				liveAlert.textContent,
+				"Target Tier time budget elapsed.",
+				"role=alert announcement text must remain static while overtime ticks.",
+			);
+			assert.equal(overtimeReadout.textContent, " (+00:06:00 overtime)");
 		} finally {
 			await first.disposeAll();
 		}
@@ -1022,12 +1087,14 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 
 			const attemptSection = second.app.querySelector(".os-section-attempt") as HTMLElement;
 			assert.equal(findButton(attemptSection, "Pause").disabled, true);
-			assert.equal(readTimerValue(second.app, "active"), "00:25:00");
-			assert.equal(readTimerValue(second.app, "wall"), "00:25:00");
-			assert.equal(readTimerValue(second.app, "remaining"), "+00:05:00");
-			const reloadAlert = attemptSection.querySelector('.os-budget-alert[role="alert"]');
+			assert.equal(readTimerValue(second.app, "active"), "00:26:00");
+			assert.equal(readTimerValue(second.app, "wall"), "00:26:00");
+			assert.equal(readTimerValue(second.app, "remaining"), "+00:06:00");
+			const reloadAlert = attemptSection.querySelector('.os-budget-alert .os-budget-alert-text[role="alert"]');
+			const reloadOvertime = attemptSection.querySelector(".os-budget-alert .os-budget-overtime");
 			assert.ok(reloadAlert);
-			assert.match(reloadAlert.textContent ?? "", /budget elapsed.*00:05:00/i);
+			assert.equal(reloadAlert.textContent, "Target Tier time budget elapsed.");
+			assert.equal(reloadOvertime?.textContent, " (+00:06:00 overtime)");
 		} finally {
 			await second.disposeAll();
 			cleanupDir(dataDir);
@@ -1068,13 +1135,16 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 				dataUrl: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
 			});
 			await settleUi();
-			assert.match(attemptSection.querySelector(".os-attempt-media-section [role=alert]")?.textContent ?? "", /Unsupported/i);
+			assert.match(
+				attemptSection.querySelector(".os-attempt-media-section [role=alert]")?.textContent ?? "",
+				/Unsupported attachment type/i,
+			);
 			assert.equal(attemptSection.querySelectorAll("img.os-attempt-media-img").length, 0);
 
-			setFieldValue(
-				attemptSection.querySelector('input[name="attachmentCaption"]') as HTMLInputElement,
-				"Handwritten page 1",
-			);
+			const inlineCaptionInput = attemptSection.querySelector(
+				'input[name="attachmentCaption"]',
+			) as HTMLInputElement;
+			setFieldValue(inlineCaptionInput, "Handwritten page 1");
 			attachFakeFile(photoInput, {
 				name: "proof-page-1.png",
 				type: "image/png",
@@ -1086,10 +1156,13 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			assert.equal(first.createObjectUrlCalls, 0);
 			assert.equal(attemptSection.querySelectorAll("img.os-attempt-media-img").length, 1);
 
+			setFieldValue(inlineCaptionInput, "Radical axis sketch");
 			clickButton(attemptSection, "Capture sketch...");
 			await settleUi();
 			const dialog = first.document.querySelector("[role=dialog]") as HTMLElement;
 			assert.ok(dialog);
+			const sketchCaptionInput = dialog.querySelector('input[name="sketchCaption"]') as HTMLInputElement;
+			assert.equal(sketchCaptionInput.value, "Radical axis sketch");
 
 			clickButton(dialog, "Save sketch");
 			await settleUi();
@@ -1102,16 +1175,31 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			blueSwatch.click();
 			setFieldValue(dialog.querySelector('select[name="sketchWidth"]') as HTMLSelectElement, "4");
 
-			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 20, clientY: 30, pointerId: 1 });
-			dispatchCanvasEvent(canvas, "pointermove", { clientX: 140, clientY: 160, pointerId: 1 });
-			dispatchCanvasEvent(canvas, "pointerup", { clientX: 140, clientY: 160, pointerId: 1 });
-			dispatchCanvasEvent(canvas, "mousedown", { clientX: 20, clientY: 30 });
-			dispatchCanvasEvent(canvas, "mouseup", { clientX: 20, clientY: 30 });
+			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 10, clientY: 10, pointerId: 9, button: 2 });
+			dispatchCanvasEvent(canvas, "pointermove", { clientX: 50, clientY: 50, pointerId: 9, button: 2 });
+			dispatchCanvasEvent(canvas, "pointerup", { clientX: 50, clientY: 50, pointerId: 9, button: 2 });
+			dispatchCanvasEvent(canvas, "mousedown", { clientX: 10, clientY: 10, button: 2 });
+			dispatchCanvasEvent(canvas, "mouseup", { clientX: 50, clientY: 50, button: 2 });
+			assert.equal(canvas.dataset.osStrokeCount, "0");
+
+			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 20, clientY: 30, pointerId: 1, button: 0 });
+			dispatchCanvasEvent(canvas, "pointermove", { clientX: 100, clientY: 120, pointerId: 1, button: 0 });
+			dispatchCanvasEvent(canvas, "pointerup", { clientX: 100, clientY: 120, pointerId: 99, button: 0 });
+			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 5, clientY: 5, pointerId: 98, button: 0 });
+			assert.equal(
+				canvas.dataset.osStrokeCount,
+				"1",
+				"Mismatched pointerId pointerup must not terminate the active stroke.",
+			);
+			dispatchCanvasEvent(canvas, "pointermove", { clientX: 140, clientY: 160, pointerId: 1, button: 0 });
+			dispatchCanvasEvent(canvas, "pointerup", { clientX: 140, clientY: 160, pointerId: 1, button: 0 });
+			dispatchCanvasEvent(canvas, "mousedown", { clientX: 20, clientY: 30, button: 0 });
+			dispatchCanvasEvent(canvas, "mouseup", { clientX: 20, clientY: 30, button: 0 });
 			assert.equal(canvas.dataset.osStrokeCount, "1");
 
-			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 200, clientY: 100, pointerId: 2 });
-			dispatchCanvasEvent(canvas, "pointermove", { clientX: 300, clientY: 200, pointerId: 2 });
-			dispatchCanvasEvent(canvas, "pointerup", { clientX: 300, clientY: 200, pointerId: 2 });
+			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 200, clientY: 100, pointerId: 2, button: 0 });
+			dispatchCanvasEvent(canvas, "pointermove", { clientX: 300, clientY: 200, pointerId: 2, button: 0 });
+			dispatchCanvasEvent(canvas, "pointerup", { clientX: 300, clientY: 200, pointerId: 2, button: 0 });
 			assert.equal(canvas.dataset.osStrokeCount, "2");
 
 			clickButton(dialog, "Undo");
@@ -1126,27 +1214,38 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			await settleUi();
 			assert.match(dialog.querySelector("[role=alert]")?.textContent ?? "", /at least one stroke/i);
 
-			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 40, clientY: 50, pointerId: 3 });
-			dispatchCanvasEvent(canvas, "pointermove", { clientX: 240, clientY: 220, pointerId: 3 });
-			dispatchCanvasEvent(canvas, "pointerup", { clientX: 240, clientY: 220, pointerId: 3 });
+			dispatchCanvasEvent(canvas, "pointerdown", { clientX: 40, clientY: 50, pointerId: 3, button: 0 });
+			dispatchCanvasEvent(canvas, "pointermove", { clientX: 240, clientY: 220, pointerId: 3, button: 0 });
+			dispatchCanvasEvent(canvas, "pointerup", { clientX: 240, clientY: 220, pointerId: 3, button: 0 });
 			assert.equal(canvas.dataset.osStrokeCount, "1");
 
 			(canvas as unknown as { toDataURL: (type?: string) => string }).toDataURL = (type?: string) => {
 				assert.equal(type, "image/png");
 				return PNG_SKETCH_DATA_URI;
 			};
-			setFieldValue(
-				dialog.querySelector('input[name="sketchCaption"]') as HTMLInputElement,
-				"Radical axis sketch",
-			);
 			clickButton(dialog, "Save sketch");
 			await settleUi();
 			assert.equal(first.document.querySelector("[role=dialog]"), null);
+			assert.equal(inlineCaptionInput.value, "");
+
+			const afterSketchState = await first.callBackend<StudioState>("get-state");
+			const activeAttemptId = afterSketchState.attempts[0]?.id;
+			assert.ok(activeAttemptId);
+			await first.callBackend("add-attempt-attachment", {
+				attemptId: activeAttemptId,
+				kind: "sketch",
+				src: "/sketches/radical-center.png",
+				mimeType: "image/png",
+				caption: "Same-origin relative diagram",
+				expectedRevision: afterSketchState.revisions.attempts,
+			});
+			await settleUi();
 
 			const imgs = [...attemptSection.querySelectorAll<HTMLImageElement>("img.os-attempt-media-img")];
-			assert.equal(imgs.length, 2);
+			assert.equal(imgs.length, 3);
 			assert.equal(imgs[0]?.src, PNG_PHOTO_DATA_URI);
 			assert.equal(imgs[1]?.src, PNG_SKETCH_DATA_URI);
+			assert.equal(imgs[2]?.src, "/sketches/radical-center.png");
 			assert.equal(first.document.documentElement.outerHTML.includes("blob:"), false);
 			assert.equal(first.createObjectUrlCalls, 0);
 
@@ -1173,11 +1272,13 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 
 			const attemptSection = second.app.querySelector(".os-section-attempt") as HTMLElement;
 			const imgs = [...attemptSection.querySelectorAll<HTMLImageElement>("img.os-attempt-media-img")];
-			assert.equal(imgs.length, 2);
+			assert.equal(imgs.length, 3);
 			assert.equal(imgs[0]?.src, PNG_PHOTO_DATA_URI);
 			assert.equal(imgs[1]?.src, PNG_SKETCH_DATA_URI);
+			assert.equal(imgs[2]?.src, "/sketches/radical-center.png");
 			assert.ok(attemptSection.textContent?.includes("Handwritten page 1"));
 			assert.ok(attemptSection.textContent?.includes("Radical axis sketch"));
+			assert.ok(attemptSection.textContent?.includes("Same-origin relative diagram"));
 			assert.equal(second.document.documentElement.outerHTML.includes("blob:"), false);
 			assert.equal(second.createObjectUrlCalls, 0);
 		} finally {
@@ -1253,19 +1354,49 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 			setFieldValue(finalAnswerInput, "(1/3) m g sin(theta)");
 			setFieldValue(unitsInput, "N");
 
-			// Switch back to A.1 before saving and verify unsaved edits survived in memory.
 			tabs[0]!.click();
 			await flush();
 			assert.equal(derivationInput.value, a1Derivation);
 			assert.equal(finalAnswerInput.value, "(2/3) g sin(theta)");
 			assert.equal(unitsInput.value, "m/s^2");
 
-			tabs[2]!.click();
-			await flush();
-			assert.equal(findButton(attemptSection, "Next part").disabled, true);
+			const derivationSpy = spyInputValueSets(derivationInput);
+			const finalAnswerSpy = spyInputValueSets(finalAnswerInput);
+			const unitsSpy = spyInputValueSets(unitsInput);
+			const mdUpdatesBeforeSave = first.markdownUpdateCalls;
 
 			clickButton(attemptSection, "Save draft");
 			await settleUi();
+			first.triggerResync();
+			await settleUi();
+
+			assert.equal(
+				derivationSpy.count(),
+				0,
+				"Autosave and resync must not re-assign unchanged sub-part derivation input.",
+			);
+			assert.equal(
+				finalAnswerSpy.count(),
+				0,
+				"Autosave and resync must not re-assign unchanged sub-part final answer input.",
+			);
+			assert.equal(
+				unitsSpy.count(),
+				0,
+				"Autosave and resync must not re-assign unchanged sub-part units input.",
+			);
+			assert.equal(
+				first.markdownUpdateCalls,
+				mdUpdatesBeforeSave,
+				"Unchanged syncs must not re-invoke mountMarkdown.update.",
+			);
+			derivationSpy.restore();
+			finalAnswerSpy.restore();
+			unitsSpy.restore();
+
+			tabs[2]!.click();
+			await flush();
+			assert.equal(findButton(attemptSection, "Next part").disabled, true);
 		} finally {
 			await first.disposeAll();
 		}
@@ -1429,6 +1560,72 @@ describe("Olympiad Studio Solo Attempt workspace UI", () => {
 				true,
 				"every mounted handle must be disposed on disable",
 			);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("flushes dirty unsaved scratchpad on view unmount and hides physics Units field for non-IPhO sub-part tasks", async () => {
+		const dataDir = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		const h = await createAttemptHarness({ dataDirectory: dataDir, clock });
+		try {
+			const initial = await h.callBackend<StudioState>("get-state");
+			await h.callBackend<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T3",
+				title: "Multi-Part Number Theory Lemma",
+				statement: "Solve both parts for positive integers $n$.",
+				subparts: [
+					{ id: "part-1", label: "Part 1", prompt: "Show $v_2(n!) < n$.", maxPoints: 3 },
+					{ id: "part-2", label: "Part 2", prompt: "Characterize equality cases.", maxPoints: 4 },
+				],
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				expectedRevision: initial.revisions.tasks,
+			});
+
+			await h.mountStudio();
+			switchSection(h.app, "tasks");
+			await settleUi();
+			clickButton(h.app, "Start Solo Attempt");
+			await settleUi();
+
+			const attemptSection = h.app.querySelector(".os-section-attempt") as HTMLElement;
+			assert.equal(
+				attemptSection.querySelector('input[name="subpartUnits"]'),
+				null,
+				"Non-IPhO tasks with sub-parts must omit the physics Units field.",
+			);
+
+			const derivationInput = attemptSection.querySelector(
+				'textarea[name="subpartDerivation"]',
+			) as HTMLTextAreaElement;
+			const finalAnswerInput = attemptSection.querySelector(
+				'input[name="subpartFinalAnswer"]',
+			) as HTMLInputElement;
+			setFieldValue(derivationInput, "Legendre formula gives $v_2(n!) = n - s_2(n)$.");
+			setFieldValue(finalAnswerInput, "n - s_2(n)");
+
+			const unsavedScratch = "Dirty scratchpad written inside the 1s debounce window before unmount.";
+			setFieldValue(
+				attemptSection.querySelector('textarea[name="attemptScratchpad"]') as HTMLTextAreaElement,
+				unsavedScratch,
+			);
+
+			await h.unmountStudio();
+			await settleUi();
+
+			const persistedDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "attempts.json"), "utf8")) as {
+				value: Array<{
+					scratchpad: string;
+					subpartAnswers: Array<{ subpartId: string; finalAnswer: string; units: string }>;
+				}>;
+			};
+			assert.equal(persistedDisk.value[0]?.scratchpad, unsavedScratch);
+			assert.equal(persistedDisk.value[0]?.subpartAnswers[0]?.finalAnswer, "n - s_2(n)");
+			assert.equal(persistedDisk.value[0]?.subpartAnswers[0]?.units, "");
 		} finally {
 			await h.disposeAll();
 			cleanupDir(dataDir);

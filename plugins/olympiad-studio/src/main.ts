@@ -274,6 +274,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			attemptSection.hidden = activeSection !== "attempt";
 			switcherSlot.hidden = activeSection !== "syllabus";
 			sectionSwitcher.update({ value: activeSection });
+			attemptWorkspace.setVisible(activeSection === "attempt");
 		};
 
 		const switcher: PluginFocusableWidgetHandle<PluginSelectProps> = widget(
@@ -373,6 +374,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			signal,
 			onOpenImport: () => openImport(),
 			onResumeDraft: (draftId) => openImport(draftId),
+			beforeStartAttempt: () => attemptWorkspace.flushDirtyDrafts(),
 			onOpenAttempt: (attemptId) => {
 				if (signal.aborted) return;
 				activeSection = "attempt";
@@ -1047,6 +1049,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		}, signal);
 
 		return () => {
+			void attemptWorkspace.flushDirtyDrafts();
 			view.abort();
 			headerBadgesScope.abort();
 			inspectorScope.abort();

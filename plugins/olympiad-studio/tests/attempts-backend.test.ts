@@ -1126,6 +1126,15 @@ describe("Olympiad Studio Solo Attempt backend RPCs", () => {
 			assert.equal(started.attempt.provenance, "blind_solo");
 			let rev = started.state.revisions.attempts;
 
+			await assert.rejects(
+				() =>
+					first.call("start-attempt", {
+						taskId,
+						expectedRevision: rev - 1,
+					}),
+				(error) => error instanceof VersionConflictError,
+			);
+
 			const addedObs = await first.call<AddAttemptObservationOutput>("add-attempt-observation", {
 				attemptId: started.attempt.id,
 				kind: "observation",
@@ -1382,6 +1391,24 @@ describe("Olympiad Studio Solo Attempt backend RPCs", () => {
 						expectedRevision: rev,
 					}),
 				/already completed/i,
+			);
+
+			await assert.rejects(
+				() =>
+					first.call("pause-attempt", {
+						attemptId: started.attempt.id,
+						expectedRevision: rev - 1,
+					}),
+				(error) => error instanceof VersionConflictError,
+			);
+			await assert.rejects(
+				() =>
+					first.call("complete-attempt", {
+						attemptId: started.attempt.id,
+						outcome: "abandoned",
+						expectedRevision: rev - 1,
+					}),
+				(error) => error instanceof VersionConflictError,
 			);
 		} finally {
 			await first.deactivate();

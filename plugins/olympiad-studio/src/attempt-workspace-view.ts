@@ -56,6 +56,7 @@ export interface AttemptWorkspaceController {
 	update(state: StudioState): void;
 	openAttempt(attemptId: string): void;
 	flushDirtyDrafts(): Promise<void>;
+	setVisible(visible: boolean): void;
 }
 
 interface ScratchpadDraft {
@@ -150,6 +151,12 @@ function attachmentsSignature(attachments: readonly AttemptAttachment[]): string
 		.join("\u001f");
 }
 
+function referenceDiagramsSignature(diagrams: PublicTaskView["diagrams"]): string {
+	return diagrams
+		.map((d) => `${d.id}:${d.mimeType}:${d.caption}:${d.src.length}`)
+		.join("\u001f");
+}
+
 function sortAttemptsForSwitcher(attempts: readonly AttemptRecord[]): AttemptRecord[] {
 	return [...attempts].sort((a, b) => {
 		if (a.status === "in_progress" && b.status !== "in_progress") return -1;
@@ -212,6 +219,8 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	let currentState: StudioState | null = null;
 	let selectedAttemptId: string | null = null;
 	let clockOffsetMs = 0;
+	let isVisible = false;
+	let nextDraftRev = 0;
 
 	let emptyScope = lifetime(signal);
 	let activeShell: ActiveShellHandles | null = null;
@@ -261,13 +270,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	}
 
 	function syncTimerInterval(): void {
-		if (signal.aborted || !currentState || !activeShell || activeShell.readOnly) {
+		if (signal.aborted || !isVisible || !currentState || !activeShell || activeShell.readOnly) {
 			stopTimerInterval();
 			return;
 		}
 		if (tickInterval !== null) return;
 		tickInterval = setInterval(() => {
-			if (signal.aborted || !currentState || !activeShell || activeShell.readOnly) {
+			if (signal.aborted || !isVisible || !currentState || !activeShell || activeShell.readOnly) {
 				stopTimerInterval();
 				return;
 			}
@@ -278,6 +287,21 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 			activeShell.updateTimer(liveAttempt);
 		}, TIMER_TICK_MS);
+	}
+
+	function setVisible(visible: boolean): void {
+		isVisible = visible;
+		if (signal.aborted) {
+			stopTimerInterval();
+			return;
+		}
+		if (isVisible && currentState && activeShell) {
+			const liveAttempt = currentState.attempts.find((entry) => entry.id === activeShell?.attemptId);
+			if (liveAttempt) {
+				activeShell.updateTimer(liveAttempt);
+			}
+		}
+		syncTimerInterval();
 	}
 
 	signal.addEventListener(
@@ -317,11 +341,15 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 	function flushDirtyDraftsInternal(rethrow: boolean): Promise<void> {
 		clearAutosaveTimer();
-		if (signal.aborted || !activeShell || activeShell.readOnly) {
+		if (ctx.signal.aborted) {
 			return Promise.resolve();
 		}
+		if (!activeShell || activeShell.readOnly) {
+			return mutationTail;
+		}
 
-		const targetAttemptId = activeShell.attemptId;
+		const capturedShell = activeShell;
+		const targetAttemptId = capturedShell.attemptId;
 		const scratchSnap = scratchpadDraft.dirty
 			? { value: scratchpadDraft.value, rev: scratchpadDraft.localRev }
 			: null;
@@ -345,16 +373,28 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		}
 
 		if (!scratchSnap && subpartSnaps.length === 0) {
-			if (activeShell?.attemptId === targetAttemptId) {
+			if (!signal.aborted && activeShell === capturedShell) {
 				activeShell.setDraftStatus("Saved");
 			}
-			return Promise.resolve();
+			return mutationTail;
 		}
 
-		activeShell.setDraftStatus("Saving...");
+		if (!signal.aborted) {
+			capturedShell.setDraftStatus("Saving...");
+		}
 
 		const operation = enqueueMutation(async () => {
-			if (signal.aborted) return;
+			if (ctx.signal.aborted) return;
+			const effectiveScratch =
+				activeShell === capturedShell && !scratchpadDraft.dirty ? null : scratchSnap;
+			const effectiveSubparts =
+				activeShell === capturedShell
+					? subpartSnaps.filter((snap) => subpartDrafts.get(snap.subpartId)?.dirty)
+					: subpartSnaps;
+			if (!effectiveScratch && effectiveSubparts.length === 0) {
+				return;
+			}
+
 			const latest = getSnapshot();
 			if (!latest) throw new Error("Olympiad Studio state is not loaded.");
 			const existing = latest.attempts.find((entry) => entry.id === targetAttemptId);
@@ -362,7 +402,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				return;
 			}
 
-			const subpartPatches: SubpartAnswerPatch[] = subpartSnaps.map(
+			const subpartPatches: SubpartAnswerPatch[] = effectiveSubparts.map(
 				({ subpartId, derivation, finalAnswer, units }) => ({
 					subpartId,
 					derivation,
@@ -373,39 +413,40 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 			const result = await ctx.call<AttemptMutationOutput>("save-attempt-draft", {
 				attemptId: targetAttemptId,
-				...(scratchSnap ? { scratchpad: scratchSnap.value } : {}),
+				...(effectiveScratch ? { scratchpad: effectiveScratch.value } : {}),
 				...(subpartPatches.length > 0 ? { subpartAnswers: subpartPatches } : {}),
 				expectedRevision: latest.revisions.attempts,
 			});
 
-			if (signal.aborted) return;
-			syncClockOffset(result.serverNow);
-
-			if (activeShell?.attemptId === targetAttemptId) {
-				if (scratchSnap && scratchpadDraft.localRev === scratchSnap.rev) {
+			if (activeShell === capturedShell) {
+				if (effectiveScratch && scratchpadDraft.localRev === effectiveScratch.rev) {
 					scratchpadDraft.dirty = false;
 				}
-				for (const snap of subpartSnaps) {
+				for (const snap of effectiveSubparts) {
 					const current = subpartDrafts.get(snap.subpartId);
 					if (current && current.localRev === snap.rev) {
 						current.dirty = false;
 					}
 				}
-				if (hasDirtyEdits()) {
-					activeShell.setDraftStatus("Unsaved changes");
-					scheduleAutosave();
-				} else {
-					activeShell.setDraftStatus("Saved");
+				if (!signal.aborted) {
+					if (hasDirtyEdits()) {
+						activeShell.setDraftStatus("Unsaved changes");
+						scheduleAutosave();
+					} else {
+						activeShell.setDraftStatus("Saved");
+					}
 				}
 			}
 
+			if (signal.aborted) return;
+			syncClockOffset(result.serverNow);
 			publish(result.state);
 		});
 
 		return operation.catch((cause) => {
 			if (!signal.aborted) {
 				setWorkspaceError(errorMessage(cause));
-				if (activeShell?.attemptId === targetAttemptId) {
+				if (activeShell === capturedShell) {
 					activeShell.setDraftStatus("Save failed");
 				}
 			}
@@ -602,36 +643,46 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						clearAutosaveTimer();
 						const finalNotes = notesInput.value;
 
-						await enqueueMutation(async () => {
-							if (signal.aborted) return;
-							const latest = getSnapshot();
-							if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-							const scratchpadPatch = scratchpadDraft.dirty ? scratchpadDraft.value : undefined;
-							const subpartPatches: SubpartAnswerPatch[] = [];
-							for (const [subpartId, draft] of subpartDrafts.entries()) {
-								if (draft.dirty) {
-									subpartPatches.push({
-										subpartId,
-										derivation: draft.derivation,
-										finalAnswer: draft.finalAnswer,
-										units: draft.units,
-									});
+						try {
+							await enqueueMutation(async () => {
+								if (signal.aborted) return;
+								const latest = getSnapshot();
+								if (!latest) throw new Error("Olympiad Studio state is not loaded.");
+								const capturedShell = activeShell;
+								const scratchpadPatch = scratchpadDraft.dirty ? scratchpadDraft.value : undefined;
+								const subpartPatches: SubpartAnswerPatch[] = [];
+								for (const [subpartId, draft] of subpartDrafts.entries()) {
+									if (draft.dirty) {
+										subpartPatches.push({
+											subpartId,
+											derivation: draft.derivation,
+											finalAnswer: draft.finalAnswer,
+											units: draft.units,
+										});
+									}
 								}
-							}
-							const result = await ctx.call<CompleteAttemptOutput>("complete-attempt", {
-								attemptId: attempt.id,
-								outcome: rawOutcome,
-								...(scratchpadPatch !== undefined ? { scratchpad: scratchpadPatch } : {}),
-								notes: finalNotes,
-								...(subpartPatches.length > 0 ? { subpartAnswers: subpartPatches } : {}),
-								expectedRevision: latest.revisions.attempts,
+								const result = await ctx.call<CompleteAttemptOutput>("complete-attempt", {
+									attemptId: attempt.id,
+									outcome: rawOutcome,
+									...(scratchpadPatch !== undefined ? { scratchpad: scratchpadPatch } : {}),
+									notes: finalNotes,
+									...(subpartPatches.length > 0 ? { subpartAnswers: subpartPatches } : {}),
+									expectedRevision: latest.revisions.attempts,
+								});
+								if (signal.aborted) return;
+								syncClockOffset(result.serverNow);
+								if (activeShell === capturedShell) {
+									scratchpadDraft.dirty = false;
+									subpartDrafts.clear();
+								}
+								publish(result.state);
 							});
-							if (signal.aborted) return;
-							syncClockOffset(result.serverNow);
-							scratchpadDraft.dirty = false;
-							subpartDrafts.clear();
-							publish(result.state);
-						});
+						} catch (cause) {
+							if (!signal.aborted && hasDirtyEdits()) {
+								scheduleAutosave();
+							}
+							throw cause;
+						}
 
 						if (!dialogSignal.aborted) {
 							close();
@@ -653,6 +704,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const shellScope = lifetime(signal);
 		const shellSignal = shellScope.signal;
 		const readOnly = initialAttempt.status !== "in_progress";
+		const showUnits = initialTask.trackId === "IPhO";
 
 		scratchpadDraft = { value: initialAttempt.scratchpad, dirty: false, localRev: 0 };
 		subpartDrafts.clear();
@@ -660,7 +712,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			subpartDrafts.set(entry.subpartId, {
 				derivation: entry.derivation,
 				finalAnswer: entry.finalAnswer,
-				units: entry.units,
+				units: showUnits ? entry.units : "",
 				dirty: false,
 				localRev: 0,
 			});
@@ -668,6 +720,24 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		let latestAttempt = initialAttempt;
 		let latestTask = initialTask;
+
+		function runAttemptMutation<T extends AttemptMutationOutput>(
+			operation: string,
+			buildInput: (expectedRevision: number) => Record<string, unknown>,
+			onSuccess?: (result: T) => void,
+		): Promise<T | undefined> {
+			return enqueueMutation(async () => {
+				if (shellSignal.aborted) return undefined;
+				const latest = getSnapshot();
+				if (!latest) throw new Error("Olympiad Studio state is not loaded.");
+				const res = await ctx.call<T>(operation, buildInput(latest.revisions.attempts));
+				if (shellSignal.aborted) return undefined;
+				syncClockOffset(res.serverNow);
+				onSuccess?.(res);
+				publish(res.state);
+				return res;
+			});
+		}
 
 		const headerCard = el("section", "os-attempt-header");
 		const headerTop = el("div", "os-attempt-header-top");
@@ -730,6 +800,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const strictAlertBanner = el("div", "os-budget-alert");
 		strictAlertBanner.hidden = true;
+		const strictAlertText = el("span", "os-budget-alert-text");
+		const strictAlertOvertime = el("span", "os-budget-overtime");
+		strictAlertBanner.append(strictAlertText, strictAlertOvertime);
+		let strictAlertShown = false;
 
 		const pausedBanner = el("p", "os-paused-banner", "Timer paused — active time is frozen while wall clock continues.");
 		pausedBanner.hidden = true;
@@ -791,18 +865,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						setWorkspaceError("");
 						try {
 							await flushDirtyDraftsInternal(true);
-							await enqueueMutation(async () => {
-								if (shellSignal.aborted) return;
-								const latest = getSnapshot();
-								if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-								const res = await ctx.call<AttemptMutationOutput>("pause-attempt", {
+							await runAttemptMutation<AttemptMutationOutput>(
+								"pause-attempt",
+								(expectedRevision) => ({
 									attemptId: attempt.id,
-									expectedRevision: latest.revisions.attempts,
-								});
-								if (shellSignal.aborted) return;
-								syncClockOffset(res.serverNow);
-								publish(res.state);
-							});
+									expectedRevision,
+								}),
+							);
 						} catch (cause) {
 							if (!shellSignal.aborted) {
 								setWorkspaceError(errorMessage(cause));
@@ -820,18 +889,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					async () => {
 						setWorkspaceError("");
 						try {
-							await enqueueMutation(async () => {
-								if (shellSignal.aborted) return;
-								const latest = getSnapshot();
-								if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-								const res = await ctx.call<AttemptMutationOutput>("resume-attempt", {
+							await runAttemptMutation<AttemptMutationOutput>(
+								"resume-attempt",
+								(expectedRevision) => ({
 									attemptId: attempt.id,
-									expectedRevision: latest.revisions.attempts,
-								});
-								if (shellSignal.aborted) return;
-								syncClockOffset(res.serverNow);
-								publish(res.state);
-							});
+									expectedRevision,
+								}),
+							);
 						} catch (cause) {
 							if (!shellSignal.aborted) {
 								setWorkspaceError(errorMessage(cause));
@@ -907,14 +971,25 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			pausedBanner.hidden = readOnly || !snap.paused;
 
 			if (attempt.timer.strictTimed && snap.budgetElapsed) {
-				strictAlertBanner.textContent = `Target Tier time budget elapsed (+${formatDurationMs(snap.overtimeMs)} overtime).`;
-				strictAlertBanner.setAttribute("role", "alert");
-				strictAlertBanner.hidden = false;
+				if (!strictAlertShown) {
+					strictAlertShown = true;
+					strictAlertText.setAttribute("role", "alert");
+					strictAlertText.textContent = "Target Tier time budget elapsed.";
+					strictAlertBanner.hidden = false;
+				}
+				const nextOvertime = ` (+${formatDurationMs(snap.overtimeMs)} overtime)`;
+				if (strictAlertOvertime.textContent !== nextOvertime) {
+					strictAlertOvertime.textContent = nextOvertime;
+				}
 				overtimeNotice.hidden = true;
 			} else {
-				strictAlertBanner.hidden = true;
-				strictAlertBanner.textContent = "";
-				strictAlertBanner.removeAttribute("role");
+				if (strictAlertShown || !strictAlertBanner.hidden) {
+					strictAlertShown = false;
+					strictAlertBanner.hidden = true;
+					strictAlertText.removeAttribute("role");
+					strictAlertText.textContent = "";
+					strictAlertOvertime.textContent = "";
+				}
 				if (!attempt.timer.strictTimed && !readOnly && snap.budgetElapsed) {
 					overtimeNotice.textContent = `Target Tier time budget reached (+${formatDurationMs(snap.overtimeMs)} overtime). Flexible mode continues without blocking.`;
 					overtimeNotice.hidden = false;
@@ -936,8 +1011,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			initialTask.statement,
 			shellSignal,
 		);
+		let lastStatementText = initialTask.statement;
 		const refDiagramsHost = el("div", "os-diagrams-grid");
+		let lastRefDiagramsSig: string | null = null;
 		const renderReferenceDiagrams = (task: PublicTaskView): void => {
+			const sig = referenceDiagramsSignature(task.diagrams);
+			if (sig === lastRefDiagramsSig) return;
+			lastRefDiagramsSig = sig;
 			refDiagramsHost.replaceChildren();
 			if (task.diagrams.length === 0) {
 				refDiagramsHost.hidden = true;
@@ -991,10 +1071,11 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			partHeaderRow.append(partTitleEl, partPointsEl);
 
 			const promptContainer = el("div", "os-subpart-prompt");
+			let lastSubpartPromptText = initialTask.subparts[0]?.prompt ?? "";
 			const subpartPromptPreview = mountMarkdownBlock(
 				ctx.ui,
 				promptContainer,
-				initialTask.subparts[0]?.prompt ?? "",
+				lastSubpartPromptText,
 				shellSignal,
 			);
 
@@ -1010,12 +1091,18 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			const derivationPreviewPane = el("div", "os-editor-pane");
 			derivationPreviewPane.append(el("span", "os-label", "Live LaTeX preview"));
 			const derivationPreviewBox = el("div", "os-markdown-preview");
+			let lastSubpartDerivationText = "";
 			const subpartDerivationPreview = mountMarkdownBlock(
 				ctx.ui,
 				derivationPreviewBox,
-				"",
+				lastSubpartDerivationText,
 				shellSignal,
 			);
+			const updateSubpartDerivationPreview = (text: string): void => {
+				if (text === lastSubpartDerivationText) return;
+				lastSubpartDerivationText = text;
+				subpartDerivationPreview.update({ text });
+			};
 			derivationPreviewPane.append(derivationPreviewBox);
 			derivationGrid.append(derivationWritePane, derivationPreviewPane);
 
@@ -1028,13 +1115,16 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			finalAnswerInput.readOnly = readOnly;
 			wrapField(answerRow, "Final answer / expression", finalAnswerInput);
 
-			const unitsInput = el("input", "os-input");
-			unitsInput.type = "text";
-			unitsInput.name = "subpartUnits";
-			unitsInput.placeholder = "m/s^2, J, N·m";
-			unitsInput.disabled = readOnly;
-			unitsInput.readOnly = readOnly;
-			wrapField(answerRow, "Units", unitsInput);
+			let unitsInput: HTMLInputElement | null = null;
+			if (showUnits) {
+				unitsInput = el("input", "os-input");
+				unitsInput.type = "text";
+				unitsInput.name = "subpartUnits";
+				unitsInput.placeholder = "m/s^2, J, N·m";
+				unitsInput.disabled = readOnly;
+				unitsInput.readOnly = readOnly;
+				wrapField(answerRow, "Units", unitsInput);
+			}
 
 			panel.append(partHeaderRow, promptContainer, derivationGrid, answerRow);
 
@@ -1045,7 +1135,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				const created: SubpartDraft = {
 					derivation: saved?.derivation ?? "",
 					finalAnswer: saved?.finalAnswer ?? "",
-					units: saved?.units ?? "",
+					units: showUnits ? (saved?.units ?? "") : "",
 					dirty: false,
 					localRev: 0,
 				};
@@ -1058,7 +1148,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				return (
 					draft.derivation.trim().length > 0 ||
 					draft.finalAnswer.trim().length > 0 ||
-					draft.units.trim().length > 0
+					(showUnits && draft.units.trim().length > 0)
 				);
 			};
 
@@ -1095,14 +1185,23 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				partTitleEl.textContent = activePart.label;
 				partPointsEl.textContent =
 					activePart.maxPoints !== undefined ? `${activePart.maxPoints} pts` : "";
-				subpartPromptPreview.update({ text: activePart.prompt });
+				if (activePart.prompt !== lastSubpartPromptText) {
+					lastSubpartPromptText = activePart.prompt;
+					subpartPromptPreview.update({ text: activePart.prompt });
+				}
 
 				const draft = getEffectiveSubpart(activePart.id, latestAttempt);
 				if (forceFields || !draft.dirty) {
-					derivationTextarea.value = draft.derivation;
-					finalAnswerInput.value = draft.finalAnswer;
-					unitsInput.value = draft.units;
-					subpartDerivationPreview.update({ text: draft.derivation });
+					if (derivationTextarea.value !== draft.derivation) {
+						derivationTextarea.value = draft.derivation;
+					}
+					if (finalAnswerInput.value !== draft.finalAnswer) {
+						finalAnswerInput.value = draft.finalAnswer;
+					}
+					if (unitsInput && unitsInput.value !== draft.units) {
+						unitsInput.value = draft.units;
+					}
+					updateSubpartDerivationPreview(draft.derivation);
 				}
 				refreshSubpartDots(latestAttempt, latestTask);
 			};
@@ -1164,9 +1263,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				const draft = getEffectiveSubpart(activeSubpartId, latestAttempt);
 				draft[field] = value;
 				draft.dirty = true;
-				draft.localRev += 1;
+				nextDraftRev += 1;
+				draft.localRev = nextDraftRev;
 				if (field === "derivation") {
-					subpartDerivationPreview.update({ text: value });
+					updateSubpartDerivationPreview(value);
 				}
 				refreshSubpartDots(latestAttempt, latestTask);
 				draftStatusEl.textContent = "Unsaved changes";
@@ -1183,11 +1283,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				() => onSubpartEdit("finalAnswer", finalAnswerInput.value),
 				{ signal: shellSignal },
 			);
-			unitsInput.addEventListener(
-				"input",
-				() => onSubpartEdit("units", unitsInput.value),
-				{ signal: shellSignal },
-			);
+			if (unitsInput) {
+				const unitsField = unitsInput;
+				unitsField.addEventListener(
+					"input",
+					() => onSubpartEdit("units", unitsField.value),
+					{ signal: shellSignal },
+				);
+			}
 
 			syncSubpartsFromAttempt = (attempt: AttemptRecord, task: PublicTaskView): void => {
 				for (const part of task.subparts) {
@@ -1197,7 +1300,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					subpartDrafts.set(part.id, {
 						derivation: saved?.derivation ?? "",
 						finalAnswer: saved?.finalAnswer ?? "",
-						units: saved?.units ?? "",
+						units: showUnits ? (saved?.units ?? "") : "",
 						dirty: false,
 						localRev: existing?.localRev ?? 0,
 					});
@@ -1236,12 +1339,18 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const scratchpadPreviewPane = el("div", "os-editor-pane");
 		const scratchpadPreviewBox = el("div", "os-markdown-preview os-scratchpad-preview");
+		let lastScratchpadPreviewText = initialAttempt.scratchpad;
 		const scratchpadPreview: PluginWidgetHandle<PluginMarkdownProps> = mountMarkdownBlock(
 			ctx.ui,
 			scratchpadPreviewBox,
-			initialAttempt.scratchpad,
+			lastScratchpadPreviewText,
 			shellSignal,
 		);
+		const updateScratchpadPreview = (text: string): void => {
+			if (text === lastScratchpadPreviewText) return;
+			lastScratchpadPreviewText = text;
+			scratchpadPreview.update({ text });
+		};
 		scratchpadPreviewPane.append(scratchpadPreviewBox);
 		scratchpadGrid.append(scratchpadWritePane, scratchpadPreviewPane);
 
@@ -1282,8 +1391,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				if (readOnly || shellSignal.aborted) return;
 				scratchpadDraft.value = scratchpadTextarea.value;
 				scratchpadDraft.dirty = true;
-				scratchpadDraft.localRev += 1;
-				scratchpadPreview.update({ text: scratchpadDraft.value });
+				nextDraftRev += 1;
+				scratchpadDraft.localRev = nextDraftRev;
+				updateScratchpadPreview(scratchpadDraft.value);
 				draftStatusEl.textContent = "Unsaved changes";
 				scheduleAutosave();
 			},
@@ -1346,22 +1456,19 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					const subpartId =
 						obsSubpartSelect && obsSubpartSelect.value ? obsSubpartSelect.value : undefined;
 					try {
-						await enqueueMutation(async () => {
-							if (shellSignal.aborted) return;
-							const latest = getSnapshot();
-							if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-							const res = await ctx.call<AddAttemptObservationOutput>("add-attempt-observation", {
+						await runAttemptMutation<AddAttemptObservationOutput>(
+							"add-attempt-observation",
+							(expectedRevision) => ({
 								attemptId: latestAttempt.id,
 								kind,
 								text,
 								...(subpartId ? { subpartId } : {}),
-								expectedRevision: latest.revisions.attempts,
-							});
-							if (shellSignal.aborted) return;
-							syncClockOffset(res.serverNow);
-							obsTextarea.value = "";
-							publish(res.state);
-						});
+								expectedRevision,
+							}),
+							() => {
+								obsTextarea.value = "";
+							},
+						);
 					} catch (cause) {
 						if (!shellSignal.aborted) {
 							obsError.textContent = errorMessage(cause);
@@ -1381,7 +1488,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		observationsSection.append(obsListHost);
 
 		let obsListScope = lifetime(shellSignal);
-		let lastObsSig = "__uninitialized__";
+		let lastObsSig: string | null = null;
 		const renderObservations = (attempt: AttemptRecord, task: PublicTaskView): void => {
 			const sig = observationsSignature(attempt.observations);
 			if (sig === lastObsSig) return;
@@ -1423,19 +1530,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						async () => {
 							setWorkspaceError("");
 							try {
-								await enqueueMutation(async () => {
-									if (shellSignal.aborted) return;
-									const latest = getSnapshot();
-									if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-									const res = await ctx.call<AttemptMutationOutput>("remove-attempt-observation", {
+								await runAttemptMutation<AttemptMutationOutput>(
+									"remove-attempt-observation",
+									(expectedRevision) => ({
 										attemptId: latestAttempt.id,
 										observationId: obs.id,
-										expectedRevision: latest.revisions.attempts,
-									});
-									if (shellSignal.aborted) return;
-									syncClockOffset(res.serverNow);
-									publish(res.state);
-								});
+										expectedRevision,
+									}),
+								);
 							} catch (cause) {
 								if (!shellSignal.aborted) {
 									setWorkspaceError(errorMessage(cause));
@@ -1490,26 +1592,23 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					const caption = captionInput.value.trim();
 					const subpartId =
 						mediaSubpartSelect && mediaSubpartSelect.value ? mediaSubpartSelect.value : undefined;
-					void readImageFileAsDataUrl(file, shellSignal)
+					void readImageFileAsDataUrl(file, shellSignal, "Attachment")
 						.then(({ mimeType, dataUrl }) =>
-							enqueueMutation(async () => {
-								if (shellSignal.aborted) return;
-								const latest = getSnapshot();
-								if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-								const res = await ctx.call<AddAttemptAttachmentOutput>("add-attempt-attachment", {
+							runAttemptMutation<AddAttemptAttachmentOutput>(
+								"add-attempt-attachment",
+								(expectedRevision) => ({
 									attemptId: latestAttempt.id,
 									kind: "photo",
 									src: dataUrl,
 									mimeType,
 									caption,
 									...(subpartId ? { subpartId } : {}),
-									expectedRevision: latest.revisions.attempts,
-								});
-								if (shellSignal.aborted) return;
-								syncClockOffset(res.serverNow);
-								captionInput.value = "";
-								publish(res.state);
-							}),
+									expectedRevision,
+								}),
+								() => {
+									captionInput.value = "";
+								},
+							),
 						)
 						.catch((cause) => {
 							if (!shellSignal.aborted) {
@@ -1552,25 +1651,24 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						ctx,
 						parentSignal: shellSignal,
 						subparts: latestTask.subparts,
+						initialCaption: captionInput.value.trim(),
 						...(initialPart ? { initialSubpartId: initialPart } : {}),
 						onSave: async (payload) => {
-							await enqueueMutation(async () => {
-								if (shellSignal.aborted) return;
-								const latest = getSnapshot();
-								if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-								const res = await ctx.call<AddAttemptAttachmentOutput>("add-attempt-attachment", {
+							await runAttemptMutation<AddAttemptAttachmentOutput>(
+								"add-attempt-attachment",
+								(expectedRevision) => ({
 									attemptId: latestAttempt.id,
 									kind: "sketch",
 									src: payload.dataUrl,
 									mimeType: payload.mimeType,
 									caption: payload.caption,
 									...(payload.subpartId ? { subpartId: payload.subpartId } : {}),
-									expectedRevision: latest.revisions.attempts,
-								});
-								if (shellSignal.aborted) return;
-								syncClockOffset(res.serverNow);
-								publish(res.state);
-							});
+									expectedRevision,
+								}),
+								() => {
+									captionInput.value = "";
+								},
+							);
 						},
 					});
 				},
@@ -1586,7 +1684,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		mediaSection.append(galleryHost);
 
 		let galleryScope = lifetime(shellSignal);
-		let lastAttSig = "__uninitialized__";
+		let lastAttSig: string | null = null;
 		const renderAttachments = (attempt: AttemptRecord, task: PublicTaskView): void => {
 			const sig = attachmentsSignature(attempt.attachments);
 			if (sig === lastAttSig) return;
@@ -1648,19 +1746,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						async () => {
 							setWorkspaceError("");
 							try {
-								await enqueueMutation(async () => {
-									if (shellSignal.aborted) return;
-									const latest = getSnapshot();
-									if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-									const res = await ctx.call<AttemptMutationOutput>("remove-attempt-attachment", {
+								await runAttemptMutation<AttemptMutationOutput>(
+									"remove-attempt-attachment",
+									(expectedRevision) => ({
 										attemptId: latestAttempt.id,
 										attachmentId: att.id,
-										expectedRevision: latest.revisions.attempts,
-									});
-									if (shellSignal.aborted) return;
-									syncClockOffset(res.serverNow);
-									publish(res.state);
-								});
+										expectedRevision,
+									}),
+								);
 							} catch (cause) {
 								if (!shellSignal.aborted) {
 									setWorkspaceError(errorMessage(cause));
@@ -1692,13 +1785,16 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			syncTimerModeControls(attempt);
 			updateCompletedSummary(attempt);
 			updateTimer(attempt);
-			statementPreview.update({ text: task.statement });
+			if (task.statement !== lastStatementText) {
+				lastStatementText = task.statement;
+				statementPreview.update({ text: task.statement });
+			}
 			renderReferenceDiagrams(task);
 
 			if (!scratchpadDraft.dirty && scratchpadTextarea.value !== attempt.scratchpad) {
 				scratchpadDraft.value = attempt.scratchpad;
 				scratchpadTextarea.value = attempt.scratchpad;
-				scratchpadPreview.update({ text: attempt.scratchpad });
+				updateScratchpadPreview(attempt.scratchpad);
 			}
 
 			syncSubpartsFromAttempt?.(attempt, task);
@@ -1793,5 +1889,6 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		},
 		openAttempt,
 		flushDirtyDrafts,
+		setVisible,
 	};
 }

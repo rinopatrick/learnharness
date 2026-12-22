@@ -246,6 +246,14 @@ export interface ReadTaskSpoilerOutput {
 	spoiler: RevealedSpoilerPayload;
 }
 
+export interface AttemptMutationOutput {
+	state: StudioState;
+	attempt: AttemptRecord;
+	task: PublicTaskView;
+	timerSnapshot: AttemptTimerSnapshot;
+	serverNow: string;
+}
+
 export interface StartAttemptInput {
 	taskId: string;
 	notes?: string;
@@ -254,13 +262,7 @@ export interface StartAttemptInput {
 	expectedRevision: number;
 }
 
-export interface StartAttemptOutput {
-	state: StudioState;
-	attempt: AttemptRecord;
-	task: PublicTaskView;
-	timerSnapshot: AttemptTimerSnapshot;
-	serverNow: string;
-}
+export type StartAttemptOutput = AttemptMutationOutput;
 
 export interface CompleteAttemptInput {
 	attemptId: string;
@@ -272,13 +274,7 @@ export interface CompleteAttemptInput {
 	expectedRevision: number;
 }
 
-export interface CompleteAttemptOutput {
-	state: StudioState;
-	attempt: AttemptRecord;
-	task: PublicTaskView;
-	timerSnapshot: AttemptTimerSnapshot;
-	serverNow: string;
-}
+export type CompleteAttemptOutput = AttemptMutationOutput;
 
 export interface GetAttemptInput {
 	attemptId: string;
@@ -300,14 +296,6 @@ export interface PauseAttemptInput {
 export interface ResumeAttemptInput {
 	attemptId: string;
 	expectedRevision: number;
-}
-
-export interface AttemptMutationOutput {
-	state: StudioState;
-	attempt: AttemptRecord;
-	task: PublicTaskView;
-	timerSnapshot: AttemptTimerSnapshot;
-	serverNow: string;
 }
 
 export interface SaveAttemptDraftInput {
