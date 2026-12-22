@@ -21,6 +21,7 @@ import type {
 	ObservationKind,
 	SubpartAnswerPatch,
 } from "./attempts.ts";
+import type { AttemptHintRecord, HintGateState, HintRung } from "./hints.ts";
 import type { DiagramMimeType } from "./media.ts";
 import type {
 	PublicTaskView,
@@ -342,6 +343,28 @@ export interface RemoveAttemptAttachmentInput {
 	attemptId: string;
 	attachmentId: string;
 	expectedRevision: number;
+}
+
+export interface RequestStagedHintInput {
+	attemptId: string;
+	expectedRevision: number;
+	rung?: HintRung;
+	subpartId?: string;
+	requestId?: string;
+}
+
+export interface RequestStagedHintOutput extends AttemptMutationOutput {
+	hint: AttemptHintRecord;
+	hintGate: HintGateState;
+	presolveGenerated: boolean;
+}
+
+export interface CancelStagedHintInput {
+	attemptId: string;
+}
+
+export interface CancelStagedHintOutput {
+	cancelled: boolean;
 }
 
 export interface CarrySpoilerFlags {

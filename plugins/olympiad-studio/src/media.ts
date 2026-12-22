@@ -61,10 +61,34 @@ function decodedBase64Bytes(payload: string): number | null {
 	return decodedBytes > 0 ? decodedBytes : null;
 }
 
+export interface ParsedBase64DataImage {
+	readonly mimeType: DiagramMimeType;
+	readonly data: string;
+	readonly decodedBytes: number;
+}
+
 export function estimateDataUriBytes(src: string): number | null {
 	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
 	if (!dataMatch) return null;
 	return decodedBase64Bytes(dataMatch[2] ?? "");
+}
+
+export function parseBase64DataImageUri(src: unknown): ParsedBase64DataImage | null {
+	if (typeof src !== "string" || src.length === 0) return null;
+	if (CONTROL_CHAR_PATTERN.test(src) || WHITESPACE_PATTERN.test(src) || src.includes("\\")) {
+		return null;
+	}
+	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
+	if (!dataMatch) return null;
+	const mimeType = dataMatch[1] as DiagramMimeType;
+	const data = dataMatch[2] ?? "";
+	const decodedBytes = decodedBase64Bytes(data);
+	if (decodedBytes === null || decodedBytes > MAX_DIAGRAM_BYTES) return null;
+	return {
+		mimeType,
+		data,
+		decodedBytes,
+	};
 }
 
 export function isValidCspImageSrc(src: unknown, mimeType?: DiagramMimeType): src is string {
@@ -73,14 +97,11 @@ export function isValidCspImageSrc(src: unknown, mimeType?: DiagramMimeType): sr
 		return false;
 	}
 
-	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
-	if (dataMatch) {
-		const detectedMime = dataMatch[1] as DiagramMimeType;
-		const decodedBytes = decodedBase64Bytes(dataMatch[2] ?? "");
-		if (decodedBytes === null || decodedBytes > MAX_DIAGRAM_BYTES) return false;
-		if (mimeType !== undefined && detectedMime !== mimeType) return false;
-		return true;
+	const parsedData = parseBase64DataImageUri(src);
+	if (parsedData !== null) {
+		return mimeType === undefined || parsedData.mimeType === mimeType;
 	}
+	if (src.startsWith("data:")) return false;
 
 	if (src.length > MAX_WORKSPACE_PATH_LENGTH) return false;
 	const pathMatch = SELF_IMAGE_PATH_PATTERN.exec(src);

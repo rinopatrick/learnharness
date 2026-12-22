@@ -15,6 +15,7 @@ import {
 	isAttemptAttachmentKind,
 	isObservationKind,
 	pauseAttemptRecord,
+	recordAttemptHint,
 	removeAttemptAttachment,
 	removeAttemptObservation,
 	resumeAttemptRecord,
@@ -23,6 +24,15 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import { computeGraphCoverageByTrack } from "./coverage.ts";
+import {
+	HINT_RUNGS,
+	MAX_HINTS_PER_ATTEMPT,
+	cloneAttemptHintRecord,
+	computeHintGateState,
+	isHintRung,
+	isValidHintRequestId,
+	removePresolveForTask,
+} from "./hints.ts";
 import {
 	OLYMPIAD_MODEL_ROLES,
 	TIER_DEFINITIONS,
@@ -75,6 +85,7 @@ import type {
 	AddAttemptObservationOutput,
 	AddNodeOutput,
 	AttemptMutationOutput,
+	CancelStagedHintOutput,
 	CommitParserDraftOutput,
 	CompleteAttemptOutput,
 	ConfirmTaskSpoilerUnlockOutput,
@@ -88,6 +99,7 @@ import type {
 	ModelRoutingSlotSummary,
 	ModelRoutingStateOutput,
 	ReadTaskSpoilerOutput,
+	RequestStagedHintOutput,
 	RequestTaskSpoilerUnlockOutput,
 	StartAttemptOutput,
 	StartParserDraftOutput,
@@ -96,6 +108,7 @@ import type {
 	StudioState,
 	UpdateTaskOutput,
 } from "./protocol.ts";
+import { createSearchCoachService } from "./search-coach.ts";
 import {
 	VersionConflictError,
 	createOlympiadStores,
@@ -138,6 +151,7 @@ export interface BackendClock {
 
 export interface ActivateBackendOptions {
 	readonly clock?: BackendClock;
+	readonly coachTimeoutMs?: number;
 }
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
@@ -147,6 +161,8 @@ const SPOILER_UNLOCK_WARNING =
 const PARSER_MAX_TURNS = 4;
 const PARSER_TIMEOUT_MS = 120_000;
 const MAX_DRAFT_MUTATION_ATTEMPTS = 4;
+const MAX_PRESOLVE_WRITE_ATTEMPTS = 4;
+const MAX_HINT_COMMIT_ATTEMPTS = 4;
 const MAX_FILTER_QUERY_LENGTH = 500;
 const MAX_REQUEST_ID_LENGTH = 120;
 
@@ -424,6 +440,7 @@ export function activate(
 	const unlockTokens = new Map<string, PendingSpoilerUnlockToken>();
 	const activeDraftWatchers = new Map<string, () => void>();
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
+	const inFlightHints = new Set<string>();
 	const unregisters: Array<() => void> = [];
 
 	const hasWorkers =
@@ -432,6 +449,32 @@ export function activate(
 	function assertActive(): void {
 		if (disposed || ctx.signal.aborted) {
 			throw new Error("Olympiad Studio backend is not active.");
+		}
+	}
+
+	const searchCoach = createSearchCoachService({
+		ctx,
+		stores,
+		nowIso,
+		assertActive,
+		...(options?.coachTimeoutMs !== undefined ? { timeoutMs: options.coachTimeoutMs } : {}),
+	});
+
+	function cleanupPresolveForTaskIfPresent(taskId: string): void {
+		for (let attempt = 0; attempt < MAX_PRESOLVE_WRITE_ATTEMPTS; attempt++) {
+			const envelope = stores.presolves.read();
+			if (!envelope || !envelope.value.some((record) => record.taskId === taskId)) {
+				return;
+			}
+			try {
+				stores.presolves.write(envelope.revision, removePresolveForTask(envelope.value, taskId));
+				return;
+			} catch (error) {
+				if (error instanceof VersionConflictError && attempt < MAX_PRESOLVE_WRITE_ATTEMPTS - 1) {
+					continue;
+				}
+				throw error;
+			}
 		}
 	}
 
@@ -1397,6 +1440,9 @@ export function activate(
 				expectedRevision,
 				current.tasks.value.map((task) => (task.id === taskId ? updated : task)),
 			);
+			if (existing.spoilerVault === undefined && updated.spoilerVault !== undefined) {
+				cleanupPresolveForTaskIfPresent(taskId);
+			}
 			emitChanged({ kind: "tasks", trackId: updated.trackId, taskId: updated.id });
 			const state = buildState();
 			return {
@@ -1451,6 +1497,7 @@ export function activate(
 				expectedTasksRevision,
 				current.tasks.value.filter((task) => task.id !== taskId),
 			);
+			cleanupPresolveForTaskIfPresent(taskId);
 			deleteUnlockTokensForTask(taskId);
 			emitChanged({ kind: "tasks", trackId: existing.trackId, taskId: existing.id });
 			return { state: buildState() };
@@ -1865,6 +1912,238 @@ export function activate(
 	);
 
 	unregisters.push(
+		ctx.handle("request-staged-hint", async (input): Promise<RequestStagedHintOutput> => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "expectedRevision", "rung", "subpartId", "requestId"],
+				"request-staged-hint",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "request-staged-hint");
+			const expectedRevision = requireExpectedRevision(record, "request-staged-hint");
+			let requestedRung: (typeof HINT_RUNGS)[number] | undefined;
+			if (record.rung !== undefined) {
+				if (!isHintRung(record.rung)) {
+					throw new Error(
+						`Invalid input for "request-staged-hint": rung must be one of ${HINT_RUNGS.join(", ")}.`,
+					);
+				}
+				requestedRung = record.rung;
+			}
+			let subpartId: string | undefined;
+			if (record.subpartId !== undefined) {
+				if (!isValidNodeId(record.subpartId)) {
+					throw new Error('Invalid input for "request-staged-hint": subpartId must be a valid ID.');
+				}
+				subpartId = record.subpartId;
+			}
+			let requestId: string;
+			if (record.requestId !== undefined) {
+				if (!isValidHintRequestId(record.requestId)) {
+					throw new Error(
+						'Invalid input for "request-staged-hint": requestId must be 1-96 characters matching [A-Za-z0-9_-].',
+					);
+				}
+				requestId = record.requestId;
+			} else {
+				requestId = `hint_${randomUUID().replace(/-/g, "")}`;
+			}
+
+			if (inFlightHints.has(attemptId)) {
+				throw new Error(
+					`A staged hint request is already in progress for attempt "${attemptId}".`,
+				);
+			}
+
+			const current = stores.loadAll();
+			const attempt = current.attempts.value.find((entry) => entry.id === attemptId);
+			if (!attempt) {
+				throw new Error(`Attempt "${attemptId}" not found.`);
+			}
+			const task = current.tasks.value.find((entry) => entry.id === attempt.taskId);
+			if (!task) {
+				throw new Error(`Task "${attempt.taskId}" not found for attempt "${attemptId}".`);
+			}
+
+			const existingByRequest = attempt.hints.find((entry) => entry.requestId === requestId);
+			if (existingByRequest) {
+				if (requestedRung !== undefined && existingByRequest.rung !== requestedRung) {
+					throw new Error(
+						`Conflicting hint requestId "${requestId}": already delivered rung "${existingByRequest.rung}", not "${requestedRung}".`,
+					);
+				}
+				if ((existingByRequest.subpartId ?? undefined) !== subpartId) {
+					throw new Error(
+						`Conflicting hint requestId "${requestId}": already delivered for subpart "${existingByRequest.subpartId ?? "(none)"}", not "${subpartId ?? "(none)"}".`,
+					);
+				}
+				const replayNowMs = nowMs();
+				const replayNowIso = new Date(replayNowMs).toISOString();
+				return {
+					state: buildState(replayNowIso),
+					attempt,
+					task: toPublicTaskView(task, current.attempts.value),
+					timerSnapshot: computeTimerSnapshot(attempt.timer, replayNowMs),
+					serverNow: replayNowIso,
+					hint: cloneAttemptHintRecord(existingByRequest),
+					hintGate: computeHintGateState(attempt),
+					presolveGenerated: false,
+				};
+			}
+
+			if (current.attempts.revision !== expectedRevision) {
+				throw new VersionConflictError(
+					"attempts.json",
+					expectedRevision,
+					current.attempts.revision,
+				);
+			}
+
+			if (subpartId !== undefined && !task.subparts.some((part) => part.id === subpartId)) {
+				throw new Error(`Subpart "${subpartId}" does not exist on task "${task.id}".`);
+			}
+
+			const gate = computeHintGateState(attempt);
+			if (gate.status === "attempt_closed") {
+				throw new Error(
+					`Attempt "${attemptId}" is already ${gate.attemptStatus} and cannot receive hints.`,
+				);
+			}
+			if (gate.status === "exhausted") {
+				throw new Error(
+					`Attempt "${attemptId}" has already exhausted all ${MAX_HINTS_PER_ATTEMPT} staged hints (H1-H4).`,
+				);
+			}
+			if (gate.status === "locked_needs_observation") {
+				throw new Error(gate.reason);
+			}
+			if (requestedRung !== undefined && requestedRung !== gate.nextRung) {
+				throw new Error(
+					`Expected next hint rung "${gate.nextRung}", received "${requestedRung}".`,
+				);
+			}
+
+			const targetRung = gate.nextRung;
+			const preflightHintsLength = attempt.hints.length;
+			const preflightTriggeringObservations = gate.triggeringObservations;
+			inFlightHints.add(attemptId);
+
+			try {
+				const coachResult = await searchCoach.requestStagedHint({
+					task,
+					attempt,
+					settings: current.settings.value,
+					rung: targetRung,
+					triggeringObservations: preflightTriggeringObservations,
+					requestId,
+					...(subpartId !== undefined ? { subpartId } : {}),
+				});
+
+				for (let commitTry = 0; commitTry < MAX_HINT_COMMIT_ATTEMPTS; commitTry++) {
+					assertActive();
+					const latest = stores.loadAll();
+					const latestAttempt = latest.attempts.value.find((entry) => entry.id === attemptId);
+					if (!latestAttempt) {
+						throw new Error(`Attempt "${attemptId}" no longer exists.`);
+					}
+					const latestTask = latest.tasks.value.find((entry) => entry.id === latestAttempt.taskId);
+					if (!latestTask) {
+						throw new Error(`Task "${latestAttempt.taskId}" no longer exists.`);
+					}
+					if (latestAttempt.status !== "in_progress") {
+						throw new Error(
+							`Attempt "${attemptId}" became ${latestAttempt.status} while generating staged hint ${targetRung}.`,
+						);
+					}
+					if (latestAttempt.hints.length !== preflightHintsLength) {
+						throw new Error(
+							`Attempt "${attemptId}" hint history changed while generating staged hint ${targetRung}.`,
+						);
+					}
+					const latestGate = computeHintGateState(latestAttempt);
+					if (latestGate.status !== "ready" || latestGate.nextRung !== targetRung) {
+						const detail =
+							latestGate.status === "locked_needs_observation"
+								? latestGate.reason
+								: `Hint gate state changed to "${latestGate.status}" while generating ${targetRung}.`;
+						throw new Error(detail);
+					}
+					if (
+						subpartId !== undefined &&
+						!latestTask.subparts.some((part) => part.id === subpartId)
+					) {
+						throw new Error(`Subpart "${subpartId}" no longer exists on task "${latestTask.id}".`);
+					}
+
+					const commitNowMs = nowMs();
+					const commitNowIso = new Date(commitNowMs).toISOString();
+					const { attempt: updatedAttempt, hint } = recordAttemptHint(latestTask, latestAttempt, {
+						id: `hint_${randomUUID()}`,
+						requestId,
+						rung: targetRung,
+						text: coachResult.text,
+						groundingSource: coachResult.groundingSource,
+						...(coachResult.presolveId !== undefined ? { presolveId: coachResult.presolveId } : {}),
+						...(subpartId !== undefined ? { subpartId } : {}),
+						deliveredAt: commitNowIso,
+						triggeringObservations: preflightTriggeringObservations,
+						visionMode: coachResult.visionMode,
+						inspectedAttachmentIds: coachResult.inspectedAttachmentIds,
+						...(coachResult.warnings.length > 0 ? { warnings: coachResult.warnings } : {}),
+						model: coachResult.model,
+						coachSessionId: coachResult.coachSessionId,
+					});
+
+					const nextAttempts = latest.attempts.value.map((entry) =>
+						entry.id === attemptId ? updatedAttempt : entry,
+					);
+					try {
+						stores.attempts.write(latest.attempts.revision, nextAttempts);
+					} catch (error) {
+						if (error instanceof VersionConflictError && commitTry < MAX_HINT_COMMIT_ATTEMPTS - 1) {
+							continue;
+						}
+						throw error;
+					}
+
+					emitChanged({
+						kind: "attempts",
+						trackId: latestTask.trackId,
+						taskId: latestTask.id,
+						attemptId: updatedAttempt.id,
+					});
+					const state = buildState(commitNowIso);
+					return {
+						state,
+						attempt: updatedAttempt,
+						task: toPublicTaskView(latestTask, nextAttempts),
+						timerSnapshot: computeTimerSnapshot(updatedAttempt.timer, commitNowMs),
+						serverNow: commitNowIso,
+						hint,
+						hintGate: computeHintGateState(updatedAttempt),
+						presolveGenerated: coachResult.presolveGenerated,
+					};
+				}
+
+				throw new Error(`Failed to commit staged hint "${targetRung}" due to concurrent attempt writes.`);
+			} finally {
+				inFlightHints.delete(attemptId);
+			}
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("cancel-staged-hint", (input): CancelStagedHintOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["attemptId"], "cancel-staged-hint");
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "cancel-staged-hint");
+			return {
+				cancelled: searchCoach.cancelAttemptHint(attemptId),
+			};
+		}),
+	);
+
+	unregisters.push(
 		ctx.handle("complete-attempt", (input): CompleteAttemptOutput => {
 			assertActive();
 			const record = requireInputObject(
@@ -1897,16 +2176,21 @@ export function activate(
 			const notes = record.notes;
 			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
 
-			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: completedAt }) =>
-				completeAttemptRecord(task, attempt, {
-					outcome,
-					...(hintsUsed !== undefined ? { hintsUsed } : {}),
-					...(scratchpad !== undefined ? { scratchpad } : {}),
-					...(notes !== undefined ? { notes } : {}),
-					...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
-					completedAt,
-				}),
+			const result = mutateAttempt(
+				attemptId,
+				expectedRevision,
+				({ attempt, task, nowIso: completedAt }) =>
+					completeAttemptRecord(task, attempt, {
+						outcome,
+						...(hintsUsed !== undefined ? { hintsUsed } : {}),
+						...(scratchpad !== undefined ? { scratchpad } : {}),
+						...(notes !== undefined ? { notes } : {}),
+						...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
+						completedAt,
+					}),
 			);
+			searchCoach.cancelAttemptHint(attemptId);
+			return result;
 		}),
 	);
 
@@ -2509,6 +2793,8 @@ export function activate(
 	const dispose = (): void => {
 		if (disposed) return;
 		disposed = true;
+		searchCoach.dispose();
+		inFlightHints.clear();
 		unlockTokens.clear();
 		inFlightDraftStarts.clear();
 		for (const cleanupWatcher of [...activeDraftWatchers.values()]) {

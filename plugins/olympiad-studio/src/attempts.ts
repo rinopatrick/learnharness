@@ -8,6 +8,30 @@ import {
 	type TrackId,
 } from "./domain.ts";
 import {
+	HINT_GROUNDING_SOURCES,
+	HINT_RUNGS,
+	HINT_VISION_MODES,
+	MAX_HINTS_PER_ATTEMPT,
+	MAX_HINT_INSPECTED_ATTACHMENTS,
+	MAX_HINT_TEXT_LENGTH,
+	MAX_HINT_WARNINGS,
+	MAX_HINT_WARNING_LENGTH,
+	cloneAttemptHintRecord,
+	computeHintGateState,
+	isHintGroundingSource,
+	isHintRung,
+	isHintVisionMode,
+	isValidAttemptHintList,
+	isValidHintModelMeta,
+	isValidHintRequestId,
+	type AttemptHintModelMeta,
+	type AttemptHintRecord,
+	type AttemptObservationSnapshot,
+	type HintGroundingSource,
+	type HintRung,
+	type HintVisionMode,
+} from "./hints.ts";
+import {
 	ALLOWED_DIAGRAM_MIME_TYPES,
 	MAX_DIAGRAM_CAPTION_LENGTH,
 	estimateDataUriBytes,
@@ -57,6 +81,7 @@ export const MAX_ATTEMPT_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024;
 export const MAX_SUBPART_DERIVATION_LENGTH = 30_000;
 export const MAX_SUBPART_FINAL_ANSWER_LENGTH = 1_000;
 export const MAX_SUBPART_UNITS_LENGTH = 80;
+export const COACH_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 const MAX_ATTEMPT_SUBPART_ANSWERS = 32;
 const FALLBACK_LEGACY_BUDGET_MINUTES = TIER_DEFINITIONS.T3.defaultSoloMinutes;
@@ -166,6 +191,8 @@ export interface AttemptRecordBase {
 	trackId: TrackId;
 	provenance: AttemptProvenance;
 	hintsUsed: number;
+	hints: AttemptHintRecord[];
+	coachSessionId?: string;
 	scratchpad: string;
 	notes: string;
 	observations: AttemptObservation[];
@@ -201,6 +228,44 @@ export interface AbandonedAttemptRecord extends AttemptRecordBase {
 
 export type AttemptRecord = ActiveAttemptRecord | CompletedAttemptRecord | AbandonedAttemptRecord;
 
+export interface LegacyAttemptRecordBaseV56 {
+	id: string;
+	taskId: string;
+	trackId: TrackId;
+	provenance: AttemptProvenance;
+	hintsUsed: number;
+	scratchpad: string;
+	notes: string;
+	observations: AttemptObservation[];
+	attachments: AttemptAttachment[];
+	subpartAnswers: SubpartAnswerEntry[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export type LegacyAttemptRecordV56 =
+	| (LegacyAttemptRecordBaseV56 & {
+			stage: AttemptActiveStage;
+			status: "in_progress";
+			outcome: "in_progress";
+			timer: ActiveAttemptTimer;
+			completedAt: null;
+	  })
+	| (LegacyAttemptRecordBaseV56 & {
+			stage: "completed";
+			status: "completed";
+			outcome: "solved" | "partial";
+			timer: StoppedAttemptTimer;
+			completedAt: string;
+	  })
+	| (LegacyAttemptRecordBaseV56 & {
+			stage: "abandoned";
+			status: "abandoned";
+			outcome: "abandoned";
+			timer: StoppedAttemptTimer;
+			completedAt: string;
+	  });
+
 export interface LegacyAttemptRecordV55 {
 	id: string;
 	taskId: string;
@@ -215,7 +280,7 @@ export interface LegacyAttemptRecordV55 {
 	completedAt: string | null;
 }
 
-export type StoredAttemptRecord = AttemptRecord | LegacyAttemptRecordV55;
+export type StoredAttemptRecord = AttemptRecord | LegacyAttemptRecordV56 | LegacyAttemptRecordV55;
 
 export interface CreateAttemptRecordInput {
 	id: string;
@@ -248,6 +313,23 @@ export interface AddAttemptAttachmentInput {
 	caption?: string;
 	subpartId?: string;
 	createdAt: string;
+}
+
+export interface RecordAttemptHintInput {
+	id: string;
+	requestId?: string;
+	rung: HintRung;
+	text: string;
+	groundingSource: HintGroundingSource;
+	presolveId?: string;
+	subpartId?: string;
+	deliveredAt: string;
+	triggeringObservations?: readonly AttemptObservationSnapshot[];
+	visionMode: HintVisionMode;
+	inspectedAttachmentIds?: readonly string[];
+	warnings?: readonly string[];
+	model: AttemptHintModelMeta;
+	coachSessionId?: string;
 }
 
 export interface CompleteAttemptRecordInput {
@@ -312,6 +394,12 @@ const ATTEMPT_V56_KEYS = [
 	"updatedAt",
 	"completedAt",
 ] as const;
+
+const ATTEMPT_V57_REQUIRED_KEYS = [...ATTEMPT_V56_KEYS, "hints"] as const;
+const ATTEMPT_V57_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+	...ATTEMPT_V57_REQUIRED_KEYS,
+	"coachSessionId",
+]);
 
 const LEGACY_ATTEMPT_V55_KEYS = [
 	"id",
@@ -453,6 +541,8 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 		trackId: attempt.trackId,
 		provenance: attempt.provenance,
 		hintsUsed: attempt.hintsUsed,
+		hints: attempt.hints.map(cloneAttemptHintRecord),
+		...(attempt.coachSessionId !== undefined ? { coachSessionId: attempt.coachSessionId } : {}),
 		scratchpad: attempt.scratchpad,
 		notes: attempt.notes,
 		observations: attempt.observations.map(cloneObservation),
@@ -710,6 +800,7 @@ export function createAttemptRecord(
 		status: "in_progress",
 		outcome: "in_progress",
 		hintsUsed: 0,
+		hints: [],
 		scratchpad: "",
 		notes,
 		observations: [],
@@ -1084,6 +1175,225 @@ export function removeAttemptAttachment(
 	};
 }
 
+export function recordAttemptHint(
+	task: Pick<StoredTaskRecord, "id" | "subparts">,
+	attempt: AttemptRecord,
+	input: RecordAttemptHintInput,
+): { attempt: ActiveAttemptRecord; hint: AttemptHintRecord } {
+	if (attempt.taskId !== task.id) {
+		throw new Error(`Attempt "${attempt.id}" does not belong to task "${task.id}".`);
+	}
+	if (attempt.status !== "in_progress") {
+		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot receive hints.`);
+	}
+
+	const gate = computeHintGateState(attempt);
+	if (gate.status === "exhausted") {
+		throw new Error(
+			`Attempt "${attempt.id}" has already exhausted all ${MAX_HINTS_PER_ATTEMPT} staged hints (H1-H4).`,
+		);
+	}
+	if (gate.status === "locked_needs_observation") {
+		throw new Error(gate.reason);
+	}
+	if (gate.status !== "ready") {
+		throw new Error(`Attempt "${attempt.id}" cannot receive hints in its current state.`);
+	}
+
+	if (!isHintRung(input.rung)) {
+		throw new Error(
+			`Invalid hint rung "${String(input.rung)}". Expected one of: ${HINT_RUNGS.join(", ")}.`,
+		);
+	}
+	if (input.rung !== gate.nextRung) {
+		throw new Error(`Expected next hint rung "${gate.nextRung}", received "${input.rung}".`);
+	}
+	if (!isValidNodeId(input.id)) {
+		throw new Error("Invalid hint ID.");
+	}
+	if (attempt.hints.some((existing) => existing.id === input.id)) {
+		throw new Error(`Duplicate hint ID "${input.id}".`);
+	}
+	if (input.requestId !== undefined) {
+		if (!isValidHintRequestId(input.requestId)) {
+			throw new Error("Invalid hint requestId.");
+		}
+		if (attempt.hints.some((existing) => existing.requestId === input.requestId)) {
+			throw new Error(`Duplicate hint requestId "${input.requestId}".`);
+		}
+	}
+	if (typeof input.text !== "string") {
+		throw new Error("Hint text must be a string.");
+	}
+	const text = input.text.trim();
+	if (text.length === 0 || text.length > MAX_HINT_TEXT_LENGTH) {
+		throw new Error(`Hint text must be 1-${MAX_HINT_TEXT_LENGTH} characters.`);
+	}
+
+	if (!isHintGroundingSource(input.groundingSource)) {
+		throw new Error(
+			`Invalid hint groundingSource "${String(input.groundingSource)}". Expected one of: ${HINT_GROUNDING_SOURCES.join(", ")}.`,
+		);
+	}
+	let presolveId: string | undefined;
+	if (input.groundingSource === "ai_presolve") {
+		if (!isValidNodeId(input.presolveId)) {
+			throw new Error('Hints grounded in "ai_presolve" require a valid presolveId.');
+		}
+		presolveId = input.presolveId;
+	} else if (input.presolveId !== undefined) {
+		throw new Error('Hints grounded in "official_reference" must not include a presolveId.');
+	}
+
+	const subpartId =
+		input.subpartId !== undefined ? assertSubpartBelongsToTask(task, input.subpartId) : undefined;
+	if (!isValidIsoTimestamp(input.deliveredAt)) {
+		throw new Error("Hint deliveredAt must be a valid ISO-8601 timestamp.");
+	}
+
+	const freshIds = new Set(gate.triggeringObservations.map((obs) => obs.id));
+	let selectedObservations: readonly AttemptObservation[];
+	if (input.triggeringObservations !== undefined) {
+		if (!Array.isArray(input.triggeringObservations) || input.triggeringObservations.length === 0) {
+			throw new Error("triggeringObservations must be a non-empty array.");
+		}
+		const seenInputObsIds = new Set<string>();
+		for (const rawObs of input.triggeringObservations) {
+			if (!isPlainObject(rawObs) || typeof rawObs.id !== "string" || !freshIds.has(rawObs.id)) {
+				throw new Error(
+					`Triggering observation "${String(isPlainObject(rawObs) ? rawObs.id : rawObs)}" is not an unconsumed observation on attempt "${attempt.id}".`,
+				);
+			}
+			if (seenInputObsIds.has(rawObs.id)) {
+				throw new Error(`Duplicate triggering observation ID "${rawObs.id}".`);
+			}
+			seenInputObsIds.add(rawObs.id);
+		}
+		// Snapshot only the preflight-matched observations so mid-flight additions remain unconsumed for the next rung.
+		selectedObservations = gate.triggeringObservations.filter((obs) => seenInputObsIds.has(obs.id));
+	} else {
+		selectedObservations = gate.triggeringObservations;
+	}
+
+	const triggeringObservations: AttemptObservationSnapshot[] = selectedObservations.map((obs) => ({
+		id: obs.id,
+		kind: obs.kind,
+		text: obs.text,
+		...(obs.subpartId !== undefined ? { subpartId: obs.subpartId } : {}),
+		createdAt: obs.createdAt,
+		activeTimeMsAtLog: obs.activeTimeMsAtLog,
+	}));
+
+	if (!isHintVisionMode(input.visionMode)) {
+		throw new Error(
+			`Invalid hint visionMode "${String(input.visionMode)}". Expected one of: ${HINT_VISION_MODES.join(", ")}.`,
+		);
+	}
+
+	const inspectedAttachmentIds: string[] = [];
+	if (input.inspectedAttachmentIds !== undefined) {
+		if (
+			!Array.isArray(input.inspectedAttachmentIds) ||
+			input.inspectedAttachmentIds.length > MAX_HINT_INSPECTED_ATTACHMENTS
+		) {
+			throw new Error(
+				`inspectedAttachmentIds must be an array of at most ${MAX_HINT_INSPECTED_ATTACHMENTS} IDs.`,
+			);
+		}
+		const seenAttachmentIds = new Set<string>();
+		for (const attachmentId of input.inspectedAttachmentIds) {
+			if (!isValidNodeId(attachmentId)) {
+				throw new Error(`Invalid inspected attachment ID "${String(attachmentId)}".`);
+			}
+			if (seenAttachmentIds.has(attachmentId)) {
+				throw new Error(`Duplicate inspected attachment ID "${attachmentId}".`);
+			}
+			seenAttachmentIds.add(attachmentId);
+			inspectedAttachmentIds.push(attachmentId);
+		}
+	}
+
+	let warnings: string[] | undefined;
+	if (input.warnings !== undefined) {
+		if (!Array.isArray(input.warnings) || input.warnings.length > MAX_HINT_WARNINGS) {
+			throw new Error(`warnings must be an array of at most ${MAX_HINT_WARNINGS} entries.`);
+		}
+		const normalizedWarnings: string[] = [];
+		for (const rawWarning of input.warnings) {
+			if (typeof rawWarning !== "string") {
+				throw new Error("Each hint warning must be a non-empty string.");
+			}
+			const trimmed = rawWarning.trim();
+			if (trimmed.length === 0 || trimmed.length > MAX_HINT_WARNING_LENGTH) {
+				throw new Error(`Each hint warning must be 1-${MAX_HINT_WARNING_LENGTH} characters.`);
+			}
+			normalizedWarnings.push(trimmed);
+		}
+		if (normalizedWarnings.length > 0) {
+			warnings = normalizedWarnings;
+		}
+	}
+
+	if (!isValidHintModelMeta(input.model)) {
+		throw new Error("Hint model metadata must include valid provider, id, and optional thinkingLevel.");
+	}
+	const model: AttemptHintModelMeta = {
+		provider: input.model.provider,
+		id: input.model.id,
+		...(input.model.thinkingLevel !== undefined ? { thinkingLevel: input.model.thinkingLevel } : {}),
+	};
+
+	if (
+		input.coachSessionId !== undefined &&
+		(typeof input.coachSessionId !== "string" || !COACH_SESSION_ID_PATTERN.test(input.coachSessionId))
+	) {
+		throw new Error("Invalid coachSessionId.");
+	}
+
+	const activeTimeMsAtHint = computeTimerSnapshot(
+		attempt.timer,
+		Date.parse(input.deliveredAt),
+	).activeTimeMs;
+	const hint: AttemptHintRecord = {
+		id: input.id,
+		...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+		rung: input.rung,
+		text,
+		groundingSource: input.groundingSource,
+		...(presolveId !== undefined ? { presolveId } : {}),
+		...(subpartId !== undefined ? { subpartId } : {}),
+		deliveredAt: input.deliveredAt,
+		activeTimeMsAtHint,
+		triggeringObservations,
+		visionMode: input.visionMode,
+		inspectedAttachmentIds,
+		...(warnings !== undefined ? { warnings } : {}),
+		model,
+	};
+
+	const base = cloneAttemptBase(attempt);
+	base.hints.push(hint);
+	base.hintsUsed = Math.max(attempt.hintsUsed, base.hints.length);
+	if (input.coachSessionId !== undefined) {
+		base.coachSessionId = input.coachSessionId;
+	}
+
+	const nextAttempt: ActiveAttemptRecord = {
+		...base,
+		stage: attempt.stage === "solo" ? "hinting" : attempt.stage,
+		status: "in_progress",
+		outcome: "in_progress",
+		timer: touchActiveTimerWallTime(attempt.timer, input.deliveredAt),
+		updatedAt: input.deliveredAt,
+		completedAt: null,
+	};
+
+	return {
+		attempt: nextAttempt,
+		hint: cloneAttemptHintRecord(hint),
+	};
+}
+
 export function completeAttemptRecord(
 	task: Pick<StoredTaskRecord, "id" | "subparts" | "solutionViewedAt">,
 	attempt: AttemptRecord,
@@ -1101,7 +1411,8 @@ export function completeAttemptRecord(
 	if (!isValidIsoTimestamp(input.completedAt)) {
 		throw new Error("Attempt completedAt must be a valid ISO-8601 timestamp.");
 	}
-	const hintsUsed = input.hintsUsed ?? attempt.hintsUsed;
+	const minHintsUsed = attempt.hints.length;
+	const hintsUsed = input.hintsUsed ?? Math.max(attempt.hintsUsed, minHintsUsed);
 	if (
 		typeof hintsUsed !== "number" ||
 		!Number.isSafeInteger(hintsUsed) ||
@@ -1109,6 +1420,11 @@ export function completeAttemptRecord(
 		hintsUsed > MAX_ATTEMPT_HINTS
 	) {
 		throw new Error(`hintsUsed must be a whole number between 0 and ${MAX_ATTEMPT_HINTS}.`);
+	}
+	if (hintsUsed < minHintsUsed) {
+		throw new Error(
+			`hintsUsed (${hintsUsed}) cannot be less than the number of dispensed hints (${minHintsUsed}).`,
+		);
 	}
 	const scratchpad = input.scratchpad !== undefined ? input.scratchpad : attempt.scratchpad;
 	if (typeof scratchpad !== "string" || scratchpad.length > MAX_ATTEMPT_SCRATCHPAD_LENGTH) {
@@ -1262,8 +1578,7 @@ export function isValidSubpartAnswerEntry(value: unknown): value is SubpartAnswe
 	);
 }
 
-export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
-	if (!isPlainObject(value) || !hasExactKeys(value, ATTEMPT_V56_KEYS)) return false;
+function hasValidAttemptV56Fields(value: Record<string, unknown>): boolean {
 	const {
 		id,
 		taskId,
@@ -1359,6 +1674,31 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 	return true;
 }
 
+export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
+	if (!isPlainObject(value)) return false;
+	for (const key of Object.keys(value)) {
+		if (!ATTEMPT_V57_ALLOWED_KEYS.has(key)) return false;
+	}
+	for (const required of ATTEMPT_V57_REQUIRED_KEYS) {
+		if (!Object.hasOwn(value, required)) return false;
+	}
+	if (!hasValidAttemptV56Fields(value)) return false;
+	if (!isValidAttemptHintList(value.hints)) return false;
+	if ((value.hintsUsed as number) < value.hints.length) return false;
+	if (
+		value.coachSessionId !== undefined &&
+		(typeof value.coachSessionId !== "string" || !COACH_SESSION_ID_PATTERN.test(value.coachSessionId))
+	) {
+		return false;
+	}
+	return true;
+}
+
+export function isValidLegacyAttemptRecordV56(value: unknown): value is LegacyAttemptRecordV56 {
+	if (!isPlainObject(value) || !hasExactKeys(value, ATTEMPT_V56_KEYS)) return false;
+	return hasValidAttemptV56Fields(value);
+}
+
 export function isValidLegacyAttemptRecordV55(value: unknown): value is LegacyAttemptRecordV55 {
 	if (!isPlainObject(value) || !hasExactKeys(value, LEGACY_ATTEMPT_V55_KEYS)) return false;
 	const {
@@ -1410,7 +1750,12 @@ export function isValidStoredAttemptList(value: unknown): value is StoredAttempt
 	if (!Array.isArray(value)) return false;
 	const seen = new Set<string>();
 	for (const item of value) {
-		if ((!isValidAttemptRecord(item) && !isValidLegacyAttemptRecordV55(item)) || seen.has(item.id)) {
+		if (
+			(!isValidAttemptRecord(item) &&
+				!isValidLegacyAttemptRecordV56(item) &&
+				!isValidLegacyAttemptRecordV55(item)) ||
+			seen.has(item.id)
+		) {
 			return false;
 		}
 		seen.add(item.id);
@@ -1424,6 +1769,51 @@ export function normalizeStoredAttemptRecord(
 ): AttemptRecord {
 	if (isValidAttemptRecord(record)) {
 		return cloneAttemptRecord(record);
+	}
+	if (isValidLegacyAttemptRecordV56(record)) {
+		const base: AttemptRecordBase = {
+			id: record.id,
+			taskId: record.taskId,
+			trackId: record.trackId,
+			provenance: record.provenance,
+			hintsUsed: record.hintsUsed,
+			hints: [],
+			scratchpad: record.scratchpad,
+			notes: record.notes,
+			observations: record.observations.map(cloneObservation),
+			attachments: record.attachments.map(cloneAttachment),
+			subpartAnswers: record.subpartAnswers.map(cloneSubpartAnswer),
+			createdAt: record.createdAt,
+			updatedAt: record.updatedAt,
+		};
+		if (record.status === "in_progress") {
+			return {
+				...base,
+				stage: record.stage,
+				status: "in_progress",
+				outcome: "in_progress",
+				timer: cloneActiveTimer(record.timer),
+				completedAt: null,
+			};
+		}
+		if (record.status === "completed") {
+			return {
+				...base,
+				stage: "completed",
+				status: "completed",
+				outcome: record.outcome,
+				timer: cloneStoppedTimer(record.timer),
+				completedAt: record.completedAt,
+			};
+		}
+		return {
+			...base,
+			stage: "abandoned",
+			status: "abandoned",
+			outcome: "abandoned",
+			timer: cloneStoppedTimer(record.timer),
+			completedAt: record.completedAt,
+		};
 	}
 	if (!isValidLegacyAttemptRecordV55(record)) {
 		throw new Error("Invalid stored attempt record.");
@@ -1440,6 +1830,7 @@ export function normalizeStoredAttemptRecord(
 		trackId: record.trackId,
 		provenance: record.provenance,
 		hintsUsed: record.hintsUsed,
+		hints: [],
 		scratchpad: "",
 		notes: record.notes,
 		observations: [],

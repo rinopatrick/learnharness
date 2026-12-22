@@ -17,6 +17,8 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import type { TrackId } from "./domain.ts";
+import { HINT_LADDER } from "./hints.ts";
+import { mountHintPanel } from "./hint-panel-view.ts";
 import { checkIcon, pauseIcon, penIcon, playIcon, uploadIcon } from "./icon.ts";
 import { ALLOWED_DIAGRAM_MIME_TYPES, isValidCspImageSrc } from "./media.ts";
 import type {
@@ -944,7 +946,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				el(
 					"p",
 					"os-attempt-completed-line",
-					`Attempt ${formatAttemptOutcomeLabel(attempt.outcome)} · Active time ${formatDurationMs(attempt.timer.activeTimeMs)} · Wall time ${formatDurationMs(attempt.timer.wallTimeMs)}`,
+					`Attempt ${formatAttemptOutcomeLabel(attempt.outcome)} · Active time ${formatDurationMs(attempt.timer.activeTimeMs)} · Wall time ${formatDurationMs(attempt.timer.wallTimeMs)} · Hints used: ${attempt.hintsUsed}`,
 				),
 			);
 			if (attempt.completedAt) {
@@ -1405,6 +1407,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const observationsSection = el("section", "os-attempt-section os-observations-section");
 		observationsSection.append(el("h4", "os-section-heading", "Observations & dead-end log"));
 		const obsError = el("p", "os-error");
+		let obsTextarea: HTMLTextAreaElement | null = null;
 
 		if (!readOnly) {
 			const obsForm = el("div", "os-observation-form");
@@ -1431,10 +1434,11 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				obsControlsRow.append(obsSubpartSelect);
 			}
 
-			const obsTextarea = el("textarea", "os-input os-observation-textarea");
-			obsTextarea.name = "observationText";
-			obsTextarea.setAttribute("aria-label", "Observation text");
-			obsTextarea.placeholder = "Log an invariant, dead end, hypothesis, or intermediate sub-result...";
+			const textarea = el("textarea", "os-input os-observation-textarea");
+			textarea.name = "observationText";
+			textarea.setAttribute("aria-label", "Observation text");
+			textarea.placeholder = "Log an invariant, dead end, hypothesis, or intermediate sub-result...";
+			obsTextarea = textarea;
 
 			const obsActions = el("div", "os-actions");
 			mountButton(
@@ -1444,7 +1448,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				async () => {
 					obsError.textContent = "";
 					obsError.removeAttribute("role");
-					const text = obsTextarea.value.trim();
+					const text = textarea.value.trim();
 					if (text.length === 0) {
 						obsError.textContent = "Enter text before logging an entry.";
 						obsError.setAttribute("role", "alert");
@@ -1466,7 +1470,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 								expectedRevision,
 							}),
 							() => {
-								obsTextarea.value = "";
+								textarea.value = "";
 							},
 						);
 					} catch (cause) {
@@ -1480,7 +1484,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				{ variant: "default" },
 			);
 
-			obsForm.append(obsControlsRow, obsTextarea, obsError, obsActions);
+			obsForm.append(obsControlsRow, textarea, obsError, obsActions);
 			observationsSection.append(obsForm);
 		}
 
@@ -1769,12 +1773,29 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 		};
 
+		const hintPanel = mountHintPanel({
+			ctx,
+			signal: shellSignal,
+			readOnly,
+			initialAttempt,
+			initialTask,
+			getSnapshot,
+			publish,
+			flushBeforeRequest: () => flushDirtyDraftsInternal(true),
+			focusObservationInput: () => {
+				if (!obsTextarea || shellSignal.aborted) return;
+				obsTextarea.scrollIntoView?.({ block: "nearest" });
+				obsTextarea.focus?.();
+			},
+			syncClockOffset,
+		});
+
 		const shellRoot = el("div", "os-attempt-shell");
 		shellRoot.append(headerCard, referenceDetails);
 		if (subpartsSection) {
 			shellRoot.append(subpartsSection);
 		}
-		shellRoot.append(scratchpadSection, observationsSection, mediaSection);
+		shellRoot.append(scratchpadSection, observationsSection, hintPanel.element, mediaSection);
 		contentHost.append(shellRoot);
 
 		const sync = (attempt: AttemptRecord, task: PublicTaskView): void => {
@@ -1782,6 +1803,20 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			latestTask = task;
 			titleEl.textContent = task.title;
 			renderBadges(attempt, task);
+			if (attempt.status !== "in_progress") {
+				soloBanner.hidden = true;
+			} else {
+				soloBanner.hidden = false;
+				const nextSoloBanner =
+					attempt.hints.length === 0
+						? "Solo mode — AI coach remains silent until you explicitly request a hint or submit for critique."
+						: attempt.hints.length >= HINT_LADDER.length
+							? "All 4 staged hints (H1-H4) have been dispensed for this attempt."
+							: `Hinting active (${attempt.hints.length}/4 staged hints used) — log a new observation or dead end before unlocking the next rung.`;
+				if (soloBanner.textContent !== nextSoloBanner) {
+					soloBanner.textContent = nextSoloBanner;
+				}
+			}
 			syncTimerModeControls(attempt);
 			updateCompletedSummary(attempt);
 			updateTimer(attempt);
@@ -1799,6 +1834,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 			syncSubpartsFromAttempt?.(attempt, task);
 			renderObservations(attempt, task);
+			hintPanel.update(attempt, task);
 			renderAttachments(attempt, task);
 		};
 

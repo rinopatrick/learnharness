@@ -4,10 +4,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import type { AssistantMessage, JsonObject, TranscriptContext } from "@earendil-works/pi-ai";
+import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { sanitizePluginSvg } from "../lib/sanitize-plugin-svg.ts";
 import {
 	actionsIcon,
 	checkIcon,
+	hintIcon,
 	lockIcon,
 	olympiadStudioIcon,
 	pauseIcon,
@@ -17,7 +20,12 @@ import {
 	uploadIcon,
 } from "../plugins/olympiad-studio/src/icon.ts";
 import { buildCorePlugins, readCoreCatalog, validateCorePackages } from "../scripts/build-core-plugins.mjs";
+import type { PiEngine } from "../src/agent/models.ts";
+import { createPluginAgentService } from "../src/agent/plugin-agents.ts";
+import type { ModelCatalogResponse } from "../src/core/contracts/models.ts";
 import { createPluginHost, type PluginHostDependencies } from "../src/server/plugin-host.ts";
+import { createPluginInference, type PluginInferenceDeps } from "../src/server/plugin-inference.ts";
+import { createPluginAgentRecordStore } from "../src/store/plugin-agent-records.ts";
 
 function fixture(run: (root: string, calls: string[]) => void) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-core-build-"));
@@ -120,6 +128,7 @@ test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforc
 		pauseIcon,
 		penIcon,
 		checkIcon,
+		hintIcon,
 	]) {
 		const clean = sanitizePluginSvg(svg);
 		assert.ok(clean?.startsWith("<svg"), "Olympiad Studio SVG icons must pass host sanitization");
@@ -265,4 +274,334 @@ test("all supported development/build entry points stage core packages", () => {
 	const desktopDevSource = fs.readFileSync(new URL("../scripts/desktop-dev.mjs", import.meta.url), "utf8");
 	assert.match(desktopDevSource, /"npm run dev"/);
 	assert.match(pkg.scripts["desktop:dist"], /npm run build/);
+});
+
+test("Core Olympiad Studio runs Search Coach end-to-end on real host createPluginAgentService + createPluginInference with native image blocks, maxTurns toolUse fail-closed handling, and zero core Practice contributions", async t => {
+	const repoRoot = path.resolve(import.meta.dirname, "..");
+	const pluginDir = path.join(repoRoot, "plugins", "olympiad-studio");
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-olympiad-real-agent-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+	const tempDist = path.join(root, "plugins", "olympiad-studio", "dist");
+	const built = spawnSync(process.execPath, [path.join(pluginDir, "scripts", "build.mjs"), tempDist], {
+		cwd: pluginDir,
+		encoding: "utf8",
+	});
+	assert.equal(built.status, 0, String(built.stderr));
+
+	fs.writeFileSync(path.join(root, "core-plugins.json"), JSON.stringify(["olympiad-studio"]));
+	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
+	buildCorePlugins(root, { run() {} });
+	const staged = path.join(root, "core-plugins");
+	validateCorePackages(root, staged);
+
+	const PNG_RAW =
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+	const JPEG_RAW = "/9j/4AAQSkZJ";
+	const SECRET_SOLUTION = "HOST_REAL_LOOP_SECRET_REFERENCE_991188";
+
+	const catalog: ModelCatalogResponse = {
+		models: [
+			{
+				id: "claude-opus-4-6",
+				name: "Claude Opus 4.6",
+				provider: "anthropic",
+				reasoning: true,
+				input: ["text", "image"],
+				supportedLevels: ["off", "low", "medium", "high"],
+				cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+				contextWindow: 200_000,
+				maxTokens: 16_384,
+			},
+		],
+		defaults: { model: { provider: "anthropic", id: "claude-opus-4-6" }, thinkingLevel: "high" },
+		rolePins: {
+			researcher: null,
+			demoBuilder: null,
+			visualMaker: null,
+			extractor: null,
+			auditor: null,
+			sideQuestion: null,
+		},
+		slots: {
+			strong: { model: { provider: "anthropic", id: "claude-opus-4-6" }, thinkingLevel: "high" },
+			cheap: null,
+			vision: null,
+		},
+		providers: [{ id: "anthropic", envVar: "ANTHROPIC_API_KEY", keyPresent: true }],
+	};
+
+	const usage = {
+		input: 10,
+		output: 5,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 15,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const makeMessage = (
+		content: AssistantMessage["content"],
+		stopReason: AssistantMessage["stopReason"] = "stop",
+	): AssistantMessage => ({
+		role: "assistant",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-4-6",
+		content,
+		usage,
+		stopReason,
+		timestamp: Date.now(),
+	});
+	const makeToolCall = (id: string, name: string, args: JsonObject) => ({
+		type: "toolCall" as const,
+		id,
+		name,
+		arguments: args,
+	});
+
+	type ScriptFn = (context: TranscriptContext) => AssistantMessage;
+	const scripts: ScriptFn[] = [];
+	const seenContexts: TranscriptContext[] = [];
+
+	const fakeInferenceDeps: PluginInferenceDeps = {
+		catalog: () => structuredClone(catalog),
+		providerKeyPresent: (provider) => provider === "anthropic",
+		engineForSpec: (spec): PiEngine => ({
+			model: {
+				api: "anthropic-messages",
+				provider: spec.provider,
+				id: spec.id,
+				name: "Claude Opus 4.6",
+				baseUrl: "https://offline.test",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 16_384,
+			},
+			level: spec.thinkingLevel ?? "off",
+			streamFn: (_model, context) => {
+				seenContexts.push(structuredClone(context));
+				const stream = new AssistantMessageEventStream();
+				const nextScript = scripts.shift();
+				assert.ok(nextScript, "Unexpected inference call in real host test");
+				void Promise.resolve().then(() => {
+					const message = nextScript(context);
+					stream.push({ type: "start", partial: message });
+					if (message.stopReason === "error" || message.stopReason === "aborted") {
+						stream.push({ type: "error", reason: message.stopReason, error: message });
+					} else {
+						stream.push({
+							type: "done",
+							reason: message.stopReason as "stop" | "length" | "toolUse" | "deferred",
+							message,
+						});
+					}
+					stream.end();
+				});
+				return stream;
+			},
+		}),
+	};
+
+	const emptyGraph = Object.freeze({
+		nodes: [],
+		propositions: [],
+		edges: [],
+		logicalEdges: [],
+		impLinks: [],
+		chains: [],
+		sessions: {},
+		fileSources: {},
+		nodeSessions: {},
+		clusters: [],
+	});
+
+	const coreDataDir = path.join(root, "data", "core-plugin-data");
+	const host = createPluginHost({
+		directory: path.join(root, "data", "plugins"),
+		core: { directory: staged, dataDirectory: coreDataDir, ids: ["olympiad-studio"] },
+		appVersion: "0.9.0",
+		createServices({ dataDirectory, signal }) {
+			const inference = createPluginInference({ signal, dataDirectory }, fakeInferenceDeps);
+			const agents = createPluginAgentService({
+				store: createPluginAgentRecordStore(path.join(dataDirectory, "agents")),
+				engineFor: inference.engineFor,
+				onUsage: inference.onUsage,
+				signal,
+			});
+			return {
+				learning: {
+					directory: path.join(root, "data"),
+					listSessions: () => [],
+					getSession: () => null,
+					graph: () => emptyGraph,
+					readGraphFile() {
+						throw new Error("readGraphFile not expected");
+					},
+				},
+				inference: inference.inference,
+				agents,
+				workers: { register: () => () => {}, list: () => [], dispose: async () => {} } as never,
+				createBackgroundTool() {
+					throw new Error("background tools forbidden");
+				},
+			};
+		},
+	});
+	t.after(() => host.dispose());
+
+	await host.initialize();
+	await host.setEnabled("olympiad-studio", true);
+
+	for (const agentKind of ["practice", "teacher", "prober"] as const) {
+		const contrib = host.agentContributions({ chatId: "core-isolation-check", agent: agentKind }, []);
+		assert.deepEqual(contrib.instructions, [], `Olympiad Studio must not inject ${agentKind} instructions`);
+		assert.deepEqual(contrib.tools, [], `Olympiad Studio must not inject ${agentKind} tools`);
+		assert.equal(contrib.problemTypes?.length ?? 0, 0);
+		assert.equal(contrib.questionTypes?.length ?? 0, 0);
+	}
+
+	const s0 = (await host.call("olympiad-studio", "get-state")) as {
+		revisions: { tasks: number; attempts: number };
+	};
+	const created = (await host.call("olympiad-studio", "create-task", {
+		trackId: "IPhO",
+		tier: "T4",
+		title: "Real Host Prism Optics",
+		statement: "Analyze the ray passing through the prism.",
+		diagrams: [
+			{
+				id: "diag-host-1",
+				src: `data:image/png;base64,${PNG_RAW}`,
+				mimeType: "image/png",
+				caption: "Prism cross-section",
+			},
+		],
+		sourceKind: "curated_external",
+		originFormat: "markdown",
+		soloMinutes: 90,
+		spoilerVault: { referenceSolution: SECRET_SOLUTION },
+		expectedRevision: s0.revisions.tasks,
+	})) as { task: { id: string }; state: { revisions: { attempts: number } } };
+
+	const started = (await host.call("olympiad-studio", "start-attempt", {
+		taskId: created.task.id,
+		expectedRevision: created.state.revisions.attempts,
+	})) as { attempt: { id: string }; state: { revisions: { attempts: number } } };
+	const attemptId = started.attempt.id;
+	let rev = started.state.revisions.attempts;
+
+	const photo = (await host.call("olympiad-studio", "add-attempt-attachment", {
+		attemptId,
+		kind: "photo",
+		src: `data:image/jpeg;base64,${JPEG_RAW}`,
+		mimeType: "image/jpeg",
+		caption: "Handwritten Snell derivation",
+		expectedRevision: rev,
+	})) as { attachment: { id: string }; state: { revisions: { attempts: number } } };
+	rev = photo.state.revisions.attempts;
+
+	await assert.rejects(
+		() => host.call("olympiad-studio", "request-staged-hint", { attemptId, expectedRevision: rev }),
+		/Log at least one observation/i,
+	);
+	assert.equal(seenContexts.length, 0, "Friction gate must reject before calling real host agent loop");
+
+	const obs1 = (await host.call("olympiad-studio", "add-attempt-observation", {
+		attemptId,
+		kind: "observation",
+		text: "Wrote Snell's law at both faces in my attached photo.",
+		expectedRevision: rev,
+	})) as { state: { revisions: { attempts: number } } };
+	rev = obs1.state.revisions.attempts;
+
+	scripts.push(
+		() =>
+			makeMessage(
+				[
+					makeToolCall("tc_grounding", "read_task_grounding", { attemptId }),
+					makeToolCall("tc_work", "read_learner_work", { attemptId }),
+					makeToolCall("tc_vis", "inspect_visual_attachments", { attemptId }),
+				],
+				"toolUse",
+			),
+		(context) => {
+			const toolResults = context.messages.filter((m) => m.role === "toolResult");
+			assert.equal(toolResults.length, 3, "Real agent loop must execute all 3 server tools");
+			const groundingResult = toolResults.find((m) => m.toolName === "read_task_grounding");
+			assert.ok(
+				groundingResult && JSON.stringify(groundingResult.content).includes(SECRET_SOLUTION),
+				"read_task_grounding must supply confidential vault inside server tool result",
+			);
+			const visResult = toolResults.find((m) => m.toolName === "inspect_visual_attachments");
+			assert.ok(visResult);
+			const imageBlocks = visResult.content.filter((b) => b.type === "image");
+			assert.equal(imageBlocks.length, 2, "inspect_visual_attachments must return both native image blocks");
+			assert.deepEqual(imageBlocks[0], { type: "image", data: PNG_RAW, mimeType: "image/png" });
+			assert.deepEqual(imageBlocks[1], { type: "image", data: JPEG_RAW, mimeType: "image/jpeg" });
+			return makeMessage([
+				{
+					type: "text",
+					text: "Notice how the internal refraction angles relate to the apex angle in your diagram.",
+				},
+			]);
+		},
+	);
+
+	const h1 = (await host.call("olympiad-studio", "request-staged-hint", {
+		attemptId,
+		expectedRevision: rev,
+	})) as {
+		hint: {
+			rung: string;
+			text: string;
+			visionMode: string;
+			inspectedAttachmentIds: string[];
+		};
+		task: { spoilerLock: { state: string }; solutionViewedAt: string | null };
+		state: { revisions: { attempts: number } };
+	};
+	rev = h1.state.revisions.attempts;
+
+	assert.equal(h1.hint.rung, "H1");
+	assert.equal(h1.hint.visionMode, "native_tool_images");
+	assert.deepEqual(h1.hint.inspectedAttachmentIds, ["diag-host-1", photo.attachment.id]);
+	assert.equal(h1.task.spoilerLock.state, "locked");
+	assert.equal(h1.task.solutionViewedAt, null);
+	assert.equal(JSON.stringify(h1).includes(SECRET_SOLUTION), false);
+
+	const agentFiles = fs.readdirSync(path.join(coreDataDir, "olympiad-studio", "agents"));
+	assert.ok(agentFiles.length >= 1, "Real PluginAgentRecordStore must persist Search Coach session on disk");
+
+	const obs2 = (await host.call("olympiad-studio", "add-attempt-observation", {
+		attemptId,
+		kind: "hypothesis",
+		text: "Testing symmetry at minimum deviation.",
+		expectedRevision: rev,
+	})) as { state: { revisions: { attempts: number } } };
+	rev = obs2.state.revisions.attempts;
+
+	for (let turn = 0; turn < 6; turn++) {
+		scripts.push(() =>
+			makeMessage(
+				[
+					{ type: "text", text: `Narration on toolUse turn ${turn + 1} that must never be committed.` },
+					makeToolCall(`tc_loop_${turn}`, "read_learner_work", { attemptId }),
+				],
+				"toolUse",
+			),
+		);
+	}
+
+	await assert.rejects(
+		() => host.call("olympiad-studio", "request-staged-hint", { attemptId, expectedRevision: rev }),
+		/without producing a text response/i,
+	);
+	assert.equal(scripts.length, 0, "Real host loop must run all 6 maxTurns then stop after toolResult");
+
+	const afterFailedH2 = (await host.call("olympiad-studio", "get-attempt", { attemptId })) as {
+		attempt: { hints: Array<{ rung: string }> };
+	};
+	assert.equal(afterFailedH2.attempt.hints.length, 1, "maxTurns toolUse narration must fail closed without committing H2");
 });
