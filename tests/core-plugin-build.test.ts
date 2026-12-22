@@ -5,7 +5,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { sanitizePluginSvg } from "../lib/sanitize-plugin-svg.ts";
-import { actionsIcon, lockIcon, olympiadStudioIcon, plusIcon, uploadIcon } from "../plugins/olympiad-studio/src/icon.ts";
+import {
+	actionsIcon,
+	checkIcon,
+	lockIcon,
+	olympiadStudioIcon,
+	pauseIcon,
+	penIcon,
+	playIcon,
+	plusIcon,
+	uploadIcon,
+} from "../plugins/olympiad-studio/src/icon.ts";
 import { buildCorePlugins, readCoreCatalog, validateCorePackages } from "../scripts/build-core-plugins.mjs";
 import { createPluginHost, type PluginHostDependencies } from "../src/server/plugin-host.ts";
 
@@ -100,7 +110,17 @@ test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforc
 	});
 	assert.equal(built.status, 0, String(built.stderr));
 
-	for (const svg of [olympiadStudioIcon, plusIcon, actionsIcon, lockIcon, uploadIcon]) {
+	for (const svg of [
+		olympiadStudioIcon,
+		plusIcon,
+		actionsIcon,
+		lockIcon,
+		uploadIcon,
+		playIcon,
+		pauseIcon,
+		penIcon,
+		checkIcon,
+	]) {
 		const clean = sanitizePluginSvg(svg);
 		assert.ok(clean?.startsWith("<svg"), "Olympiad Studio SVG icons must pass host sanitization");
 	}

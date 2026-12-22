@@ -21,6 +21,7 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
+import { mountAttemptWorkspaceView } from "./attempt-workspace-view.ts";
 import { actionsIcon, olympiadStudioIcon, plusIcon, uploadIcon } from "./icon.ts";
 import { openImportTaskDialog } from "./import-dialog.ts";
 import type { AddNodeOutput, StateMutationOutput, StudioState } from "./protocol.ts";
@@ -234,13 +235,16 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const tasksSection = el("div", "os-section-tasks");
 		tasksSection.hidden = true;
 
-		workspace.append(topbar, noticeBanner, actionError, syllabusSection, tasksSection);
+		const attemptSection = el("div", "os-section-attempt");
+		attemptSection.hidden = true;
+
+		workspace.append(topbar, noticeBanner, actionError, syllabusSection, tasksSection, attemptSection);
 		root.append(recovery.element, workspace);
 		container.append(root);
 
 		let currentState: StudioState | null = null;
 		let activeTrack: TrackId | null = null;
-		let activeSection: "syllabus" | "tasks" = "syllabus";
+		let activeSection: "syllabus" | "tasks" | "attempt" = "syllabus";
 		let userSelectedTrack = false;
 		let renderedBadgesTrack: TrackId | null = null;
 		let headerBadgesScope = lifetime(signal);
@@ -267,8 +271,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const applySectionVisibility = (): void => {
 			syllabusSection.hidden = activeSection !== "syllabus";
 			tasksSection.hidden = activeSection !== "tasks";
+			attemptSection.hidden = activeSection !== "attempt";
 			switcherSlot.hidden = activeSection !== "syllabus";
 			sectionSwitcher.update({ value: activeSection });
+			attemptWorkspace.setVisible(activeSection === "attempt");
 		};
 
 		const switcher: PluginFocusableWidgetHandle<PluginSelectProps> = widget(
@@ -300,10 +306,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					options: [
 						{ value: "syllabus", label: "Syllabus" },
 						{ value: "tasks", label: "Task Bank" },
+						{ value: "attempt", label: "Solo Attempt" },
 					],
 					onChange: (value) => {
 						if (signal.aborted) return;
-						if (value !== "syllabus" && value !== "tasks") return;
+						if (value !== "syllabus" && value !== "tasks" && value !== "attempt") return;
+						if (activeSection === "attempt" && value !== "attempt") {
+							void attemptWorkspace.flushDirtyDrafts();
+						}
 						activeSection = value;
 						setActionError("");
 						applySectionVisibility();
@@ -325,6 +335,9 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				initialTrackId: activeTrack ?? currentState.settings.defaultTrack,
 				...(resumeDraftId ? { resumeDraftId } : {}),
 				onImported: (taskId) => {
+					if (activeSection === "attempt") {
+						void attemptWorkspace.flushDirtyDrafts();
+					}
 					activeSection = "tasks";
 					applySectionVisibility();
 					taskBank.selectTask(taskId, { resetFiltersIfHidden: true });
@@ -337,6 +350,23 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			icon: uploadIcon,
 		});
 
+		const attemptWorkspace = mountAttemptWorkspaceView({
+			ctx,
+			getSnapshot: () => snapshot,
+			publish,
+			signal,
+			onBrowseTasks: () => {
+				if (signal.aborted) return;
+				if (activeSection === "attempt") {
+					void attemptWorkspace.flushDirtyDrafts();
+				}
+				activeSection = "tasks";
+				setActionError("");
+				applySectionVisibility();
+			},
+		});
+		attemptSection.append(attemptWorkspace.element);
+
 		const taskBank = mountTaskBankView({
 			ctx,
 			getSnapshot: () => snapshot,
@@ -344,6 +374,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			signal,
 			onOpenImport: () => openImport(),
 			onResumeDraft: (draftId) => openImport(draftId),
+			beforeStartAttempt: () => attemptWorkspace.flushDirtyDrafts(),
+			onOpenAttempt: (attemptId) => {
+				if (signal.aborted) return;
+				activeSection = "attempt";
+				setActionError("");
+				applySectionVisibility();
+				attemptWorkspace.openAttempt(attemptId);
+			},
 		});
 		tasksSection.append(taskBank.element);
 
@@ -992,6 +1030,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			renderInspector();
 			applySectionVisibility();
 			taskBank.update(currentState);
+			attemptWorkspace.update(currentState);
 		}
 
 		observe((state, loadError) => {
@@ -1010,6 +1049,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		}, signal);
 
 		return () => {
+			void attemptWorkspace.flushDirtyDrafts();
 			view.abort();
 			headerBadgesScope.abort();
 			inspectorScope.abort();

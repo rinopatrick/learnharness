@@ -333,27 +333,29 @@ export function createClientRequestId(prefix = "req"): string {
 	return `${prefix}_${Date.now()}_${clientRequestSequence}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-// Read diagram files via FileReader data URLs instead of object URLs to satisfy img-src 'self' data: CSP.
+// Read image files via FileReader data URLs instead of object URLs to satisfy img-src 'self' data: CSP.
 export function readImageFileAsDataUrl(
 	file: File,
 	signal: AbortSignal,
+	label = "Diagram",
 ): Promise<{ mimeType: DiagramMimeType; dataUrl: string }> {
+	const lowerLabel = label.toLowerCase();
 	if (signal.aborted) {
-		return Promise.reject(new Error("Diagram upload cancelled."));
+		return Promise.reject(new Error(`${label} upload cancelled.`));
 	}
 	if (!isDiagramMimeType(file.type)) {
 		return Promise.reject(
 			new Error(
-				`Unsupported diagram type "${file.type || "unknown"}". Only PNG, JPEG, WebP, and GIF raster images are allowed.`,
+				`Unsupported ${lowerLabel} type "${file.type || "unknown"}". Only PNG, JPEG, WebP, and GIF raster images are allowed.`,
 			),
 		);
 	}
 	if (typeof file.size !== "number" || !Number.isFinite(file.size) || file.size <= 0) {
-		return Promise.reject(new Error("Diagram image file is empty."));
+		return Promise.reject(new Error(`${label} image file is empty.`));
 	}
 	if (file.size > MAX_DIAGRAM_BYTES) {
 		return Promise.reject(
-			new Error(`Diagram image exceeds the ${Math.round(MAX_DIAGRAM_BYTES / (1024 * 1024))} MiB size limit.`),
+			new Error(`${label} image exceeds the ${Math.round(MAX_DIAGRAM_BYTES / (1024 * 1024))} MiB size limit.`),
 		);
 	}
 	if (typeof FileReader !== "function") {
@@ -381,7 +383,7 @@ export function readImageFileAsDataUrl(
 				reader.abort();
 			} catch {
 			}
-			fail(new Error("Diagram upload cancelled."));
+			fail(new Error(`${label} upload cancelled.`));
 		};
 
 		signal.addEventListener("abort", onAbort, { once: true });
@@ -392,7 +394,7 @@ export function readImageFileAsDataUrl(
 			if (typeof result !== "string" || !isValidCspImageSrc(result, mimeType)) {
 				fail(
 					new Error(
-						`Diagram image failed CSP validation for ${mimeType}. Only base64 data:image/(png|jpeg|webp|gif) URLs up to 2 MiB are allowed.`,
+						`${label} image failed CSP validation for ${mimeType}. Only base64 data:image/(png|jpeg|webp|gif) URLs up to 2 MiB are allowed.`,
 					),
 				);
 				return;
@@ -403,11 +405,11 @@ export function readImageFileAsDataUrl(
 		};
 
 		reader.onerror = () => {
-			fail(new Error(reader.error?.message || "Failed to read diagram image file."));
+			fail(new Error(reader.error?.message || `Failed to read ${lowerLabel} image file.`));
 		};
 
 		reader.onabort = () => {
-			fail(new Error("Diagram upload cancelled."));
+			fail(new Error(`${label} upload cancelled.`));
 		};
 
 		reader.readAsDataURL(file);
@@ -458,6 +460,15 @@ export function formatGraphCoverageCell(coverage: NodeGraphCoverage | undefined)
 export function formatGraphCoverageStatus(coverage: NodeGraphCoverage | undefined): string {
 	if (!coverage || coverage.status === "none") return "No graph coverage";
 	return coverage.status === "covered" ? "Covered" : "Partial";
+}
+
+export function formatDurationMs(ms: number): string {
+	const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+	const totalSeconds = Math.floor(safeMs / 1000);
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+	return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 export function rowKey(trackId: TrackId, nodeId: string): string {
