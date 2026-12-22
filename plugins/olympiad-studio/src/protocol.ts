@@ -262,6 +262,11 @@ export interface CompleteAttemptOutput {
 	task: PublicTaskView;
 }
 
+export interface CarrySpoilerFlags {
+	referenceSolution?: boolean;
+	markingScheme?: boolean;
+}
+
 export interface StartParserDraftInput {
 	preferredTrackId: TrackId;
 	sourceKind: TaskSourceKind;
@@ -273,6 +278,8 @@ export interface StartParserDraftInput {
 	workspaceLinks?: TaskWorkspaceLinks;
 	sourceCitation?: string;
 	spoilerVault?: TaskSpoilerVault;
+	sourceDraftId?: string;
+	carrySpoiler?: CarrySpoilerFlags;
 	requestId?: string;
 	expectedRevision: number;
 }
@@ -314,6 +321,7 @@ export interface CommitParserDraftInput {
 	sourceCitation?: string | null;
 	soloMinutes?: number;
 	spoilerVault?: TaskSpoilerVault | null;
+	carrySpoiler?: CarrySpoilerFlags;
 	expectedDraftsRevision: number;
 	expectedTasksRevision: number;
 }

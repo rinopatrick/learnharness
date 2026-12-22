@@ -1338,6 +1338,114 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 			cleanupDir(dataDir);
 		}
 	});
+
+	test("carries over disk spoilerVault atomically via sourceDraftId and preserves original draft if worker start throws", async () => {
+		const dataDir = makeTempDir();
+		const workerHub = new FakeWorkerHub();
+		const harness = createHarness({ dataDirectory: dataDir, workerHub });
+		try {
+			const s0 = await harness.call<StudioState>("get-state");
+			const d1 = await harness.call<StartParserDraftOutput>("start-parser-draft", {
+				preferredTrackId: "IMO",
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				rawStatementMarkdown: "Initial failed draft statement.",
+				spoilerVault: {
+					referenceSolution: SECRET_SOLUTION,
+					markingScheme: SECRET_SCHEME,
+				},
+				expectedRevision: s0.revisions.drafts,
+			});
+			workerHub.fail(d1.draft.workerTaskId!, "Transient parse error");
+			await flush();
+
+			const afterFail = await harness.call<StudioState>("get-state");
+			workerHub.nextStartError = new Error("Worker unavailable on retry");
+			await assert.rejects(
+				() =>
+					harness.call("start-parser-draft", {
+						preferredTrackId: "IMO",
+						sourceKind: "curated_external",
+						originFormat: "markdown",
+						rawStatementMarkdown: "Initial failed draft statement.",
+						sourceDraftId: d1.draft.id,
+						expectedRevision: afterFail.revisions.drafts,
+					}),
+				/Worker unavailable on retry/,
+			);
+
+			const afterFailedRetry = await harness.call<StudioState>("get-state");
+			assert.ok(
+				afterFailedRetry.drafts.some((entry) => entry.id === d1.draft.id && entry.hasReferenceSolution),
+				"original source draft and concealed spoiler must remain intact when replacement start throws",
+			);
+
+			const d2 = await harness.call<StartParserDraftOutput>("start-parser-draft", {
+				preferredTrackId: "IMO",
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				rawStatementMarkdown: "Initial failed draft statement.",
+				sourceDraftId: d1.draft.id,
+				carrySpoiler: { referenceSolution: true, markingScheme: false },
+				expectedRevision: afterFailedRetry.revisions.drafts,
+			});
+			assert.equal(d2.draft.hasReferenceSolution, true);
+			assert.equal(d2.draft.hasMarkingScheme, false);
+			assert.equal(
+				d2.state.drafts.some((entry) => entry.id === d1.draft.id),
+				false,
+				"replaced source draft must be removed atomically once replacement worker starts",
+			);
+
+			await workerHub.succeed(d2.draft.workerTaskId!, {
+				title: "Carried Spoiler Task",
+				statement: "Initial failed draft statement.",
+				suggestedTrackId: "IMO",
+				suggestedTier: "T3",
+				syllabusNodeIds: ["imo-alg-poly"],
+				subparts: [],
+				warnings: [],
+			});
+			await flush();
+
+			const readyState = await harness.call<StudioState>("get-state");
+			const committed = await harness.call<CommitParserDraftOutput>("commit-parser-draft", {
+				draftId: d2.draft.id,
+				trackId: "IMO",
+				tier: "T3",
+				title: "Carried Spoiler Task",
+				statement: "Initial failed draft statement.",
+				syllabusNodeIds: ["imo-alg-poly"],
+				expectedDraftsRevision: readyState.revisions.drafts,
+				expectedTasksRevision: readyState.revisions.tasks,
+			});
+			assert.equal(committed.task.provenance, "official");
+			assert.deepEqual(committed.task.spoilerLock, {
+				state: "locked",
+				hasReferenceSolution: true,
+				hasMarkingScheme: false,
+			});
+
+			const req = await harness.call<RequestTaskSpoilerUnlockOutput>("request-task-spoiler-unlock", {
+				taskId: committed.task.id,
+				expectedRevision: committed.state.revisions.tasks,
+			});
+			await harness.call<ConfirmTaskSpoilerUnlockOutput>("confirm-task-spoiler-unlock", {
+				taskId: committed.task.id,
+				unlockToken: req.unlockToken,
+				acknowledged: true,
+				expectedRevision: committed.state.revisions.tasks,
+			});
+			const revealed = await harness.call<ReadTaskSpoilerOutput>("read-task-spoiler", {
+				taskId: committed.task.id,
+			});
+			assert.equal(revealed.spoiler.referenceSolution, SECRET_SOLUTION);
+			assert.equal(revealed.spoiler.markingScheme, undefined);
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
 });
 
 describe("Olympiad Studio two-step Spoiler Lock and Attempt provenance invariants", () => {

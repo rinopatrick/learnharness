@@ -183,6 +183,11 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 
 			let activeDraftId: string | null = null;
 			let activeDraft: PublicParserDraftView | null = null;
+			let carriedDraftId: string | null = null;
+			const carriedFromDisk = {
+				referenceSolution: false,
+				markingScheme: false,
+			};
 
 			let confirmTitle = "";
 			let confirmStatement = "";
@@ -252,17 +257,63 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 			}
 
 			function getSpoilerPresence(): { hasRef: boolean; hasScheme: boolean; hasAny: boolean } {
-				const hasRef = activeDraft
-					? activeDraft.hasReferenceSolution
-					: concealedSpoiler.referenceSolution.text.trim().length > 0;
-				const hasScheme = activeDraft
-					? activeDraft.hasMarkingScheme
-					: concealedSpoiler.markingScheme.text.trim().length > 0;
+				const hasRef =
+					concealedSpoiler.referenceSolution.text.trim().length > 0 ||
+					(activeDraft
+						? activeDraft.hasReferenceSolution
+						: carriedDraftId !== null && carriedFromDisk.referenceSolution);
+				const hasScheme =
+					concealedSpoiler.markingScheme.text.trim().length > 0 ||
+					(activeDraft
+						? activeDraft.hasMarkingScheme
+						: carriedDraftId !== null && carriedFromDisk.markingScheme);
 				return { hasRef, hasScheme, hasAny: hasRef || hasScheme };
 			}
 
-			async function discardActiveDraftBestEffort(): Promise<void> {
-				const draftIdToDiscard = activeDraftId;
+			function hasDiskOnlyCarriedSpoiler(draft: PublicParserDraftView | null): boolean {
+				if (!draft) return false;
+				return (
+					(draft.hasReferenceSolution && concealedSpoiler.referenceSolution.text.trim().length === 0) ||
+					(draft.hasMarkingScheme && concealedSpoiler.markingScheme.text.trim().length === 0)
+				);
+			}
+
+			function rememberDiskCarriedSpoiler(draft: PublicParserDraftView): void {
+				carriedDraftId = draft.id;
+				carriedFromDisk.referenceSolution =
+					draft.hasReferenceSolution && concealedSpoiler.referenceSolution.text.trim().length === 0;
+				carriedFromDisk.markingScheme =
+					draft.hasMarkingScheme && concealedSpoiler.markingScheme.text.trim().length === 0;
+				if (carriedFromDisk.referenceSolution) {
+					concealedSpoiler.referenceSolution.concealed = true;
+					concealedSpoiler.referenceSolution.label = "Saved reference solution";
+				}
+				if (carriedFromDisk.markingScheme) {
+					concealedSpoiler.markingScheme.concealed = true;
+					concealedSpoiler.markingScheme.label = "Saved marking scheme";
+				}
+			}
+
+			async function returnToInputFromDraft(): Promise<void> {
+				setError("");
+				if (activeDraft && hasDiskOnlyCarriedSpoiler(activeDraft)) {
+					rememberDiskCarriedSpoiler(activeDraft);
+				} else {
+					await discardActiveDraftBestEffort();
+					if (dialogSignal.aborted) return;
+					if (carriedDraftId === activeDraftId) {
+						carriedDraftId = null;
+						carriedFromDisk.referenceSolution = false;
+						carriedFromDisk.markingScheme = false;
+					}
+				}
+				activeDraftId = null;
+				activeDraft = null;
+				stage = "source";
+				renderStage();
+			}
+
+			async function discardDraftByIdBestEffort(draftIdToDiscard: string | null): Promise<void> {
 				if (!draftIdToDiscard) return;
 				const latest = getSnapshot();
 				if (!latest || !latest.drafts.some((entry) => entry.id === draftIdToDiscard)) return;
@@ -278,6 +329,10 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				}
 			}
 
+			async function discardActiveDraftBestEffort(): Promise<void> {
+				await discardDraftByIdBestEffort(activeDraftId);
+			}
+
 			function hydrateFromResumedDraft(draft: PublicParserDraftView): void {
 				activeDraftId = draft.id;
 				activeDraft = draft;
@@ -291,6 +346,10 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				diagrams = draft.diagrams.map((d) => ({ ...d }));
 				ioiTestdataPath = draft.workspaceLinks?.ioiTestdataPath ?? "";
 				iaioWorkspacePath = draft.workspaceLinks?.iaioWorkspacePath ?? "";
+
+				if (draft.hasReferenceSolution || draft.hasMarkingScheme) {
+					rememberDiskCarriedSpoiler(draft);
+				}
 
 				if (draft.status === "ready") {
 					populateConfirmFromDraft(draft);
@@ -507,7 +566,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				renderList();
 			}
 
-			async function launchParserDraft(): Promise<void> {
+			async function launchParserDraft(replaceDraftId?: string): Promise<void> {
 				const latest = getSnapshot();
 				if (!latest) throw new Error("Olympiad Studio state is not loaded.");
 				if (rawStatementMarkdown.trim().length === 0) {
@@ -517,6 +576,20 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				const spoilerVault = buildSpoilerVault();
 				const citation = sourceCitation.trim();
 				const requestId = createClientRequestId("parse");
+				const effectiveSourceDraftId =
+					replaceDraftId ??
+					(carriedDraftId !== null && latest.drafts.some((entry) => entry.id === carriedDraftId)
+						? carriedDraftId
+						: undefined);
+				const effectiveCarrySpoiler =
+					effectiveSourceDraftId !== undefined
+						? replaceDraftId !== undefined
+							? { referenceSolution: true, markingScheme: true }
+							: {
+									referenceSolution: carriedFromDisk.referenceSolution,
+									markingScheme: carriedFromDisk.markingScheme,
+								}
+						: undefined;
 
 				const result = await ctx.call<StartParserDraftOutput>("start-parser-draft", {
 					preferredTrackId,
@@ -534,6 +607,9 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					...(workspaceLinks ? { workspaceLinks } : {}),
 					...(citation ? { sourceCitation: citation } : {}),
 					...(spoilerVault ? { spoilerVault } : {}),
+					...(effectiveSourceDraftId !== undefined
+						? { sourceDraftId: effectiveSourceDraftId, carrySpoiler: effectiveCarrySpoiler }
+						: {}),
 					requestId,
 					expectedRevision: latest.revisions.drafts,
 				});
@@ -541,6 +617,13 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				concealPastedSpoilers();
 				activeDraftId = result.draft.id;
 				activeDraft = result.draft;
+				if (result.draft.hasReferenceSolution || result.draft.hasMarkingScheme) {
+					rememberDiskCarriedSpoiler(result.draft);
+				} else {
+					carriedDraftId = null;
+					carriedFromDisk.referenceSolution = false;
+					carriedFromDisk.markingScheme = false;
+				}
 				publish(result.state);
 
 				if (result.draft.status === "ready" && result.draft.proposal) {
@@ -756,6 +839,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 									entry.text = "";
 									entry.concealed = false;
 									entry.label = null;
+									carriedFromDisk[kind] = false;
 									renderField();
 								},
 								fieldSignal,
@@ -820,6 +904,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 										entry.text = converted.markdown;
 										entry.concealed = true;
 										entry.label = converted.name || file.name;
+										carriedFromDisk[kind] = false;
 										textarea.value = "";
 										if (converted.notices.length > 0) {
 											conversionNotices = [...conversionNotices, ...converted.notices];
@@ -898,6 +983,17 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 						}
 						concealPastedSpoilers();
 						populateConfirmManual();
+						if (carriedDraftId !== null) {
+							const carried = getSnapshot()?.drafts.find((entry) => entry.id === carriedDraftId) ?? null;
+							if (carried && (carriedFromDisk.referenceSolution || carriedFromDisk.markingScheme)) {
+								activeDraftId = carried.id;
+								activeDraft = carried;
+							} else {
+								await discardDraftByIdBestEffort(carriedDraftId);
+								if (dialogSignal.aborted) return;
+								carriedDraftId = null;
+							}
+						}
 						stage = "confirm";
 						renderStage();
 					}),
@@ -990,11 +1086,8 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 							"Retry parsing",
 							run(async () => {
 								setError("");
-								await discardActiveDraftBestEffort();
-								if (dialogSignal.aborted) return;
-								activeDraftId = null;
-								activeDraft = null;
-								await launchParserDraft();
+								const previousDraftId = activeDraftId;
+								await launchParserDraft(previousDraftId ?? undefined);
 							}),
 							btnSignal,
 							{ variant: "default" },
@@ -1020,13 +1113,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 							actions,
 							"Back to input",
 							run(async () => {
-								setError("");
-								await discardActiveDraftBestEffort();
-								if (dialogSignal.aborted) return;
-								activeDraftId = null;
-								activeDraft = null;
-								stage = "source";
-								renderStage();
+								await returnToInputFromDraft();
 							}),
 							btnSignal,
 							{ variant: "outline" },
@@ -1409,6 +1496,8 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 						const syllabusNodeIds = [...confirmSyllabusNodeIds];
 
 						if (activeDraftId) {
+							const explicitSpoilerVault = buildSpoilerVault();
+							const useCarriedMerge = carriedDraftId === activeDraftId;
 							const result = await ctx.call<CommitParserDraftOutput>("commit-parser-draft", {
 								draftId: activeDraftId,
 								trackId: confirmTrackId,
@@ -1421,6 +1510,15 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 								workspaceLinks: nextWorkspaceLinks ?? null,
 								sourceKind: confirmSourceKind,
 								sourceCitation: citation.length > 0 ? citation : null,
+								...(useCarriedMerge
+									? {
+											...(explicitSpoilerVault ? { spoilerVault: explicitSpoilerVault } : {}),
+											carrySpoiler: {
+												referenceSolution: carriedFromDisk.referenceSolution,
+												markingScheme: carriedFromDisk.markingScheme,
+											},
+										}
+									: {}),
 								expectedDraftsRevision: latest.revisions.drafts,
 								expectedTasksRevision: latest.revisions.tasks,
 							});
@@ -1462,13 +1560,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					actions,
 					"Back to input",
 					run(async () => {
-						setError("");
-						await discardActiveDraftBestEffort();
-						if (dialogSignal.aborted) return;
-						activeDraftId = null;
-						activeDraft = null;
-						stage = "source";
-						renderStage();
+						await returnToInputFromDraft();
 					}),
 					signal,
 					{ variant: "outline" },

@@ -620,11 +620,17 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				),
 			);
 
+			const unlockLabel =
+				lockInfo.hasReferenceSolution && lockInfo.hasMarkingScheme
+					? "Unlock solution & marking scheme..."
+					: lockInfo.hasMarkingScheme
+						? "Unlock marking scheme..."
+						: "Unlock reference solution...";
 			const actionsRow = el("div", "os-actions");
 			mountButton(
 				ctx.ui,
 				actionsRow,
-				"Unlock reference solution...",
+				unlockLabel,
 				() => {
 					openSpoilerUnlockDialog({
 						ctx,

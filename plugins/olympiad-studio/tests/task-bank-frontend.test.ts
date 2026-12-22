@@ -1630,7 +1630,7 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			const tasksDiskBefore = fs.readFileSync(path.join(dataDir, "tasks.json"), "utf8");
 			const callsBeforeStep1 = first.calls.length;
 
-			clickButton(first.app, "Unlock reference solution...");
+			clickButton(first.app, "Unlock solution & marking scheme...");
 			await settleUi();
 			let dialog = first.document.querySelector("[role=dialog]")!;
 			assert.ok(dialog.textContent?.includes("Step 1 of 2"));
@@ -1642,7 +1642,7 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			assert.equal(first.calls.length, callsBeforeStep1, "Step 1 cancel must make zero backend calls");
 			assert.equal(fs.readFileSync(path.join(dataDir, "tasks.json"), "utf8"), tasksDiskBefore);
 
-			clickButton(first.app, "Unlock reference solution...");
+			clickButton(first.app, "Unlock solution & marking scheme...");
 			await settleUi();
 			dialog = first.document.querySelector("[role=dialog]")!;
 			clickButton(dialog, "Continue to final confirmation");
@@ -1668,7 +1668,7 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			);
 			assert.equal(first.document.documentElement.outerHTML.includes(SECRET_SOLUTION), false);
 
-			clickButton(first.app, "Unlock reference solution...");
+			clickButton(first.app, "Unlock solution & marking scheme...");
 			await settleUi();
 			dialog = first.document.querySelector("[role=dialog]")!;
 			clickButton(dialog, "Continue to final confirmation");
@@ -2109,6 +2109,127 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			assert.match(noticeBanner.textContent ?? "", /settings\.json.*settings\.json\.bak/);
 			const restoredState = await h.callBackend<StudioState>("get-state");
 			assert.equal(restoredState.revisions.settings, beforeRev);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("preserves concealed spoilerVault across resumed failed-draft Retry parsing and Back to input without leaking spoilers", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+			switchToTaskBank(h.app);
+			await settleUi();
+
+			clickButton(h.app, "Import task");
+			await settleUi();
+			let dialog = h.document.querySelector("[role=dialog]")!;
+
+			setFieldValue(
+				dialog.querySelector('textarea[name="rawStatement"]') as HTMLTextAreaElement,
+				"Prove that every prime p > 3 satisfies p^2 ≡ 1 (mod 24).",
+			);
+			setFieldValue(
+				dialog.querySelector('textarea[name="referenceSolution"]') as HTMLTextAreaElement,
+				SECRET_SOLUTION,
+			);
+			setFieldValue(
+				dialog.querySelector('textarea[name="markingScheme"]') as HTMLTextAreaElement,
+				SECRET_SCHEME,
+			);
+			clickButton(dialog, "Parse with AI Draft");
+			await settleUi();
+
+			clickButton(dialog, "Cancel");
+			await settleUi();
+			assert.equal(h.document.querySelector("[role=dialog]"), null);
+
+			const firstTask = [...h.workerHub.tasks.values()].at(-1);
+			assert.ok(firstTask);
+			h.workerHub.fail(firstTask.snapshot.id, "Temporary parser outage");
+			await settleUi();
+
+			const banner = h.app.querySelector(".os-pending-drafts")!;
+			assert.ok(banner && !banner.hasAttribute("hidden"));
+			clickButton(banner, "View status");
+			await settleUi();
+
+			dialog = h.document.querySelector("[role=dialog]")!;
+			assert.equal(dialog.outerHTML.includes(SECRET_SOLUTION), false);
+			assert.equal(dialog.outerHTML.includes(SECRET_SCHEME), false);
+
+			clickButton(dialog, "Back to input");
+			await settleUi();
+			assert.ok(dialog.textContent?.includes("Saved reference solution"));
+			assert.ok(dialog.textContent?.includes("Saved marking scheme"));
+			assert.equal(dialog.outerHTML.includes(SECRET_SOLUTION), false);
+			assert.equal(dialog.outerHTML.includes(SECRET_SCHEME), false);
+
+			clickButton(dialog, "Parse with AI Draft");
+			await settleUi();
+
+			const secondTask = [...h.workerHub.tasks.values()].at(-1);
+			assert.ok(secondTask);
+			assert.notEqual(secondTask.snapshot.id, firstTask.snapshot.id);
+			h.workerHub.fail(secondTask.snapshot.id, "Second temporary outage");
+			await settleUi();
+
+			clickButton(dialog, "Retry parsing");
+			await settleUi();
+
+			const thirdTask = [...h.workerHub.tasks.values()].at(-1);
+			assert.ok(thirdTask);
+			assert.notEqual(thirdTask.snapshot.id, secondTask.snapshot.id);
+			assert.equal(thirdTask.snapshot.prompt.includes(SECRET_SOLUTION), false);
+			assert.equal(thirdTask.snapshot.prompt.includes(SECRET_SCHEME), false);
+
+			await h.workerHub.succeed(thirdTask.snapshot.id, {
+				title: "Prime Square Mod 24",
+				statement: "Prove that every prime $p > 3$ satisfies $p^2 \\equiv 1 \\pmod{24}$.",
+				suggestedTrackId: "IMO",
+				suggestedTier: "T3",
+				syllabusNodeIds: ["imo-nt-mod"],
+				subparts: [],
+				warnings: [],
+			});
+			await settleUi();
+
+			assert.equal(dialog.outerHTML.includes(SECRET_SOLUTION), false);
+			assert.equal(dialog.outerHTML.includes(SECRET_SCHEME), false);
+			assert.ok(dialog.textContent?.includes("Official"));
+			assert.ok(dialog.textContent?.includes("concealed behind Spoiler Lock"));
+
+			clickButton(dialog, "Save to Task Bank");
+			await settleUi();
+
+			const state = await h.callBackend<StudioState>("get-state");
+			assert.equal(state.drafts.length, 0);
+			const saved = state.tasks.find((t) => t.title === "Prime Square Mod 24");
+			assert.ok(saved);
+			assert.equal(saved.provenance, "official");
+			assert.deepEqual(saved.spoilerLock, {
+				state: "locked",
+				hasReferenceSolution: true,
+				hasMarkingScheme: true,
+			});
+
+			const rawDraftsDisk = fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8");
+			assert.equal(rawDraftsDisk.includes(SECRET_SOLUTION), false);
+			assert.equal(rawDraftsDisk.includes(SECRET_SCHEME), false);
+
+			clickButton(h.app, "Unlock solution & marking scheme...");
+			await settleUi();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			clickButton(dialog, "Continue to final confirmation");
+			await settleUi();
+			clickButton(dialog, "Reveal solution permanently");
+			await settleUi();
+
+			const detail = h.app.querySelector(".os-task-detail")!;
+			assert.ok(detail.textContent?.includes(SECRET_SOLUTION));
+			assert.ok(detail.textContent?.includes(SECRET_SCHEME));
 		} finally {
 			await h.disposeAll();
 			cleanupDir(dataDir);

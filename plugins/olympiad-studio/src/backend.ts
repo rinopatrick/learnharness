@@ -239,6 +239,47 @@ function parseOptionalTrimmedBoundedString(
 	return trimmed;
 }
 
+function parseOptionalCarrySpoiler(
+	value: unknown,
+	operation: string,
+): { referenceSolution: boolean; markingScheme: boolean } | undefined {
+	if (value === undefined) return undefined;
+	const record = requireInputObject(value, ["referenceSolution", "markingScheme"], `${operation}.carrySpoiler`);
+	const ref = record.referenceSolution;
+	const scheme = record.markingScheme;
+	if (ref !== undefined && typeof ref !== "boolean") {
+		throw new Error(`Invalid input for "${operation}": carrySpoiler.referenceSolution must be a boolean.`);
+	}
+	if (scheme !== undefined && typeof scheme !== "boolean") {
+		throw new Error(`Invalid input for "${operation}": carrySpoiler.markingScheme must be a boolean.`);
+	}
+	return {
+		referenceSolution: ref ?? true,
+		markingScheme: scheme ?? true,
+	};
+}
+
+function mergeDraftSpoilerVault(
+	explicitVault: TaskSpoilerVault | null | undefined,
+	sourceVault: TaskSpoilerVault | undefined,
+	carry: { referenceSolution: boolean; markingScheme: boolean },
+): TaskSpoilerVault | undefined {
+	if (explicitVault === null) return undefined;
+	const referenceSolution =
+		explicitVault?.referenceSolution ??
+		(carry.referenceSolution ? sourceVault?.referenceSolution : undefined);
+	const markingScheme =
+		explicitVault?.markingScheme ??
+		(carry.markingScheme ? sourceVault?.markingScheme : undefined);
+	if (referenceSolution === undefined && markingScheme === undefined) {
+		return undefined;
+	}
+	return {
+		...(referenceSolution !== undefined ? { referenceSolution } : {}),
+		...(markingScheme !== undefined ? { markingScheme } : {}),
+	};
+}
+
 function normalizeParserError(message: string | undefined, fallback: string): string {
 	const trimmed = (message ?? "").trim();
 	const effective = trimmed.length > 0 ? trimmed : fallback;
@@ -1539,6 +1580,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					"workspaceLinks",
 					"sourceCitation",
 					"spoilerVault",
+					"sourceDraftId",
+					"carrySpoiler",
 					"requestId",
 					"expectedRevision",
 				],
@@ -1590,9 +1633,19 @@ export function activate(ctx: PluginBackendContext): () => void {
 				record.workspaceLinks as TaskWorkspaceLinks | undefined,
 				preferredTrackId,
 			);
-			const spoilerVault = normalizeSpoilerVault(
+			const explicitSpoilerVault = normalizeSpoilerVault(
 				record.spoilerVault as TaskSpoilerVault | undefined,
 			);
+			const sourceDraftId =
+				record.sourceDraftId !== undefined
+					? requireNonEmptyId(record.sourceDraftId, "sourceDraftId", "start-parser-draft")
+					: undefined;
+			const carrySpoiler = parseOptionalCarrySpoiler(record.carrySpoiler, "start-parser-draft");
+			if (carrySpoiler !== undefined && sourceDraftId === undefined) {
+				throw new Error(
+					'Invalid input for "start-parser-draft": carrySpoiler requires sourceDraftId.',
+				);
+			}
 			const requestId =
 				parseOptionalTrimmedBoundedString(
 					record.requestId,
@@ -1615,6 +1668,31 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 				const current = stores.loadAll();
 				const resolved = requireResolvedModelForRole("parser", current.settings.value, catalog);
+				let sourceDraft: StoredParserDraftRecord | undefined;
+				if (sourceDraftId !== undefined) {
+					sourceDraft = current.drafts.value.find((entry) => entry.id === sourceDraftId);
+					if (!sourceDraft) {
+						throw new Error(`Source parser draft "${sourceDraftId}" not found.`);
+					}
+					if (
+						sourceDraft.status !== "ready" &&
+						sourceDraft.status !== "failed" &&
+						sourceDraft.status !== "cancelled" &&
+						sourceDraft.status !== "interrupted"
+					) {
+						throw new Error(
+							`Source parser draft "${sourceDraftId}" cannot be replaced while its status is "${sourceDraft.status}".`,
+						);
+					}
+				}
+				const spoilerVault = sourceDraft
+					? mergeDraftSpoilerVault(
+							explicitSpoilerVault,
+							sourceDraft.spoilerVault,
+							carrySpoiler ?? { referenceSolution: true, markingScheme: true },
+						)
+					: explicitSpoilerVault;
+
 				const requestHash = computeParserRequestHash({
 					preferredTrackId,
 					sourceKind,
@@ -1752,10 +1830,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 					);
 				}
 
-				stores.drafts.write(
-					afterCreate.revision,
-					afterCreate.value.map((entry) => (entry.id === draftId ? savedDraft : entry)),
-				);
+				const nextDraftsAfterStart = afterCreate.value
+					.filter((entry) => sourceDraftId === undefined || entry.id !== sourceDraftId)
+					.map((entry) => (entry.id === draftId ? savedDraft : entry));
+				stores.drafts.write(afterCreate.revision, nextDraftsAfterStart);
 				emitChanged({ kind: "drafts", draftId });
 
 				if (shouldWatch) {
@@ -1897,6 +1975,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					"sourceCitation",
 					"soloMinutes",
 					"spoilerVault",
+					"carrySpoiler",
 					"expectedDraftsRevision",
 					"expectedTasksRevision",
 				],
@@ -1928,6 +2007,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				"expectedDraftsRevision",
 				"commit-parser-draft",
 			);
+			const carrySpoiler = parseOptionalCarrySpoiler(record.carrySpoiler, "commit-parser-draft");
 			const expectedTasksRevision = requireRevisionField(
 				record,
 				"expectedTasksRevision",
@@ -2013,12 +2093,20 @@ export function activate(ctx: PluginBackendContext): () => void {
 						: record.sourceCitation !== undefined
 							? (record.sourceCitation as string)
 							: (draft.sourceCitation ?? draft.proposal?.suggestedSourceCitation);
-				const spoilerVault =
+				const normalizedExplicitVault =
 					record.spoilerVault === undefined
-						? draft.spoilerVault
+						? undefined
 						: record.spoilerVault === null
-							? undefined
-							: (record.spoilerVault as TaskSpoilerVault);
+							? null
+							: normalizeSpoilerVault(record.spoilerVault as TaskSpoilerVault);
+				const spoilerVault =
+					carrySpoiler !== undefined
+						? mergeDraftSpoilerVault(normalizedExplicitVault, draft.spoilerVault, carrySpoiler)
+						: normalizedExplicitVault === undefined
+							? draft.spoilerVault
+							: normalizedExplicitVault === null
+								? undefined
+								: normalizedExplicitVault;
 
 				targetTask = createTaskRecord({
 					id: draft.targetTaskId,

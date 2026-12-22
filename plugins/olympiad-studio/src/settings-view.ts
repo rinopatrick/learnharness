@@ -588,6 +588,7 @@ export function mountSettingsView(
 		if (loadError !== null || !state) {
 			currentState = null;
 			hadLoadError = true;
+			routingAttempted = false;
 			body.hidden = true;
 			errorEl.textContent = "";
 			recovery.show(loadError ?? "Unable to load Olympiad Studio settings.");
