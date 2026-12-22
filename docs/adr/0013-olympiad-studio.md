@@ -43,7 +43,7 @@ Build **Olympiad Studio** (`olympiad-studio`) as one fork Core **Plugin** (`plug
 
 - **Extend core `Practice` via `registerProblemType`:** Rejected. Inherits `10-doctrine.md`'s anti-search-training rules, single-problem active gate, and single `modelSolution` reveal contract; cannot model multi-hour pause/resume solo attempts, staged hint gating, or multi-subpart ECF/0–7 rubrics without mutating core `Practice`.
 - **Community plugin only:** Rejected. Matches the fork Core Plugin convention established by `interactive-learning` ([ADR 0012](./0012-interactive-learning.md)) — avoids requiring Restricted Mode opt-in while touching only one line in `core-plugins.json`.
-- **Require official solution on every import:** Rejected. Blocks fresh/book problems that lack official marking schemes; explicit `Ungrounded` labeling + pre-solve verification preserves transparency without blocking practice.
+- **Require official solution on every import:** Rejected. Blocks fresh/textbook **Tasks** that lack official marking schemes; explicit `Ungrounded` labeling + pre-solve verification preserves transparency without blocking search training.
 
 ## Consequences
 

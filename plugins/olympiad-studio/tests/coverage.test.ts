@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { GraphChain, GraphNode, GraphSnapshot } from "learnharness-plugin-api";
-import { computeCoverageByTrack } from "../src/coverage.ts";
+import { computeGraphCoverageByTrack } from "../src/coverage.ts";
 import { addSyllabusNode } from "../src/domain.ts";
 import { createSeedSyllabi } from "../src/seed-syllabus.ts";
 
@@ -122,7 +122,7 @@ describe("read-only Knowledge graph coverage matching", () => {
 		deepFreeze(syllabi);
 		deepFreeze(graph);
 
-		const coverage = computeCoverageByTrack(syllabi, graph);
+		const coverage = computeGraphCoverageByTrack(syllabi, graph);
 
 		assert.equal(coverage.IMO["imo-alg-poly"]?.directPropositionCount, 1);
 		assert.equal(coverage.IMO["imo-alg-poly"]?.directChainCount, 1);
@@ -194,7 +194,7 @@ describe("read-only Knowledge graph coverage matching", () => {
 			],
 		};
 
-		const coverage = computeCoverageByTrack(syllabi, graph);
+		const coverage = computeGraphCoverageByTrack(syllabi, graph);
 
 		const poly = coverage.IMO["imo-alg-poly"]!;
 		const ineq = coverage.IMO["imo-alg-ineq"]!;
@@ -242,7 +242,7 @@ describe("read-only Knowledge graph coverage matching", () => {
 			chains: [],
 		};
 
-		const coverage = computeCoverageByTrack(syllabi, graph);
+		const coverage = computeGraphCoverageByTrack(syllabi, graph);
 		const alg = coverage.IMO["imo-alg"]!;
 
 		assert.equal(alg.directPropositionCount, 2);
@@ -281,7 +281,7 @@ describe("read-only Knowledge graph coverage matching", () => {
 			chains: [],
 		};
 
-		const coverage = computeCoverageByTrack(syllabi, graph);
+		const coverage = computeGraphCoverageByTrack(syllabi, graph);
 		for (const trackMap of Object.values(coverage)) {
 			for (const [nodeId, nodeCov] of Object.entries(trackMap)) {
 				assert.equal(
@@ -291,5 +291,66 @@ describe("read-only Knowledge graph coverage matching", () => {
 				);
 			}
 		}
+	});
+
+	test("prevents cross-domain false positives for narrowed seed keywords (invariant, entropy, generalization)", () => {
+		const syllabi = createSeedSyllabi();
+		const graph: Pick<GraphSnapshot, "propositions" | "chains"> = {
+			propositions: [
+				makeProposition(
+					"n_pow_point",
+					"Power of a Point",
+					"Intersecting chords satisfy the power of a point invariant.",
+				),
+				makeProposition(
+					"n_unrelated_gen",
+					"Algebraic Generalization Note",
+					"This lemma states a generalization of a classic ring-theoretic identity.",
+				),
+				makeProposition(
+					"n_info_entropy",
+					"Shannon Source Coding Bound",
+					"Expected code length is bounded below by the binary entropy of the source alphabet.",
+				),
+				makeProposition(
+					"n_comb_inv",
+					"Board Parity Preserved",
+					"A combinatorial invariant under tile flips proves the target state is unreachable.",
+				),
+				makeProposition(
+					"n_thermo_ent",
+					"Clausius Inequality",
+					"Thermodynamic entropy cannot decrease in an isolated adiabatic enclosure.",
+				),
+				makeProposition(
+					"n_ml_gen",
+					"Rademacher Complexity Bound",
+					"Uniform convergence bounds generalization error on held-out samples.",
+				),
+			],
+			chains: [],
+		};
+
+		const coverage = computeGraphCoverageByTrack(syllabi, graph);
+
+		assert.deepEqual(
+			coverage.IMO["imo-geom-angle"]?.matchedPropositions.map((p) => p.id),
+			["n_pow_point"],
+		);
+		assert.deepEqual(
+			coverage.IMO["imo-comb-inv"]?.matchedPropositions.map((p) => p.id),
+			["n_comb_inv"],
+			"Power of a Point mentioning 'invariant' must not match imo-comb-inv",
+		);
+		assert.deepEqual(
+			coverage.IPhO["ipho-thermo-ent"]?.matchedPropositions.map((p) => p.id),
+			["n_thermo_ent"],
+			"Information-theoretic 'entropy' must not match ipho-thermo-ent",
+		);
+		assert.deepEqual(
+			coverage.IAIO["iaio-eval"]?.matchedPropositions.map((p) => p.id),
+			["n_ml_gen"],
+			"Unrelated proposition mentioning bare 'generalization' must not match iaio-eval",
+		);
 	});
 });

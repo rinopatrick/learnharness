@@ -1,37 +1,47 @@
 import type {
-	PluginButtonProps,
 	PluginFocusableWidgetHandle,
 	PluginFrontendContext,
 	PluginMenuItem,
 	PluginSelectProps,
-	PluginSettingsRow,
-	PluginSettingsSchema,
 	PluginTreeProps,
 	PluginTreeRow,
 	PluginUiContent,
 	PluginWidgetHandle,
 } from "learnharness-plugin-api";
-import type { NodeCoverage } from "./coverage.ts";
 import {
 	MAX_NODE_SOLO_MINUTES,
 	MIN_NODE_SOLO_MINUTES,
 	TIER_DEFINITIONS,
-	TIER_IDS,
 	TRACK_IDS,
 	TRACK_PROFILES,
 	formatSoloMinutes,
 	isTierId,
 	isTrackId,
-	isValidSoloMinutesForTier,
-	type OlympiadSettings,
 	type SyllabusNode,
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
 import { actionsIcon, olympiadStudioIcon, plusIcon } from "./icon.ts";
 import type { AddNodeOutput, StateMutationOutput, StudioState } from "./protocol.ts";
-
-type StateObserver = (state: StudioState | null, error: string | null) => void;
+import { mountSettingsView } from "./settings-view.ts";
+import {
+	createTierSelect,
+	el,
+	errorMessage,
+	formatCount,
+	formatGraphCoverageCell,
+	formatGraphCoverageStatus,
+	formatKeywordsField,
+	lifetime,
+	mountButton,
+	mountRecoveryCard,
+	parseKeywordsField,
+	parseSoloMinutesInput,
+	rowKey,
+	widget,
+	wrapField,
+	type StateObserver,
+} from "./ui-helpers.ts";
 
 interface RowRecord {
 	trackId: TrackId;
@@ -45,76 +55,6 @@ interface NodeContext {
 	siblingIndex: number;
 	siblingCount: number;
 	ancestorIds: string[];
-}
-
-interface ButtonController {
-	update(props: Partial<PluginButtonProps>): void;
-	dispose(): void;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-	tag: K,
-	className?: string,
-	text?: string,
-): HTMLElementTagNameMap[K] {
-	const node = document.createElement(tag);
-	if (className) node.className = className;
-	if (text !== undefined) node.textContent = text;
-	return node;
-}
-
-function errorMessage(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
-}
-
-function lifetime(...parents: AbortSignal[]): AbortController {
-	const controller = new AbortController();
-	const abort = (): void => controller.abort();
-	for (const parent of parents) {
-		if (parent.aborted) {
-			abort();
-		} else {
-			parent.addEventListener("abort", abort, { once: true });
-		}
-	}
-	controller.signal.addEventListener(
-		"abort",
-		() => {
-			for (const parent of parents) {
-				parent.removeEventListener("abort", abort);
-			}
-		},
-		{ once: true },
-	);
-	return controller;
-}
-
-function widget<T extends { dispose(): void }>(handle: T, signal: AbortSignal): T {
-	if (signal.aborted) {
-		handle.dispose();
-	} else {
-		signal.addEventListener("abort", () => handle.dispose(), { once: true });
-	}
-	return handle;
-}
-
-function formatCount(count: number, singular: string, plural: string): string {
-	return count === 1 ? `1 ${singular}` : `${count} ${plural}`;
-}
-
-function formatCoverageCell(coverage: NodeCoverage | undefined): string {
-	if (!coverage || coverage.status === "none" || coverage.subtreePropositionCount === 0) {
-		return "No coverage";
-	}
-	const prefix = coverage.status === "covered" ? "Covered" : "Partial";
-	const propsLabel = formatCount(coverage.subtreePropositionCount, "prop", "props");
-	const chainsLabel = formatCount(coverage.subtreeChainCount, "chain", "chains");
-	return `${prefix} (${propsLabel} · ${chainsLabel})`;
-}
-
-function formatCoverageStatus(coverage: NodeCoverage | undefined): string {
-	if (!coverage || coverage.status === "none") return "No graph coverage";
-	return coverage.status === "covered" ? "Covered" : "Partial";
 }
 
 function findNodeContext(
@@ -137,47 +77,6 @@ function findNodeContext(
 		if (found) return found;
 	}
 	return undefined;
-}
-
-function parseSoloMinutesField(raw: string, allowBlank: boolean): number | undefined {
-	const trimmed = raw.trim();
-	if (trimmed.length === 0) {
-		if (allowBlank) return undefined;
-		throw new Error(
-			`Solo budget must be a whole number between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES} minutes.`,
-		);
-	}
-	const parsed = Number(trimmed);
-	if (
-		!Number.isFinite(parsed) ||
-		!Number.isSafeInteger(parsed) ||
-		parsed < MIN_NODE_SOLO_MINUTES ||
-		parsed > MAX_NODE_SOLO_MINUTES
-	) {
-		throw new Error(
-			`Solo budget must be a whole number between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES} minutes.`,
-		);
-	}
-	return parsed;
-}
-
-function createTierSelect(initialTier: TierId): HTMLSelectElement {
-	const select = el("select", "os-input");
-	select.name = "tier";
-	for (const tier of TIER_IDS) {
-		const def = TIER_DEFINITIONS[tier];
-		const option = el("option", undefined, `${tier} — ${def.name}`);
-		option.value = tier;
-		if (tier === initialTier) option.selected = true;
-		select.append(option);
-	}
-	return select;
-}
-
-function wrapField(parent: HTMLElement, labelText: string, control: HTMLElement): void {
-	const label = el("label", "os-field");
-	label.append(el("span", "os-label", labelText), control);
-	parent.append(label);
 }
 
 export function activate(ctx: PluginFrontendContext): () => void {
@@ -262,57 +161,6 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		void refresh();
 	};
 
-	function mountButton(
-		parent: HTMLElement,
-		label: string,
-		action: () => void | Promise<void>,
-		signal: AbortSignal,
-		options: Partial<Omit<PluginButtonProps, "label" | "onClick">> = {},
-	): ButtonController {
-		const slot = el("span", "os-button");
-		parent.append(slot);
-		let pending = false;
-		let disabled = Boolean(options.disabled);
-		const handle = widget(
-			ctx.ui.mountButton(
-				slot,
-				{
-					label,
-					size: "sm",
-					variant: "outline",
-					...options,
-					disabled,
-					onClick: async () => {
-						if (pending || disabled || signal.aborted) return;
-						pending = true;
-						handle.update({ disabled: true });
-						try {
-							await action();
-						} finally {
-							pending = false;
-							if (!signal.aborted) {
-								handle.update({ disabled });
-							}
-						}
-					},
-				},
-				{ signal },
-			),
-			signal,
-		);
-		return {
-			update(props) {
-				if (Object.hasOwn(props, "disabled")) {
-					disabled = Boolean(props.disabled);
-				}
-				handle.update({ ...props, disabled: pending || disabled });
-			},
-			dispose() {
-				handle.dispose();
-			},
-		};
-	}
-
 	function openStudioDialog(
 		title: string,
 		parentSignal: AbortSignal,
@@ -357,11 +205,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
 						root.append(heading, body, errorEl, actions);
 						container.append(root);
 						build({ body, actions, signal: scope.signal, run, close });
-						mountButton(actions, "Cancel", close, scope.signal, { variant: "ghost" });
+						mountButton(ctx.ui, actions, "Cancel", close, scope.signal, { variant: "ghost" });
 
 						const initialFocus = body.querySelector<HTMLElement>("input, textarea, select");
 						if (initialFocus) {
-							initialFocus.setAttribute("data-plugin-initial-focus", "");
 							initialFocus.focus?.();
 						}
 
@@ -382,21 +229,11 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const signal = view.signal;
 
 		const root = el("div", "os-root os-studio");
-
-		const recovery = el("section", "os-recovery");
-		recovery.hidden = true;
-		const recoveryHeading = el("h2", "os-recovery-title", "Unable to load Olympiad Studio data");
-		const recoveryError = el("p", "os-error");
-		const recoveryActions = el("div", "os-actions");
-		recovery.append(recoveryHeading, recoveryError, recoveryActions);
-		mountButton(
-			recoveryActions,
-			"Retry",
-			async () => {
-				await refresh();
-			},
+		const recovery = mountRecoveryCard(
+			ctx.ui,
+			"Unable to load Olympiad Studio data",
+			() => refresh(),
 			signal,
-			{ variant: "outline" },
 		);
 
 		const workspace = el("div", "os-workspace");
@@ -405,6 +242,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const topbar = el("div", "os-topbar");
 		const switcherSlot = el("div", "os-track-switcher");
 		topbar.append(switcherSlot);
+
+		const noticeBanner = el("section", "os-notice");
+		noticeBanner.setAttribute("role", "status");
+		noticeBanner.hidden = true;
 
 		const actionError = el("p", "os-error");
 
@@ -436,8 +277,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		inspector.setAttribute("aria-label", "Topic inspector");
 
 		mainGrid.append(treePanel, inspector);
-		workspace.append(topbar, actionError, header, mainGrid);
-		root.append(recovery, workspace);
+		workspace.append(topbar, noticeBanner, actionError, header, mainGrid);
+		root.append(recovery.element, workspace);
 		container.append(root);
 
 		let currentState: StudioState | null = null;
@@ -486,6 +327,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		);
 
 		mountButton(
+			ctx.ui,
 			headerControls,
 			"Add root topic",
 			() => {
@@ -518,89 +360,120 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			const context = findNodeContext(nodes, nodeId);
 			if (!context) return;
 			for (const ancestorId of context.ancestorIds) {
-				expandedKeys.add(`${trackId}:${ancestorId}`);
+				expandedKeys.add(rowKey(trackId, ancestorId));
 			}
 			selectedNodeByTrack.set(trackId, nodeId);
+		}
+
+		function bindTierBudgetSync(
+			tierSelect: HTMLSelectElement,
+			budgetInput: HTMLInputElement,
+			dialogSignal: AbortSignal,
+		): void {
+			let budgetEdited = false;
+			budgetInput.addEventListener(
+				"input",
+				() => {
+					budgetEdited = true;
+				},
+				{ signal: dialogSignal },
+			);
+			tierSelect.addEventListener(
+				"change",
+				() => {
+					if (!budgetEdited && isTierId(tierSelect.value) && snapshot) {
+						budgetInput.value = String(snapshot.settings.tierSoloMinutes[tierSelect.value]);
+					}
+				},
+				{ signal: dialogSignal },
+			);
+		}
+
+		function createBudgetInput(initialValue: number): HTMLInputElement {
+			const budgetInput = el("input", "os-input");
+			budgetInput.type = "number";
+			budgetInput.name = "soloMinutes";
+			budgetInput.min = String(MIN_NODE_SOLO_MINUTES);
+			budgetInput.max = String(MAX_NODE_SOLO_MINUTES);
+			budgetInput.step = "5";
+			budgetInput.value = String(initialValue);
+			return budgetInput;
+		}
+
+		function createKeywordsInput(initialValue: string): HTMLInputElement {
+			const keywordsInput = el("input", "os-input");
+			keywordsInput.type = "text";
+			keywordsInput.name = "keywords";
+			keywordsInput.placeholder = "e.g. vieta formula, polynomial roots";
+			keywordsInput.value = initialValue;
+			return keywordsInput;
 		}
 
 		function openAddDialog(trackId: TrackId, parentNode: SyllabusNode | null): void {
 			if (!currentState || signal.aborted) return;
 			const initialTier: TierId = parentNode ? parentNode.tier : "T1";
 			const initialBudget = currentState.settings.tierSoloMinutes[initialTier];
-			openStudioDialog(parentNode ? "Add subtopic" : "Add topic", signal, ({ body, actions, signal: ds, run, close }) => {
-				if (parentNode) {
-					body.append(el("p", "os-muted", `Parent topic: ${parentNode.title}`));
-				}
-				const titleInput = el("input", "os-input");
-				titleInput.type = "text";
-				titleInput.name = "title";
-				wrapField(body, "Title", titleInput);
+			openStudioDialog(
+				parentNode ? "Add subtopic" : "Add topic",
+				signal,
+				({ body, actions, signal: dialogSignal, run, close }) => {
+					if (parentNode) {
+						body.append(el("p", "os-muted", `Parent topic: ${parentNode.title}`));
+					}
+					const titleInput = el("input", "os-input");
+					titleInput.type = "text";
+					titleInput.name = "title";
+					wrapField(body, "Title", titleInput);
 
-				const tierSelect = createTierSelect(initialTier);
-				wrapField(body, "Tier", tierSelect);
+					const tierSelect = createTierSelect(initialTier);
+					wrapField(body, "Tier", tierSelect);
 
-				const budgetInput = el("input", "os-input");
-				budgetInput.type = "number";
-				budgetInput.name = "soloMinutes";
-				budgetInput.min = String(MIN_NODE_SOLO_MINUTES);
-				budgetInput.max = String(MAX_NODE_SOLO_MINUTES);
-				budgetInput.step = "5";
-				budgetInput.value = String(initialBudget);
-				wrapField(body, "Solo budget (minutes)", budgetInput);
+					const budgetInput = createBudgetInput(initialBudget);
+					wrapField(body, "Solo budget (minutes)", budgetInput);
+					bindTierBudgetSync(tierSelect, budgetInput, dialogSignal);
 
-				let budgetEdited = false;
-				budgetInput.addEventListener(
-					"input",
-					() => {
-						budgetEdited = true;
-					},
-					{ signal: ds },
-				);
-				tierSelect.addEventListener(
-					"change",
-					() => {
-						if (!budgetEdited && isTierId(tierSelect.value) && snapshot) {
-							budgetInput.value = String(snapshot.settings.tierSoloMinutes[tierSelect.value]);
-						}
-					},
-					{ signal: ds },
-				);
+					const keywordsInput = createKeywordsInput("");
+					wrapField(body, "Coverage keywords (comma-separated)", keywordsInput);
 
-				const notesInput = el("textarea", "os-input");
-				notesInput.name = "notes";
-				wrapField(body, "Notes", notesInput);
+					const notesInput = el("textarea", "os-input");
+					notesInput.name = "notes";
+					wrapField(body, "Notes", notesInput);
 
-				mountButton(
-					actions,
-					"Save",
-					run(async () => {
-						const latest = snapshot;
-						if (!latest) throw new Error("Olympiad Studio state is not loaded.");
-						if (!isTierId(tierSelect.value)) throw new Error("Choose a valid Tier.");
-						const soloMinutes = parseSoloMinutesField(budgetInput.value, true);
-						const result = await ctx.call<AddNodeOutput>("add-node", {
-							trackId,
-							parentId: parentNode ? parentNode.id : null,
-							title: titleInput.value,
-							tier: tierSelect.value,
-							...(soloMinutes !== undefined ? { soloMinutes } : {}),
-							notes: notesInput.value,
-							expectedRevision: latest.revisions.syllabus,
-						});
-						if (ds.aborted) return;
-						revealNode(trackId, result.nodeId, result.state.syllabi[trackId]);
-						publish(result.state);
-						close();
-					}),
-					ds,
-					{ variant: "default" },
-				);
-			});
+					mountButton(
+						ctx.ui,
+						actions,
+						"Save",
+						run(async () => {
+							const latest = snapshot;
+							if (!latest) throw new Error("Olympiad Studio state is not loaded.");
+							if (!isTierId(tierSelect.value)) throw new Error("Choose a valid Tier.");
+							const soloMinutes = parseSoloMinutesInput(budgetInput, true);
+							const keywords = parseKeywordsField(keywordsInput.value);
+							const result = await ctx.call<AddNodeOutput>("add-node", {
+								trackId,
+								parentId: parentNode ? parentNode.id : null,
+								title: titleInput.value,
+								tier: tierSelect.value,
+								...(soloMinutes !== undefined ? { soloMinutes } : {}),
+								notes: notesInput.value,
+								...(keywords.length > 0 ? { keywords } : {}),
+								expectedRevision: latest.revisions.syllabus,
+							});
+							if (dialogSignal.aborted) return;
+							revealNode(trackId, result.nodeId, result.state.syllabi[trackId]);
+							publish(result.state);
+							close();
+						}),
+						dialogSignal,
+						{ variant: "default" },
+					);
+				},
+			);
 		}
 
 		function openRenameDialog(trackId: TrackId, node: SyllabusNode): void {
 			if (signal.aborted) return;
-			openStudioDialog("Rename topic", signal, ({ body, actions, signal: ds, run, close }) => {
+			openStudioDialog("Rename topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
 				const titleInput = el("input", "os-input");
 				titleInput.type = "text";
 				titleInput.name = "title";
@@ -608,6 +481,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				wrapField(body, "Title", titleInput);
 
 				mountButton(
+					ctx.ui,
 					actions,
 					"Save",
 					run(async () => {
@@ -619,12 +493,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 							title: titleInput.value,
 							expectedRevision: latest.revisions.syllabus,
 						});
-						if (ds.aborted) return;
+						if (dialogSignal.aborted) return;
 						selectedNodeByTrack.set(trackId, node.id);
 						publish(result.state);
 						close();
 					}),
-					ds,
+					dialogSignal,
 					{ variant: "default" },
 				);
 			});
@@ -632,7 +506,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 		function openAnnotateDialog(trackId: TrackId, node: SyllabusNode): void {
 			if (signal.aborted) return;
-			openStudioDialog("Annotate topic", signal, ({ body, actions, signal: ds, run, close }) => {
+			openStudioDialog("Annotate topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
 				const notesInput = el("textarea", "os-input");
 				notesInput.name = "notes";
 				notesInput.value = node.notes;
@@ -641,37 +515,38 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				const tierSelect = createTierSelect(node.tier);
 				wrapField(body, "Tier", tierSelect);
 
-				const budgetInput = el("input", "os-input");
-				budgetInput.type = "number";
-				budgetInput.name = "soloMinutes";
-				budgetInput.min = String(MIN_NODE_SOLO_MINUTES);
-				budgetInput.max = String(MAX_NODE_SOLO_MINUTES);
-				budgetInput.step = "5";
-				budgetInput.value = String(node.soloMinutes);
+				const budgetInput = createBudgetInput(node.soloMinutes);
 				wrapField(body, "Solo budget (minutes)", budgetInput);
+				bindTierBudgetSync(tierSelect, budgetInput, dialogSignal);
+
+				const keywordsInput = createKeywordsInput(formatKeywordsField(node.keywords));
+				wrapField(body, "Coverage keywords (comma-separated)", keywordsInput);
 
 				mountButton(
+					ctx.ui,
 					actions,
 					"Save",
 					run(async () => {
 						const latest = snapshot;
 						if (!latest) throw new Error("Olympiad Studio state is not loaded.");
 						if (!isTierId(tierSelect.value)) throw new Error("Choose a valid Tier.");
-						const soloMinutes = parseSoloMinutesField(budgetInput.value, false);
+						const soloMinutes = parseSoloMinutesInput(budgetInput, false);
+						const keywords = parseKeywordsField(keywordsInput.value);
 						const result = await ctx.call<StateMutationOutput>("annotate-node", {
 							trackId,
 							nodeId: node.id,
 							notes: notesInput.value,
 							tier: tierSelect.value,
 							soloMinutes,
+							keywords,
 							expectedRevision: latest.revisions.syllabus,
 						});
-						if (ds.aborted) return;
+						if (dialogSignal.aborted) return;
 						selectedNodeByTrack.set(trackId, node.id);
 						publish(result.state);
 						close();
 					}),
-					ds,
+					dialogSignal,
 					{ variant: "default" },
 				);
 			});
@@ -728,13 +603,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			];
 		}
 
-		function rowContentFactory(rowKey: string): PluginUiContent {
-			const existing = factories.get(rowKey);
+		function rowContentFactory(key: string): PluginUiContent {
+			const existing = factories.get(key);
 			if (existing) return existing;
 
 			const factory: PluginUiContent = (slot, mountSignal) => {
 				if (mountSignal.aborted || signal.aborted) return;
-				const record = records.get(rowKey);
+				const record = records.get(key);
 				if (!record) return;
 
 				const content = el("div", "os-tree-row-content");
@@ -758,6 +633,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				const more = el("span", "os-tree-more");
 
 				mountButton(
+					ctx.ui,
 					more,
 					"Add subtopic",
 					() => openAddDialog(record.trackId, record.node),
@@ -772,6 +648,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				);
 
 				mountButton(
+					ctx.ui,
 					more,
 					"Topic actions",
 					() => {
@@ -807,30 +684,30 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					noteIndicator.title = hasNotes ? record.node.notes : "";
 				};
 
-				mountedRows.set(rowKey, refreshRow);
+				mountedRows.set(key, refreshRow);
 				slot.append(content);
 				refreshRow();
 
 				return () => {
-					if (mountedRows.get(rowKey) === refreshRow) {
-						mountedRows.delete(rowKey);
+					if (mountedRows.get(key) === refreshRow) {
+						mountedRows.delete(key);
 					}
 					content.remove();
 				};
 			};
 
-			factories.set(rowKey, factory);
+			factories.set(key, factory);
 			return factory;
 		}
 
-		function rememberRecord(rowKey: string, nextData: RowRecord): PluginUiContent {
-			const existing = records.get(rowKey);
+		function rememberRecord(key: string, nextData: RowRecord): PluginUiContent {
+			const existing = records.get(key);
 			if (existing) {
 				Object.assign(existing, nextData);
 			} else {
-				records.set(rowKey, { ...nextData });
+				records.set(key, { ...nextData });
 			}
-			return rowContentFactory(rowKey);
+			return rowContentFactory(key);
 		}
 
 		function refreshRowHighlights(): void {
@@ -853,7 +730,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				for (const medium of profile.workspaceMedia) {
 					const badgeSlot = el("span");
 					mediaBadges.append(badgeSlot);
-					widget(ctx.ui.mountBadge(badgeSlot, { text: medium }, { signal: headerBadgesScope.signal }), headerBadgesScope.signal);
+					widget(
+						ctx.ui.mountBadge(badgeSlot, { text: medium }, { signal: headerBadgesScope.signal }),
+						headerBadgesScope.signal,
+					);
 				}
 				renderedBadgesTrack = trackId;
 			}
@@ -878,7 +758,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			const trackCoverage = state.coverage[trackId];
 			if (!initializedTracks.has(trackId)) {
 				for (const rootNode of nodes) {
-					expandedKeys.add(`${trackId}:${rootNode.id}`);
+					expandedKeys.add(rowKey(trackId, rootNode.id));
 				}
 				initializedTracks.add(trackId);
 			}
@@ -887,9 +767,9 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 			const buildRows = (list: readonly SyllabusNode[]): PluginTreeRow[] =>
 				list.map((node, index) => {
-					const rowKey = `${trackId}:${node.id}`;
-					seenKeys.add(rowKey);
-					const content = rememberRecord(rowKey, {
+					const key = rowKey(trackId, node.id);
+					seenKeys.add(key);
+					const content = rememberRecord(key, {
 						trackId,
 						node,
 						siblingIndex: index,
@@ -897,23 +777,23 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					});
 					const hasChildren = node.children.length > 0;
 					const row: PluginTreeRow = {
-						key: rowKey,
+						key,
 						content,
 						cells: {
 							tier: node.tier,
 							budget: formatSoloMinutes(node.soloMinutes),
-							coverage: formatCoverageCell(trackCoverage[node.id]),
+							coverage: formatGraphCoverageCell(trackCoverage[node.id]),
 						},
 						...(hasChildren
 							? {
 									children: buildRows(node.children),
 									disclosure: {
 										label: `Toggle ${node.title}`,
-										expanded: expandedKeys.has(rowKey),
+										expanded: expandedKeys.has(key),
 										onChange: (expanded) => {
 											if (signal.aborted) return;
-											if (expanded) expandedKeys.add(rowKey);
-											else expandedKeys.delete(rowKey);
+											if (expanded) expandedKeys.add(key);
+											else expandedKeys.delete(key);
 											if (currentState && activeTrack) {
 												renderTree(currentState, activeTrack);
 											}
@@ -951,7 +831,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			}
 
 			const { node, siblingIndex, siblingCount } = context;
-			const is = inspectorScope.signal;
+			const inspectorSignal = inspectorScope.signal;
 			const tierDef = TIER_DEFINITIONS[node.tier];
 			const nodeCoverage = currentState.coverage[trackId][node.id];
 
@@ -961,21 +841,32 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			const tierBadgeSlot = el("span");
 			const budgetBadgeSlot = el("span");
 			badges.append(tierBadgeSlot, budgetBadgeSlot);
-			widget(ctx.ui.mountBadge(tierBadgeSlot, { text: `${node.tier} · ${tierDef.name}` }, { signal: is }), is);
 			widget(
-				ctx.ui.mountBadge(budgetBadgeSlot, { text: `Solo budget: ${formatSoloMinutes(node.soloMinutes)}` }, { signal: is }),
-				is,
+				ctx.ui.mountBadge(
+					tierBadgeSlot,
+					{ text: `${node.tier} · ${tierDef.name}` },
+					{ signal: inspectorSignal },
+				),
+				inspectorSignal,
+			);
+			widget(
+				ctx.ui.mountBadge(
+					budgetBadgeSlot,
+					{ text: `Solo budget: ${formatSoloMinutes(node.soloMinutes)}` },
+					{ signal: inspectorSignal },
+				),
+				inspectorSignal,
 			);
 			headerBlock.append(badges);
 
 			const quickActions = el("div", "os-inspector-actions");
-			mountButton(quickActions, "Add subtopic", () => openAddDialog(trackId, node), is);
-			mountButton(quickActions, "Rename", () => openRenameDialog(trackId, node), is);
-			mountButton(quickActions, "Annotate", () => openAnnotateDialog(trackId, node), is);
-			mountButton(quickActions, "Move up", () => reorderNode(trackId, node.id, -1), is, {
+			mountButton(ctx.ui, quickActions, "Add subtopic", () => openAddDialog(trackId, node), inspectorSignal);
+			mountButton(ctx.ui, quickActions, "Rename", () => openRenameDialog(trackId, node), inspectorSignal);
+			mountButton(ctx.ui, quickActions, "Annotate", () => openAnnotateDialog(trackId, node), inspectorSignal);
+			mountButton(ctx.ui, quickActions, "Move up", () => reorderNode(trackId, node.id, -1), inspectorSignal, {
 				disabled: siblingIndex <= 0,
 			});
-			mountButton(quickActions, "Move down", () => reorderNode(trackId, node.id, 1), is, {
+			mountButton(ctx.ui, quickActions, "Move down", () => reorderNode(trackId, node.id, 1), inspectorSignal, {
 				disabled: siblingIndex >= siblingCount - 1,
 			});
 
@@ -992,7 +883,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			const coverageSection = el("section", "os-inspector-section os-coverage-section");
 			coverageSection.append(
 				el("h4", "os-section-heading", "Knowledge graph coverage (read-only)"),
-				el("p", "os-coverage-status", formatCoverageStatus(nodeCoverage)),
+				el("p", "os-coverage-status", formatGraphCoverageStatus(nodeCoverage)),
 			);
 
 			const directProps = nodeCoverage?.directPropositionCount ?? 0;
@@ -1012,6 +903,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					`Subtree: ${formatCount(subtreeProps, "Proposition", "Propositions")} · ${formatCount(subtreeChains, "Chain", "Chains")}`,
 				),
 			);
+
+			if (node.keywords.length > 0) {
+				coverageSection.append(
+					el("p", "os-coverage-keywords", `Match keywords: ${formatKeywordsField(node.keywords)}`),
+				);
+			}
 
 			const matched = nodeCoverage?.matchedPropositions ?? [];
 			if (matched.length > 0) {
@@ -1042,6 +939,16 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			}
 			const trackId = activeTrack;
 
+			if (currentState.recoveryNotices.length > 0) {
+				noticeBanner.replaceChildren(
+					...currentState.recoveryNotices.map((notice) => el("p", "os-notice-text", notice)),
+				);
+				noticeBanner.hidden = false;
+			} else {
+				noticeBanner.replaceChildren();
+				noticeBanner.hidden = true;
+			}
+
 			switcher.update({
 				value: trackId,
 				options: currentState.tracks.map((track) => ({ value: track.id, label: track.id })),
@@ -1067,16 +974,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			if (loadError !== null || !state) {
 				currentState = null;
 				workspace.hidden = true;
-				recovery.hidden = false;
-				recoveryError.textContent = loadError ?? "Unable to load Olympiad Studio state.";
-				recoveryError.setAttribute("role", "alert");
+				recovery.show(loadError ?? "Unable to load Olympiad Studio state.");
 				setActionError("");
 				return;
 			}
 			currentState = state;
-			recovery.hidden = true;
-			recoveryError.textContent = "";
-			recoveryError.removeAttribute("role");
+			recovery.hide();
 			workspace.hidden = false;
 			render();
 		}, signal);
@@ -1092,134 +995,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		};
 	}
 
-	function mountSettings(container: HTMLElement, hostSignal: AbortSignal): () => void {
-		const scope = lifetime(hostSignal, ctx.signal);
-		const signal = scope.signal;
-
-		const root = el("div", "os-root os-settings");
-
-		const recovery = el("section", "os-recovery");
-		recovery.hidden = true;
-		const recoveryHeading = el("h2", "os-recovery-title", "Unable to load Olympiad Studio settings");
-		const recoveryActions = el("div", "os-actions");
-		recovery.append(recoveryHeading, recoveryActions);
-		mountButton(
-			recoveryActions,
-			"Retry",
-			async () => {
-				await refresh();
-			},
-			signal,
-			{ variant: "outline" },
-		);
-
-		const errorEl = el("p", "os-error");
-		errorEl.setAttribute("role", "alert");
-
-		const body = el("div", "os-settings-body");
-		body.hidden = true;
-
-		root.append(recovery, errorEl, body);
-		container.append(root);
-
-		let rowsHandle: PluginWidgetHandle<PluginSettingsSchema> | null = null;
-
-		const save = async (patch: {
-			defaultTrack?: TrackId;
-			tierSoloMinutes?: Partial<Record<TierId, number>>;
-		}): Promise<void> => {
-			const latest = snapshot;
-			if (!latest) {
-				const err = new Error("Olympiad Studio state is not loaded.");
-				if (!signal.aborted) errorEl.textContent = err.message;
-				throw err;
-			}
-			try {
-				const result = await ctx.call<StateMutationOutput>("save-settings", {
-					...patch,
-					expectedRevision: latest.revisions.settings,
-				});
-				if (signal.aborted) return;
-				errorEl.textContent = "";
-				publish(result.state);
-				rowsHandle?.update({ rows: buildSettingsRows(result.state.settings) });
-			} catch (cause) {
-				if (!signal.aborted) {
-					errorEl.textContent = errorMessage(cause);
-				}
-				throw cause;
-			}
-		};
-
-		function buildSettingsRows(settings: OlympiadSettings): PluginSettingsRow[] {
-			const rows: PluginSettingsRow[] = [
-				{
-					key: "defaultTrack",
-					label: "Default Track",
-					description: "Track selected when opening Olympiad Studio.",
-					type: "dropdown",
-					value: settings.defaultTrack,
-					options: TRACK_IDS.map((id) => ({
-						value: id,
-						label: `${id} — ${TRACK_PROFILES[id].name}`,
-					})),
-					onChange: async (value) => {
-						if (!isTrackId(value)) {
-							throw new Error(`Invalid Track "${value}".`);
-						}
-						await save({ defaultTrack: value });
-					},
-				},
-			];
-
-			for (const tier of TIER_IDS) {
-				const def = TIER_DEFINITIONS[tier];
-				rows.push({
-					key: `tierSoloMinutes.${tier}`,
-					label: `${tier} · ${def.name} solo budget (min)`,
-					description: `Range: ${def.minSoloMinutes}–${def.maxSoloMinutes} min. ${def.summary}`,
-					type: "number",
-					value: settings.tierSoloMinutes[tier],
-					min: def.minSoloMinutes,
-					max: def.maxSoloMinutes,
-					step: tier === "T1" || tier === "T2" || tier === "T3" ? 5 : 15,
-					validate: (value) =>
-						isValidSoloMinutesForTier(tier, value)
-							? undefined
-							: `${tier} (${def.name}) solo budget must be a whole number between ${def.minSoloMinutes} and ${def.maxSoloMinutes} minutes.`,
-					onChange: async (value) => {
-						await save({ tierSoloMinutes: { [tier]: Number(value) } });
-					},
-				});
-			}
-
-			return rows;
-		}
-
-		observe((state, loadError) => {
-			if (signal.aborted) return;
-			if (loadError !== null || !state) {
-				body.hidden = true;
-				recovery.hidden = false;
-				errorEl.textContent = loadError ?? "Unable to load Olympiad Studio settings.";
-				return;
-			}
-			recovery.hidden = true;
-			body.hidden = false;
-			errorEl.textContent = "";
-			const rows = buildSettingsRows(state.settings);
-			if (!rowsHandle) {
-				rowsHandle = widget(ctx.ui.mountSettingsRows(body, { rows }, { signal }), signal);
-			} else {
-				rowsHandle.update({ rows });
-			}
-		}, signal);
-
-		return () => {
-			scope.abort();
-			root.remove();
-		};
-	}
+	const settingsDeps = {
+		ctx,
+		getSnapshot: () => snapshot,
+		publish,
+		refresh,
+		observe,
+	};
 
 	registrations.push(ctx.registerView({ id: "studio", name: "Olympiad Studio", mount: mountStudio }));
 	registrations.push(
@@ -1231,7 +1013,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		}),
 	);
 	registrations.push(ctx.placeAction({ id: "open-sidebar", actionId: "open", location: "sidebar" }));
-	registrations.push(ctx.registerSettings(mountSettings));
+	registrations.push(ctx.registerSettings((container, hostSignal) => mountSettingsView(settingsDeps, container, hostSignal)));
 	registrations.push(
 		ctx.onNotification((event) => {
 			if ((!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed") {

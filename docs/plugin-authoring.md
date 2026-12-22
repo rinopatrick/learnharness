@@ -164,7 +164,7 @@ Always use `ctx.directory` for code and `ctx.dataDirectory` for writable records
 infer one from the other. Core plugins update with the app and are managed in
 **Settings → Core plugins**; they start disabled, existing explicit choices survive
 updates, and disabling never deletes data. Their IDs (`flashcards`, `coding-questions`,
-`drawing-pad`, `rich-code-blocks`, `session-notes`, `interactive-learning`) are reserved even if a core package is broken/missing.
+`drawing-pad`, `rich-code-blocks`, `session-notes`, `interactive-learning`, `olympiad-studio`) are reserved even if a core package is broken/missing.
 Conflicting community folders are skipped with a diagnostic and are not modified.
 
 Repository source stays in `plugins/`. `npm run plugins:build-core` builds the selected

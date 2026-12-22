@@ -10,6 +10,7 @@ export interface TierDefinition {
 	minSoloMinutes: number;
 	maxSoloMinutes: number;
 	defaultSoloMinutes: number;
+	stepMinutes: number;
 	summary: string;
 }
 
@@ -20,6 +21,7 @@ export const TIER_DEFINITIONS: Readonly<Record<TierId, TierDefinition>> = Object
 		minSoloMinutes: 10,
 		maxSoloMinutes: 25,
 		defaultSoloMinutes: 20,
+		stepMinutes: 5,
 		summary: "Core definitions, key lemmas, and short warm-up tasks transitioning from Teach.",
 	}),
 	T2: Object.freeze({
@@ -28,6 +30,7 @@ export const TIER_DEFINITIONS: Readonly<Record<TierId, TierDefinition>> = Object
 		minSoloMinutes: 25,
 		maxSoloMinutes: 45,
 		defaultSoloMinutes: 35,
+		stepMinutes: 5,
 		summary: "Multi-step technique synthesis bridging textbook fluency to contest search.",
 	}),
 	T3: Object.freeze({
@@ -36,6 +39,7 @@ export const TIER_DEFINITIONS: Readonly<Record<TierId, TierDefinition>> = Object
 		minSoloMinutes: 45,
 		maxSoloMinutes: 90,
 		defaultSoloMinutes: 60,
+		stepMinutes: 5,
 		summary: "National olympiad rigor requiring independent search and structured derivation.",
 	}),
 	T4: Object.freeze({
@@ -44,6 +48,7 @@ export const TIER_DEFINITIONS: Readonly<Record<TierId, TierDefinition>> = Object
 		minSoloMinutes: 120,
 		maxSoloMinutes: 180,
 		defaultSoloMinutes: 150,
+		stepMinutes: 15,
 		summary: "Long-horizon multi-hour search matching international olympiad entry tasks.",
 	}),
 	T5: Object.freeze({
@@ -52,7 +57,8 @@ export const TIER_DEFINITIONS: Readonly<Record<TierId, TierDefinition>> = Object
 		minSoloMinutes: 180,
 		maxSoloMinutes: 270,
 		defaultSoloMinutes: 240,
-		summary: "Peak international olympiad problems demanding deep exploration and complete rigor.",
+		stepMinutes: 15,
+		summary: "Peak international olympiad tasks demanding deep exploration and complete rigor.",
 	}),
 });
 
@@ -147,7 +153,7 @@ const TIER_ID_SET: ReadonlySet<string> = new Set(TIER_IDS);
 const SYLLABUS_NODE_KEYS = ["id", "title", "tier", "soloMinutes", "notes", "keywords", "seed", "children"] as const;
 const SETTINGS_KEYS = ["defaultTrack", "tierSoloMinutes"] as const;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
@@ -247,6 +253,15 @@ export function isValidNodeSoloMinutes(minutes: unknown): minutes is number {
 		minutes >= MIN_NODE_SOLO_MINUTES &&
 		minutes <= MAX_NODE_SOLO_MINUTES
 	);
+}
+
+export function formatTierSoloBudgetError(tier: TierId): string {
+	const def = TIER_DEFINITIONS[tier];
+	return `${tier} (${def.name}) solo budget must be a whole number between ${def.minSoloMinutes} and ${def.maxSoloMinutes} minutes.`;
+}
+
+export function formatNodeSoloMinutesError(): string {
+	return `Solo minutes must be a whole number between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES}.`;
 }
 
 function validateNodeList(value: unknown, depth: number, seenIds: Set<string>): value is SyllabusNode[] {
@@ -413,7 +428,7 @@ export function addSyllabusNode(
 		throw new Error(`Invalid Tier ID: ${String(input.tier)}.`);
 	}
 	if (!isValidNodeSoloMinutes(input.soloMinutes)) {
-		throw new Error(`soloMinutes must be an integer between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES}.`);
+		throw new Error(formatNodeSoloMinutesError());
 	}
 	const title = normalizeTitle(input.title);
 	const notes = validateNotes(input.notes ?? "");
@@ -518,7 +533,7 @@ export function annotateSyllabusNode(
 		throw new Error(`Invalid Tier ID: ${String(input.tier)}.`);
 	}
 	if (input.soloMinutes !== undefined && !isValidNodeSoloMinutes(input.soloMinutes)) {
-		throw new Error(`soloMinutes must be an integer between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES}.`);
+		throw new Error(formatNodeSoloMinutesError());
 	}
 	const keywords = input.keywords !== undefined ? normalizeKeywords(input.keywords) : undefined;
 

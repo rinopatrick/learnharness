@@ -9,7 +9,10 @@ import {
 	annotateSyllabusNode,
 	defaultSettings,
 	findSyllabusNode,
+	formatNodeSoloMinutesError,
 	formatSoloMinutes,
+	formatTierSoloBudgetError,
+	isPlainObject,
 	isReservedAttemptRecord,
 	isReservedTaskRecord,
 	isTierId,
@@ -53,18 +56,31 @@ describe("domain registries and seed syllabus", () => {
 		assert.equal(TIER_DEFINITIONS.T1.minSoloMinutes, 10);
 		assert.equal(TIER_DEFINITIONS.T1.maxSoloMinutes, 25);
 		assert.equal(TIER_DEFINITIONS.T1.defaultSoloMinutes, 20);
+		assert.equal(TIER_DEFINITIONS.T1.stepMinutes, 5);
 		assert.equal(TIER_DEFINITIONS.T2.minSoloMinutes, 25);
 		assert.equal(TIER_DEFINITIONS.T2.maxSoloMinutes, 45);
 		assert.equal(TIER_DEFINITIONS.T2.defaultSoloMinutes, 35);
+		assert.equal(TIER_DEFINITIONS.T2.stepMinutes, 5);
 		assert.equal(TIER_DEFINITIONS.T3.minSoloMinutes, 45);
 		assert.equal(TIER_DEFINITIONS.T3.maxSoloMinutes, 90);
 		assert.equal(TIER_DEFINITIONS.T3.defaultSoloMinutes, 60);
+		assert.equal(TIER_DEFINITIONS.T3.stepMinutes, 5);
 		assert.equal(TIER_DEFINITIONS.T4.minSoloMinutes, 120);
 		assert.equal(TIER_DEFINITIONS.T4.maxSoloMinutes, 180);
 		assert.equal(TIER_DEFINITIONS.T4.defaultSoloMinutes, 150);
+		assert.equal(TIER_DEFINITIONS.T4.stepMinutes, 15);
 		assert.equal(TIER_DEFINITIONS.T5.minSoloMinutes, 180);
 		assert.equal(TIER_DEFINITIONS.T5.maxSoloMinutes, 270);
 		assert.equal(TIER_DEFINITIONS.T5.defaultSoloMinutes, 240);
+		assert.equal(TIER_DEFINITIONS.T5.stepMinutes, 15);
+		assert.match(TIER_DEFINITIONS.T5.summary, /tasks/i);
+		assert.doesNotMatch(TIER_DEFINITIONS.T5.summary, /problems/i);
+
+		assert.equal(isPlainObject({}), true);
+		assert.equal(isPlainObject(null), false);
+		assert.equal(isPlainObject([]), false);
+		assert.match(formatTierSoloBudgetError("T1"), /T1.*10.*25/);
+		assert.match(formatNodeSoloMinutesError(), /5.*600/);
 
 		const settings = defaultSettings();
 		assert.equal(settings.defaultTrack, "IMO");

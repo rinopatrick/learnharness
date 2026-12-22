@@ -68,46 +68,33 @@ test("payload validation requires the exact catalog and compatible manifests", (
 	fs.rmSync(path.join(out, "one", "manifest.json")); assert.throws(() => validateCorePackages(root, out), /manifest/);
 }));
 
-test("Core Session Notes is staged at 0.9.0, not before the app version bump", () => fixture(root => {
-	const id = "session-notes";
-	assert.ok(readCoreCatalog(path.resolve(import.meta.dirname, "..")).includes(id));
-	const manifest = fs.readFileSync(new URL("../plugins/session-notes/manifest.json", import.meta.url), "utf8");
-	const { main, backend, styles } = JSON.parse(manifest);
-	const code = path.join(root, "plugins", id, "dist");
-	fs.mkdirSync(code, { recursive: true });
-	fs.writeFileSync(path.join(code, "manifest.json"), manifest);
-	for (const entry of [main, backend, styles]) fs.writeFileSync(path.join(code, entry), "fixture asset");
-	fs.writeFileSync(path.join(root, "core-plugins.json"), JSON.stringify([id]));
-	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.8.0" }));
-	assert.throws(() => buildCorePlugins(root, { run() {} }), /Requires LearnHarness 0\.9\.0/);
-	assert.equal(fs.existsSync(path.join(root, "core-plugins")), false);
-	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
-	buildCorePlugins(root, { run() {} });
-	assert.equal(fs.readFileSync(path.join(root, "core-plugins", id, "manifest.json"), "utf8"), manifest);
-}));
-
-test("Core Olympiad Studio is staged at 0.9.0, not before the app version bump", () => fixture(root => {
-	const id = "olympiad-studio";
-	assert.ok(readCoreCatalog(path.resolve(import.meta.dirname, "..")).includes(id));
-	const manifest = fs.readFileSync(new URL("../plugins/olympiad-studio/manifest.json", import.meta.url), "utf8");
-	const { main, backend, styles } = JSON.parse(manifest);
-	const code = path.join(root, "plugins", id, "dist");
-	fs.mkdirSync(code, { recursive: true });
-	fs.writeFileSync(path.join(code, "manifest.json"), manifest);
-	for (const entry of [main, backend, styles]) fs.writeFileSync(path.join(code, entry), "fixture asset");
-	fs.writeFileSync(path.join(root, "core-plugins.json"), JSON.stringify([id]));
-	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.8.0" }));
-	assert.throws(() => buildCorePlugins(root, { run() {} }), /Requires LearnHarness 0\.9\.0/);
-	assert.equal(fs.existsSync(path.join(root, "core-plugins")), false);
-	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
-	buildCorePlugins(root, { run() {} });
-	assert.equal(fs.readFileSync(path.join(root, "core-plugins", id, "manifest.json"), "utf8"), manifest);
-}));
+for (const id of ["session-notes", "olympiad-studio"] as const) {
+	test(`Core ${id} is staged at 0.9.0, not before the app version bump`, () => fixture(root => {
+		assert.ok(readCoreCatalog(path.resolve(import.meta.dirname, "..")).includes(id));
+		const manifest = fs.readFileSync(new URL(`../plugins/${id}/manifest.json`, import.meta.url), "utf8");
+		const { main, backend, styles } = JSON.parse(manifest);
+		const code = path.join(root, "plugins", id, "dist");
+		fs.mkdirSync(code, { recursive: true });
+		fs.writeFileSync(path.join(code, "manifest.json"), manifest);
+		for (const entry of [main, backend, styles]) fs.writeFileSync(path.join(code, entry), "fixture asset");
+		fs.writeFileSync(path.join(root, "core-plugins.json"), JSON.stringify([id]));
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.8.0" }));
+		assert.throws(() => buildCorePlugins(root, { run() {} }), /Requires LearnHarness 0\.9\.0/);
+		assert.equal(fs.existsSync(path.join(root, "core-plugins")), false);
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
+		buildCorePlugins(root, { run() {} });
+		assert.equal(fs.readFileSync(path.join(root, "core-plugins", id, "manifest.json"), "utf8"), manifest);
+	}));
+}
 
 test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforces asset boundaries, and persists across restart", async t => {
 	const repoRoot = path.resolve(import.meta.dirname, "..");
 	const pluginDir = path.join(repoRoot, "plugins", "olympiad-studio");
-	const built = spawnSync(process.execPath, [path.join(pluginDir, "scripts", "build.mjs")], {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-olympiad-core-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+	const tempDist = path.join(root, "plugins", "olympiad-studio", "dist");
+	const built = spawnSync(process.execPath, [path.join(pluginDir, "scripts", "build.mjs"), tempDist], {
 		cwd: pluginDir,
 		encoding: "utf8",
 	});
@@ -118,11 +105,8 @@ test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforc
 		assert.ok(clean?.startsWith("<svg"), "Olympiad Studio SVG icons must pass host sanitization");
 	}
 
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-olympiad-core-"));
-	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	fs.writeFileSync(path.join(root, "core-plugins.json"), JSON.stringify(["olympiad-studio"]));
 	fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "0.9.0" }));
-	fs.cpSync(path.join(pluginDir, "dist"), path.join(root, "plugins", "olympiad-studio", "dist"), { recursive: true });
 	buildCorePlugins(root, { run() {} });
 	const staged = path.join(root, "core-plugins");
 	validateCorePackages(root, staged);

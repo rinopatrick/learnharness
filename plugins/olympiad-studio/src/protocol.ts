@@ -1,4 +1,4 @@
-import type { CoverageByTrack } from "./coverage.ts";
+import type { GraphCoverageByTrack } from "./coverage.ts";
 import type {
 	OlympiadSettings,
 	SyllabiByTrack,
@@ -13,7 +13,7 @@ export interface StudioState {
 	tiers: readonly TierDefinition[];
 	settings: OlympiadSettings;
 	syllabi: SyllabiByTrack;
-	coverage: CoverageByTrack;
+	coverage: GraphCoverageByTrack;
 	ledgers: {
 		tasksCount: number;
 		attemptsCount: number;
@@ -22,6 +22,7 @@ export interface StudioState {
 		syllabus: number;
 		settings: number;
 	};
+	recoveryNotices: string[];
 }
 
 export interface AddNodeInput {

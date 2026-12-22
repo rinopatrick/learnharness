@@ -32,7 +32,7 @@ describe("atomic versioned storage", () => {
 		const dataDir = path.join(outer, "plugin-data");
 		try {
 			const stores = createOlympiadStores(dataDir);
-			const initial = stores.readAll();
+			const initial = stores.loadAll();
 
 			assert.equal(initial.settings.version, STORE_VERSION);
 			assert.equal(initial.settings.revision, 1);
@@ -44,6 +44,7 @@ describe("atomic versioned storage", () => {
 			assert.equal(initial.attempts.version, STORE_VERSION);
 			assert.equal(initial.attempts.revision, 1);
 			assert.deepEqual(initial.attempts.value, []);
+			assert.deepEqual(initial.recoveryNotices, []);
 
 			assert.deepEqual(
 				fs.readdirSync(outer),
@@ -129,7 +130,8 @@ describe("atomic versioned storage", () => {
 			assert.equal(syllabusBackup.revision, 1);
 			assert.equal(syllabusBackup.value.IMO.length, 4);
 
-			const reloaded = createOlympiadStores(dataDir).readAll();
+			const reloaded = createOlympiadStores(dataDir).loadAll();
+			assert.deepEqual(reloaded.recoveryNotices, []);
 			assert.equal(reloaded.syllabus.revision, 2);
 			assert.equal(reloaded.syllabus.value.IMO.length, 5);
 			assert.equal(reloaded.syllabus.value.IMO[3]?.id, "imo-custom-branch");
@@ -144,11 +146,50 @@ describe("atomic versioned storage", () => {
 		}
 	});
 
+	test("parses UTF-8 BOM-prefixed valid JSON stores cleanly", () => {
+		const dataDir = makeTempDir();
+		try {
+			const stores = createOlympiadStores(dataDir);
+			const initial = stores.loadAll();
+			const settingsPath = path.join(dataDir, "settings.json");
+			const bomPayload = Buffer.concat([
+				Buffer.from([0xef, 0xbb, 0xbf]),
+				Buffer.from(
+					JSON.stringify(
+						{
+							version: 1,
+							revision: 3,
+							value: {
+								defaultTrack: "IAIO",
+								tierSoloMinutes: initial.settings.value.tierSoloMinutes,
+							},
+						},
+						null,
+						2,
+					),
+					"utf8",
+				),
+			]);
+			fs.writeFileSync(settingsPath, bomPayload);
+
+			const reloaded = createOlympiadStores(dataDir).loadAll();
+			assert.equal(reloaded.settings.revision, 3);
+			assert.equal(reloaded.settings.value.defaultTrack, "IAIO");
+			assert.deepEqual(reloaded.recoveryNotices, []);
+			assert.equal(
+				fs.readdirSync(dataDir).some((name) => name.includes(".corrupt-")),
+				false,
+			);
+		} finally {
+			cleanupDir(dataDir);
+		}
+	});
+
 	test("detects revision conflicts and rejects invalid payloads without touching disk", () => {
 		const dataDir = makeTempDir();
 		try {
 			const stores = createOlympiadStores(dataDir);
-			const initial = stores.readAll();
+			const initial = stores.loadAll();
 			const beforeBytes = fs.readFileSync(path.join(dataDir, "settings.json"), "utf8");
 
 			assert.throws(
@@ -175,53 +216,120 @@ describe("atomic versioned storage", () => {
 		}
 	});
 
-	test("fails closed on corrupt JSON or invalid payload in any store and never overwrites or resets it", () => {
+	test("quarantines corrupt primary and restores atomically from valid .bak with a non-silent recovery notice", () => {
+		const dataDir = makeTempDir();
+		try {
+			const stores = createOlympiadStores(dataDir);
+			const initial = stores.loadAll();
+			stores.settings.write(initial.settings.revision, {
+				defaultTrack: "IPhO",
+				tierSoloMinutes: { T1: 15, T2: 35, T3: 60, T4: 150, T5: 240 },
+			});
+			// Write a second time so .bak holds revision 2 (IPhO, T1: 15).
+			stores.settings.write(2, {
+				defaultTrack: "IOI",
+				tierSoloMinutes: { T1: 20, T2: 35, T3: 60, T4: 150, T5: 240 },
+			});
+
+			const settingsPath = path.join(dataDir, "settings.json");
+			const corruptBytes = Buffer.from("{ corrupt settings payload !!!", "utf8");
+			fs.writeFileSync(settingsPath, corruptBytes);
+
+			const recoveredStores = createOlympiadStores(dataDir);
+			const loaded = recoveredStores.loadAll();
+			assert.equal(loaded.settings.revision, 2);
+			assert.equal(loaded.settings.value.defaultTrack, "IPhO");
+			assert.equal(loaded.settings.value.tierSoloMinutes.T1, 15);
+			assert.equal(loaded.recoveryNotices.length, 1);
+
+			const quarantineFiles = fs
+				.readdirSync(dataDir)
+				.filter((name) => name.startsWith("settings.json.corrupt-"));
+			assert.equal(quarantineFiles.length, 1);
+			const quarantineFile = quarantineFiles[0]!;
+			assert.deepEqual(fs.readFileSync(path.join(dataDir, quarantineFile)), corruptBytes);
+			assert.match(loaded.recoveryNotices[0]!, /settings\.json/);
+			assert.match(loaded.recoveryNotices[0]!, /settings\.json\.bak/);
+			assert.ok(loaded.recoveryNotices[0]!.includes(quarantineFile));
+
+			const restoredPrimary = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+			assert.equal(restoredPrimary.revision, 2);
+			assert.equal(restoredPrimary.value.defaultTrack, "IPhO");
+
+			const freshAfterRestart = createOlympiadStores(dataDir).loadAll();
+			assert.deepEqual(freshAfterRestart.recoveryNotices, []);
+			assert.equal(freshAfterRestart.settings.value.defaultTrack, "IPhO");
+		} finally {
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("quarantines deduplicated copy and fails closed on corrupt store without valid .bak (or corrupt .bak), blocking writes", () => {
 		const storeNames = ["syllabus.json", "settings.json", "tasks.json", "attempts.json"] as const;
 
 		for (const corruptFile of storeNames) {
 			const dataDir = makeTempDir();
 			try {
 				const stores = createOlympiadStores(dataDir);
-				stores.readAll();
+				stores.loadAll();
 
 				const targetPath = path.join(dataDir, corruptFile);
 				const corruptBytes = "{ not valid json !!!";
 				fs.writeFileSync(targetPath, corruptBytes, "utf8");
 
+				let firstQuarantine: string | undefined;
 				assert.throws(
-					() => stores.readAll(),
+					() => stores.loadAll(),
+					(error: unknown) => {
+						if (!(error instanceof StoreCorruptError)) return false;
+						firstQuarantine = error.quarantineFile;
+						return (
+							error.code === "CORRUPT_STORE" &&
+							error.fileName === corruptFile &&
+							error.hasBackup === false &&
+							Boolean(error.quarantineFile) &&
+							error.message.includes(corruptFile) &&
+							error.message.includes(error.quarantineFile!) &&
+							/unchanged/i.test(error.message)
+						);
+					},
+				);
+
+				// Repeated reads must deduplicate quarantine files instead of multiplying them.
+				assert.throws(
+					() => stores.loadAll(),
 					(error: unknown) =>
 						error instanceof StoreCorruptError &&
 						error.code === "CORRUPT_STORE" &&
-						error.fileName === corruptFile &&
-						error.hasBackup === false &&
-						error.message.includes(corruptFile) &&
-						/unchanged/i.test(error.message),
+						error.quarantineFile === firstQuarantine,
 				);
 
+				const quarantineFiles = fs
+					.readdirSync(dataDir)
+					.filter((name) => name.startsWith(`${corruptFile}.corrupt-`));
+				assert.equal(quarantineFiles.length, 1, `repeated reads must create only one quarantine file for ${corruptFile}`);
+				assert.equal(fs.readFileSync(path.join(dataDir, quarantineFiles[0]!), "utf8"), corruptBytes);
 				assert.equal(
 					fs.readFileSync(targetPath, "utf8"),
 					corruptBytes,
-					`corrupt ${corruptFile} must never be reset or overwritten on read`,
+					`corrupt ${corruptFile} must remain untouched on disk`,
 				);
 
 				if (corruptFile === "settings.json") {
-					fs.writeFileSync(`${targetPath}.bak`, JSON.stringify({ version: 1, revision: 1, value: defaultSettings() }));
+					// Corrupt .bak must also fail closed and block writes without restoring.
+					fs.writeFileSync(`${targetPath}.bak`, "{ also corrupt bak", "utf8");
 					assert.throws(
 						() => stores.settings.write(1, defaultSettings()),
 						(error: unknown) =>
 							error instanceof StoreCorruptError &&
 							error.code === "CORRUPT_STORE" &&
-							error.hasBackup === true,
-					);
-					assert.throws(
-						() => stores.settings.ensureSeeded(defaultSettings),
-						(error: unknown) => error instanceof StoreCorruptError && error.code === "CORRUPT_STORE",
+							error.hasBackup === true &&
+							error.quarantineFile === firstQuarantine,
 					);
 					assert.equal(
 						fs.readFileSync(targetPath, "utf8"),
 						corruptBytes,
-						"corrupt settings.json must remain untouched after blocked write/ensureSeeded",
+						"corrupt settings.json must remain untouched when .bak is also corrupt",
 					);
 				}
 			} finally {
@@ -234,26 +342,30 @@ describe("atomic versioned storage", () => {
 			fs.writeFileSync(path.join(failEarlyDir, "syllabus.json"), "{corrupt", "utf8");
 			const stores = createOlympiadStores(failEarlyDir);
 			assert.throws(
-				() => stores.readAll(),
+				() => stores.loadAll(),
 				(error: unknown) => error instanceof StoreCorruptError && error.fileName === "syllabus.json",
 			);
 			assert.equal(
 				fs.existsSync(path.join(failEarlyDir, "settings.json")),
 				false,
-				"readAll must fail closed before writing missing sibling stores when another store is corrupt",
+				"loadAll must fail closed before writing missing sibling stores when another store is corrupt",
 			);
 		} finally {
 			cleanupDir(failEarlyDir);
 		}
 	});
 
-	test("fails closed on unsupported schema versions without modifying files", () => {
+	test("never downgrades unsupported schema versions to .bak, never quarantines them, and leaves files unchanged", () => {
 		const dataDir = makeTempDir();
 		try {
 			const stores = createOlympiadStores(dataDir);
-			const initial = stores.readAll();
+			const initial = stores.loadAll();
+			// Create a valid sibling .bak for syllabus.json.
+			stores.syllabus.write(initial.syllabus.revision, initial.syllabus.value);
+			assert.equal(fs.existsSync(path.join(dataDir, "syllabus.json.bak")), true);
+
 			const targetPath = path.join(dataDir, "syllabus.json");
-			const futureEnvelope = JSON.stringify({ version: 2, revision: 1, value: initial.syllabus.value });
+			const futureEnvelope = JSON.stringify({ version: 99, revision: 1, value: initial.syllabus.value });
 			fs.writeFileSync(targetPath, futureEnvelope, "utf8");
 
 			assert.throws(
@@ -262,7 +374,9 @@ describe("atomic versioned storage", () => {
 					error instanceof StoreCorruptError &&
 					error.code === "UNSUPPORTED_VERSION" &&
 					error.fileName === "syllabus.json" &&
-					error.message.includes("2") &&
+					error.hasBackup === true &&
+					error.quarantineFile === undefined &&
+					error.message.includes("99") &&
 					error.message.includes("1") &&
 					/unchanged/i.test(error.message),
 			);
@@ -273,14 +387,19 @@ describe("atomic versioned storage", () => {
 			assert.equal(
 				fs.readFileSync(targetPath, "utf8"),
 				futureEnvelope,
-				"unsupported schema file must remain byte-for-byte unchanged",
+				"unsupported schema file must remain byte-for-byte unchanged even when valid .bak exists",
+			);
+			assert.equal(
+				fs.readdirSync(dataDir).some((name) => name.includes(".corrupt-")),
+				false,
+				"unsupported future schema version must never be quarantined",
 			);
 		} finally {
 			cleanupDir(dataDir);
 		}
 	});
 
-	test("seedMissingStoresSafely creates missing files idempotently and never overwrites existing valid or corrupt stores", () => {
+	test("seedMissingStoresSafely is idempotent, uses saved tier budgets, and fails closed without creating missing siblings when any store is corrupt", () => {
 		const dataDir = makeTempDir();
 		try {
 			const stores = createOlympiadStores(dataDir);
@@ -293,23 +412,44 @@ describe("atomic versioned storage", () => {
 
 			const updatedSettings = {
 				defaultTrack: "IOI" as const,
-				tierSoloMinutes: defaultSettings().tierSoloMinutes,
+				tierSoloMinutes: { T1: 15, T2: 30, T3: 75, T4: 135, T5: 210 },
 			};
 			stores.settings.write(1, updatedSettings);
 
+			// Delete syllabus.json while all remaining existing stores are valid -> seeded using saved T1: 15!
+			fs.unlinkSync(path.join(dataDir, "syllabus.json"));
+			stores.seedMissingStoresSafely();
+			assert.equal(stores.syllabus.read()?.value.IMO[0]?.children[0]?.soloMinutes, 15);
+
+			// Corrupt syllabus.json (no .bak) and delete tasks.json + attempts.json -> must fail closed and write NO missing siblings!
 			const corruptBytes = "corrupt-syllabus-payload";
 			fs.writeFileSync(path.join(dataDir, "syllabus.json"), corruptBytes, "utf8");
 			fs.unlinkSync(path.join(dataDir, "tasks.json"));
+			fs.unlinkSync(path.join(dataDir, "attempts.json"));
 
-			assert.doesNotThrow(() => stores.seedMissingStoresSafely());
+			assert.throws(
+				() => stores.seedMissingStoresSafely(),
+				(error: unknown) =>
+					error instanceof StoreCorruptError &&
+					error.code === "CORRUPT_STORE" &&
+					error.fileName === "syllabus.json",
+			);
 			assert.equal(stores.settings.read()?.revision, 2, "existing valid store must stay untouched");
-			assert.equal(stores.settings.read()?.value.defaultTrack, "IOI");
 			assert.equal(
 				fs.readFileSync(path.join(dataDir, "syllabus.json"), "utf8"),
 				corruptBytes,
 				"existing corrupt store must stay untouched",
 			);
-			assert.deepEqual(stores.tasks.read()?.value, [], "missing store must be recreated");
+			assert.equal(
+				fs.existsSync(path.join(dataDir, "tasks.json")),
+				false,
+				"missing tasks.json must NOT be created when an existing store is unrecoverably corrupt",
+			);
+			assert.equal(
+				fs.existsSync(path.join(dataDir, "attempts.json")),
+				false,
+				"missing attempts.json must NOT be created when an existing store is unrecoverably corrupt",
+			);
 		} finally {
 			cleanupDir(dataDir);
 		}

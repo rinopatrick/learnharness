@@ -895,11 +895,12 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 
 			const combPeakRow = getTreeRows(h.handles).find((row) => row.key === "IMO:imo-comb-peak");
 			assert.ok(combPeakRow);
-			assert.equal(combPeakRow.cells?.coverage, "No coverage");
+			assert.equal(combPeakRow.cells?.coverage, "No graph coverage");
 
 			const inspector = h.app.querySelector(".os-inspector");
 			assert.ok(inspector);
 			assert.ok(inspector.textContent?.includes("Knowledge graph coverage (read-only)"));
+			assert.ok(inspector.textContent?.includes("Match keywords:"));
 			assert.ok(inspector.textContent?.includes("Vieta's Formulas"));
 			assert.ok(inspector.textContent?.includes("AM-GM Inequality"));
 			assert.ok(
@@ -1137,7 +1138,7 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 				assert.ok(tierRow && tierRow.type === "number");
 				assert.equal(tierRow.min, TIER_DEFINITIONS[tier].minSoloMinutes);
 				assert.equal(tierRow.max, TIER_DEFINITIONS[tier].maxSoloMinutes);
-				assert.equal(tierRow.step, tier === "T1" || tier === "T2" || tier === "T3" ? 5 : 15);
+				assert.equal(tierRow.step, TIER_DEFINITIONS[tier].stepMinutes);
 			}
 
 			await trackRow.onChange("IPhO");
@@ -1178,6 +1179,163 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 			assert.ok(second.app.textContent?.includes("15 min"), "updated T1 solo budget must display on Tier ladder");
 		} finally {
 			await second.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("edits coverage keywords, syncs re-tiered budgets unless edited, and rejects badInput on Solo budget", async () => {
+		const dataDir = makeTempDir();
+		const h = await createEndToEndHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+
+			// Select IMO seed node imo-alg-poly (currently matched to Vieta's Formulas).
+			const polyRowEl = h.app.querySelector('[data-fixture-row="IMO:imo-alg-poly"]');
+			assert.ok(polyRowEl);
+			(polyRowEl.querySelector(".os-tree-title") as HTMLButtonElement).click();
+			await flush();
+
+			assert.ok(h.app.querySelector(".os-inspector")?.textContent?.includes("Match keywords: vieta formula"));
+			assert.equal(
+				getTreeRows(h.handles).find((row) => row.key === "IMO:imo-alg-poly")?.cells?.coverage,
+				"Partial (1 prop · 1 chain)",
+			);
+
+			// Rename seed node so title no longer matches Vieta, then clear its keywords in Annotate -> stale match stops!
+			clickButton(polyRowEl, "Topic actions");
+			await flush();
+			clickButton(h.document.querySelector("[role=menu]")!, "Rename");
+			await flush();
+			let dialog = h.document.querySelector("[role=dialog]")!;
+			setFieldValue(dialog.querySelector('input[name="title"]') as HTMLInputElement, "Custom Unmatched Topic");
+			clickButton(dialog, "Save");
+			await flush();
+			await flush();
+
+			// Still matches via seed keywords until keywords are cleared.
+			assert.equal(
+				getTreeRows(h.handles).find((row) => row.key === "IMO:imo-alg-poly")?.cells?.coverage,
+				"Partial (1 prop · 1 chain)",
+			);
+
+			clickButton(h.app.querySelector('[data-fixture-row="IMO:imo-alg-poly"]')!, "Topic actions");
+			await flush();
+			clickButton(h.document.querySelector("[role=menu]")!, "Annotate");
+			await flush();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			const keywordsInput = dialog.querySelector('input[name="keywords"]') as HTMLInputElement;
+			assert.ok(keywordsInput.value.includes("vieta formula"));
+
+			// Verify re-tiering syncs Solo budget automatically when untouched, and respects manual edits.
+			const tierSelect = dialog.querySelector('select[name="tier"]') as HTMLSelectElement;
+			const budgetInput = dialog.querySelector('input[name="soloMinutes"]') as HTMLInputElement;
+			assert.equal(budgetInput.value, "20");
+			setFieldValue(tierSelect, "T3");
+			assert.equal(budgetInput.value, "60", "re-tiering in Annotate must sync to the new Tier default when untouched");
+			setFieldValue(budgetInput, "75");
+			setFieldValue(tierSelect, "T4");
+			assert.equal(budgetInput.value, "75", "manual Solo budget edit must not be overwritten on subsequent re-tiering");
+
+			// Clear keywords and save -> stale Vieta match disappears immediately.
+			setFieldValue(keywordsInput, "");
+			clickButton(dialog, "Save");
+			await flush();
+			await flush();
+
+			assert.equal(
+				getTreeRows(h.handles).find((row) => row.key === "IMO:imo-alg-poly")?.cells?.coverage,
+				"No graph coverage",
+			);
+			assert.equal(h.app.querySelector(".os-inspector")?.textContent?.includes("Match keywords:"), false);
+
+			// Add a new keyword in Annotate -> matches Gauss's Law immediately!
+			clickButton(h.app.querySelector('[data-fixture-row="IMO:imo-alg-poly"]')!, "Topic actions");
+			await flush();
+			clickButton(h.document.querySelector("[role=menu]")!, "Annotate");
+			await flush();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			setFieldValue(dialog.querySelector('input[name="keywords"]') as HTMLInputElement, "gauss law");
+			clickButton(dialog, "Save");
+			await flush();
+			await flush();
+
+			assert.equal(
+				getTreeRows(h.handles).find((row) => row.key === "IMO:imo-alg-poly")?.cells?.coverage,
+				"Partial (1 prop · 0 chains)",
+			);
+			assert.ok(h.app.querySelector(".os-inspector")?.textContent?.includes("Gauss's Law"));
+			assert.ok(h.app.querySelector(".os-inspector")?.textContent?.includes("Match keywords: gauss law"));
+
+			// badInput on Solo budget in Add dialog must surface inline alert instead of falling back silently.
+			const callsBeforeBadAdd = h.calls.length;
+			clickButton(h.app, "Add root topic");
+			await flush();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			setFieldValue(dialog.querySelector('input[name="title"]') as HTMLInputElement, "Bad Input Test");
+			const addBudgetInput = dialog.querySelector('input[name="soloMinutes"]') as HTMLInputElement;
+			addBudgetInput.value = "";
+			Object.defineProperty(addBudgetInput, "validity", {
+				value: { badInput: true },
+				configurable: true,
+			});
+			clickButton(dialog, "Save");
+			await flush();
+			assert.match(dialog.querySelector("[role=alert]")?.textContent ?? "", /solo minutes/i);
+			assert.equal(h.calls.length, callsBeforeBadAdd, "badInput must reject before calling backend");
+			clickButton(dialog, "Cancel");
+			await flush();
+
+			// badInput on Solo budget in Annotate dialog must also surface inline alert.
+			const callsBeforeBadAnnotate = h.calls.length;
+			clickButton(h.app.querySelector('[data-fixture-row="IMO:imo-alg-poly"]')!, "Topic actions");
+			await flush();
+			clickButton(h.document.querySelector("[role=menu]")!, "Annotate");
+			await flush();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			const annotateBudgetInput = dialog.querySelector('input[name="soloMinutes"]') as HTMLInputElement;
+			annotateBudgetInput.value = "";
+			Object.defineProperty(annotateBudgetInput, "validity", {
+				value: { badInput: true },
+				configurable: true,
+			});
+			clickButton(dialog, "Save");
+			await flush();
+			assert.match(dialog.querySelector("[role=alert]")?.textContent ?? "", /solo minutes/i);
+			assert.equal(h.calls.length, callsBeforeBadAnnotate);
+			clickButton(dialog, "Cancel");
+			await flush();
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("surfaces a visible role=status notice banner when a corrupt store is restored from .bak", async () => {
+		const dataDir = makeTempDir();
+		const seed = await createEndToEndHarness({ dataDirectory: dataDir });
+		try {
+			await seed.mountSettings();
+			const trackRow = getSettingsRows(seed.handles).find((row) => row.key === "defaultTrack");
+			assert.ok(trackRow && trackRow.type === "dropdown");
+			await trackRow.onChange("IPhO");
+			await flush();
+		} finally {
+			await seed.disposeAll();
+		}
+
+		// Corrupt settings.json while settings.json.bak (rev 1, IMO) is valid.
+		fs.writeFileSync(path.join(dataDir, "settings.json"), "{ corrupt", "utf8");
+
+		const h = await createEndToEndHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+			assert.equal((h.app.querySelector(".os-workspace") as HTMLElement).hidden, false);
+			const statusBanner = h.app.querySelector("[role=status]") as HTMLElement | null;
+			assert.ok(statusBanner);
+			assert.equal(statusBanner.hidden, false);
+			assert.match(statusBanner.textContent ?? "", /settings\.json.*settings\.json\.bak.*corrupt-/);
+		} finally {
+			await h.disposeAll();
 			cleanupDir(dataDir);
 		}
 	});

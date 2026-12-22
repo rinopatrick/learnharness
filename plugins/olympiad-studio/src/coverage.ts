@@ -1,16 +1,16 @@
 import type { GraphChain, GraphNode, GraphSnapshot } from "learnharness-plugin-api";
 import { TRACK_IDS, type SyllabiByTrack, type SyllabusNode, type TrackId } from "./domain.ts";
 
-export type CoverageStatus = "none" | "partial" | "covered";
+export type GraphCoverageStatus = "none" | "partial" | "covered";
 
 export interface MatchedPropositionRef {
 	id: string;
 	name: string;
 }
 
-export interface NodeCoverage {
+export interface NodeGraphCoverage {
 	nodeId: string;
-	status: CoverageStatus;
+	status: GraphCoverageStatus;
 	directPropositionCount: number;
 	directChainCount: number;
 	subtreePropositionCount: number;
@@ -18,8 +18,8 @@ export interface NodeCoverage {
 	matchedPropositions: MatchedPropositionRef[];
 }
 
-export type TrackCoverageMap = Record<string, NodeCoverage>;
-export type CoverageByTrack = Record<TrackId, TrackCoverageMap>;
+export type TrackGraphCoverageMap = Record<string, NodeGraphCoverage>;
+export type GraphCoverageByTrack = Record<TrackId, TrackGraphCoverageMap>;
 
 const MAX_MATCHED_PROPOSITIONS = 6;
 
@@ -64,6 +64,7 @@ const GENERIC_TOKENS: ReadonlySet<string> = new Set([
 	"approach",
 	"argument",
 	"basic",
+	"bound",
 	"bridge",
 	"case",
 	"classical",
@@ -132,6 +133,12 @@ interface IndexedProposition {
 	readonly name: string;
 	readonly fields: readonly (readonly string[])[];
 	readonly tokenSet: ReadonlySet<string>;
+}
+
+interface IndexedGraph {
+	readonly propositions: readonly IndexedProposition[];
+	readonly propositionsById: ReadonlyMap<string, IndexedProposition>;
+	readonly chains: readonly GraphChain[];
 }
 
 function normalizeToken(raw: string): string {
@@ -240,7 +247,7 @@ function countMatchingChains(chains: readonly GraphChain[], propositionIds: Read
 	return matchedIds.size;
 }
 
-function deriveCoverageStatus(propositionCount: number, chainCount: number): CoverageStatus {
+function deriveGraphCoverageStatus(propositionCount: number, chainCount: number): GraphCoverageStatus {
 	if (propositionCount === 0) return "none";
 	if ((propositionCount >= 2 && chainCount >= 1) || propositionCount >= 3) return "covered";
 	return "partial";
@@ -276,18 +283,16 @@ function buildMatchedPropositions(
 	return [...direct, ...subtreeOnly].slice(0, MAX_MATCHED_PROPOSITIONS);
 }
 
-function computeNodeCoverage(
+function computeNodeGraphCoverage(
 	node: SyllabusNode,
-	indexedPropositions: readonly IndexedProposition[],
-	propositionsById: ReadonlyMap<string, IndexedProposition>,
-	chains: readonly GraphChain[],
-	output: TrackCoverageMap,
+	graph: IndexedGraph,
+	output: TrackGraphCoverageMap,
 ): Set<string> {
 	const keywordPhrases = node.keywords.map(tokenize).filter((phrase) => phrase.length > 0);
 	const titleTokens = extractSignificantTitleTokens(node.title);
 
 	const directIds = new Set<string>();
-	for (const proposition of indexedPropositions) {
+	for (const proposition of graph.propositions) {
 		if (matchesProposition(keywordPhrases, titleTokens, proposition)) {
 			directIds.add(proposition.id);
 		}
@@ -295,47 +300,52 @@ function computeNodeCoverage(
 
 	const subtreeIds = new Set<string>(directIds);
 	for (const child of node.children) {
-		const childSubtree = computeNodeCoverage(child, indexedPropositions, propositionsById, chains, output);
+		const childSubtree = computeNodeGraphCoverage(child, graph, output);
 		for (const id of childSubtree) {
 			subtreeIds.add(id);
 		}
 	}
 
-	const directChainCount = countMatchingChains(chains, directIds);
-	const subtreeChainCount = countMatchingChains(chains, subtreeIds);
+	const directChainCount = countMatchingChains(graph.chains, directIds);
+	const subtreeChainCount = countMatchingChains(graph.chains, subtreeIds);
 	const subtreePropositionCount = subtreeIds.size;
 
 	output[node.id] = {
 		nodeId: node.id,
-		status: deriveCoverageStatus(subtreePropositionCount, subtreeChainCount),
+		status: deriveGraphCoverageStatus(subtreePropositionCount, subtreeChainCount),
 		directPropositionCount: directIds.size,
 		directChainCount,
 		subtreePropositionCount,
 		subtreeChainCount,
-		matchedPropositions: buildMatchedPropositions(directIds, subtreeIds, propositionsById),
+		matchedPropositions: buildMatchedPropositions(directIds, subtreeIds, graph.propositionsById),
 	};
 
 	return subtreeIds;
 }
 
-export function computeCoverageByTrack(
+export function computeGraphCoverageByTrack(
 	syllabi: SyllabiByTrack,
 	graph: Pick<GraphSnapshot, "propositions" | "chains">,
-): CoverageByTrack {
-	const indexedPropositions = graph.propositions.map(indexProposition);
+): GraphCoverageByTrack {
+	const propositions = graph.propositions.map(indexProposition);
 	const propositionsById = new Map<string, IndexedProposition>();
-	for (const proposition of indexedPropositions) {
+	for (const proposition of propositions) {
 		propositionsById.set(proposition.id, proposition);
 	}
+	const indexedGraph: IndexedGraph = {
+		propositions,
+		propositionsById,
+		chains: graph.chains,
+	};
 
-	const result: Partial<CoverageByTrack> = {};
+	const result: Partial<GraphCoverageByTrack> = {};
 	for (const trackId of TRACK_IDS) {
-		const trackCoverage: TrackCoverageMap = {};
+		const trackCoverage: TrackGraphCoverageMap = {};
 		for (const rootNode of syllabi[trackId]) {
-			computeNodeCoverage(rootNode, indexedPropositions, propositionsById, graph.chains, trackCoverage);
+			computeNodeGraphCoverage(rootNode, indexedGraph, trackCoverage);
 		}
 		result[trackId] = trackCoverage;
 	}
 
-	return result as CoverageByTrack;
+	return result as GraphCoverageByTrack;
 }

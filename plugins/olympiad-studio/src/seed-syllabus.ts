@@ -79,7 +79,7 @@ const IMO_SEED: readonly SeedNodeSpec[] = [
 				title: "Invariants, Monovariants & Coloring",
 				tier: "T2",
 				notes: "Parity arguments, modular invariants, and tiling obstructions.",
-				keywords: ["invariant", "monovariant", "parity argument", "coloring argument"],
+				keywords: ["combinatorial invariant", "game invariant", "monovariant", "parity argument", "coloring argument"],
 			},
 			{
 				id: "imo-comb-graph",
@@ -302,7 +302,13 @@ const IPHO_SEED: readonly SeedNodeSpec[] = [
 				title: "Entropy, Carnot Cycles & Second Law Bounds",
 				tier: "T2",
 				notes: "Reversible vs irreversible entropy change and maximum work extraction.",
-				keywords: ["second law of thermodynamics", "carnot cycle", "entropy", "heat engine"],
+				keywords: [
+					"second law of thermodynamics",
+					"carnot cycle",
+					"thermodynamic entropy",
+					"entropy change",
+					"heat engine",
+				],
 			},
 			{
 				id: "ipho-thermo-kin",
@@ -690,7 +696,7 @@ const IAIO_SEED: readonly SeedNodeSpec[] = [
 		title: "Evaluation, Generalization & Empirical Workflow",
 		tier: "T2",
 		notes: "Validation discipline, shift robustness, reinforcement learning, and ablations.",
-		keywords: ["model evaluation", "generalization", "experimental design"],
+		keywords: ["model evaluation", "model generalization", "generalization error", "experimental design"],
 		children: [
 			{
 				id: "iaio-eval-met",

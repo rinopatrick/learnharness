@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const output = path.join(root, "dist");
+const output = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, "dist");
 
 try {
 	if (fs.lstatSync(output).isSymbolicLink()) {

@@ -238,6 +238,7 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 			assert.equal(state.ledgers.tasksCount, 0);
 			assert.equal(state.ledgers.attemptsCount, 0);
 			assert.deepEqual(state.revisions, { syllabus: 1, settings: 1 });
+			assert.deepEqual(state.recoveryNotices, []);
 			assert.equal(harness.graphReadCount, 1);
 
 			assert.equal(state.coverage.IMO["imo-alg"]?.status, "covered");
@@ -363,10 +364,68 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 		}
 	});
 
+	test("restores corrupt primary from valid .bak with non-silent recoveryNotices and never downgrades unsupported future versions", async () => {
+		const dataDir = makeTempDir();
+		try {
+			const seed = createBackendHarness(dataDir);
+			const initial = await seed.call<StudioState>("get-state");
+			await seed.call<StateMutationOutput>("save-settings", {
+				defaultTrack: "IPhO",
+				expectedRevision: initial.revisions.settings,
+			});
+			await seed.call<StateMutationOutput>("save-settings", {
+				defaultTrack: "IOI",
+				expectedRevision: 2,
+			});
+			await seed.deactivate();
+
+			// Corrupt settings.json when valid .bak (rev 2, IPhO) exists.
+			const settingsPath = path.join(dataDir, "settings.json");
+			const corruptBytes = "{ corrupt settings";
+			fs.writeFileSync(settingsPath, corruptBytes, "utf8");
+
+			const recovered = createBackendHarness(dataDir);
+			try {
+				const state = await recovered.call<StudioState>("get-state");
+				assert.equal(state.settings.defaultTrack, "IPhO");
+				assert.equal(state.revisions.settings, 2);
+				assert.equal(state.recoveryNotices.length, 1);
+				assert.match(state.recoveryNotices[0]!, /settings\.json.*settings\.json\.bak.*corrupt-/);
+			} finally {
+				await recovered.deactivate();
+			}
+
+			// Now write an unsupported future schema version while a valid .bak exists -> must NOT downgrade or quarantine!
+			const futurePayload = JSON.stringify({ version: 99, revision: 5, value: {} });
+			fs.writeFileSync(settingsPath, futurePayload, "utf8");
+			const beforeCorruptCount = fs
+				.readdirSync(dataDir)
+				.filter((name) => name.startsWith("settings.json.corrupt-")).length;
+
+			const futureHarness = createBackendHarness(dataDir);
+			try {
+				await assert.rejects(() => futureHarness.call("get-state"), /settings\.json.*version 99/i);
+				assert.equal(fs.readFileSync(settingsPath, "utf8"), futurePayload);
+				assert.equal(
+					fs.readdirSync(dataDir).filter((name) => name.startsWith("settings.json.corrupt-")).length,
+					beforeCorruptCount,
+				);
+			} finally {
+				await futureHarness.deactivate();
+			}
+		} finally {
+			cleanupDir(dataDir);
+		}
+	});
+
 	test("surfaces corrupt or unsupported stores cleanly without crashing activation or altering files on disk", async () => {
 		for (const scenario of [
-			{ name: "corrupt JSON", payload: "{ broken json" },
-			{ name: "unsupported schema version", payload: JSON.stringify({ version: 99, revision: 1, value: {} }) },
+			{ name: "corrupt JSON", payload: "{ broken json", expectsQuarantine: true },
+			{
+				name: "unsupported schema version",
+				payload: JSON.stringify({ version: 99, revision: 1, value: {} }),
+				expectsQuarantine: false,
+			},
 		]) {
 			const dataDir = makeTempDir();
 			try {
@@ -433,6 +492,14 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 						fs.readFileSync(syllabusPath, "utf8"),
 						scenario.payload,
 						`${scenario.name} file must remain byte-for-byte intact`,
+					);
+					const quarantineFiles = fs
+						.readdirSync(dataDir)
+						.filter((name) => name.startsWith("syllabus.json.corrupt-"));
+					assert.equal(
+						quarantineFiles.length,
+						scenario.expectsQuarantine ? 1 : 0,
+						`${scenario.name} quarantine file count mismatch`,
 					);
 				} finally {
 					await harness.deactivate();

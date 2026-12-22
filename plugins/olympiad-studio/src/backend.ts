@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { computeCoverageByTrack } from "./coverage.ts";
+import { computeGraphCoverageByTrack } from "./coverage.ts";
 import {
-	MAX_NODE_SOLO_MINUTES,
-	MIN_NODE_SOLO_MINUTES,
 	TIER_DEFINITIONS,
 	TIER_IDS,
 	TRACK_IDS,
 	TRACK_PROFILES,
 	addSyllabusNode,
 	annotateSyllabusNode,
+	formatNodeSoloMinutesError,
+	formatTierSoloBudgetError,
+	isPlainObject,
 	isTierId,
 	isTrackId,
 	isValidNodeSoloMinutes,
@@ -18,6 +19,7 @@ import {
 	renameSyllabusNode,
 	reorderSyllabusNode,
 	type OlympiadSettings,
+	type SyllabiByTrack,
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
@@ -27,11 +29,7 @@ import type {
 	StudioChangedNotification,
 	StudioState,
 } from "./protocol.ts";
-import { createOlympiadStores } from "./storage.ts";
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
+import { createOlympiadStores, type LoadedOlympiadStores } from "./storage.ts";
 
 function requireInputObject(
 	input: unknown,
@@ -115,9 +113,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 	function buildState(): StudioState {
 		assertActive();
-		const { settings, syllabus, tasks, attempts } = stores.readAll();
+		const { settings, syllabus, tasks, attempts, recoveryNotices } = stores.loadAll();
 		const graph = ctx.learning.graph();
-		const coverage = computeCoverageByTrack(syllabus.value, graph);
+		const coverage = computeGraphCoverageByTrack(syllabus.value, graph);
 		return {
 			tracks: TRACK_IDS.map((id) => TRACK_PROFILES[id]),
 			tiers: TIER_IDS.map((id) => TIER_DEFINITIONS[id]),
@@ -132,7 +130,20 @@ export function activate(ctx: PluginBackendContext): () => void {
 				syllabus: syllabus.revision,
 				settings: settings.revision,
 			},
+			recoveryNotices,
 		};
+	}
+
+	function persistSyllabusMutation(
+		trackId: TrackId,
+		expectedRevision: number,
+		transform: (current: LoadedOlympiadStores) => SyllabiByTrack,
+	): StudioState {
+		const current = stores.loadAll();
+		const next = transform(current);
+		stores.syllabus.write(expectedRevision, next);
+		emitChanged({ kind: "syllabus", trackId });
+		return buildState();
 	}
 
 	const unregisters: Array<() => void> = [];
@@ -171,34 +182,34 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (typeof record.title !== "string") {
 				throw new Error('Invalid input for "add-node": title must be a string.');
 			}
+			const title = record.title;
 			const tier = requireTierId(record.tier, "add-node");
-			if (record.soloMinutes !== undefined && !isValidNodeSoloMinutes(record.soloMinutes)) {
-				throw new Error(
-					`Invalid input for "add-node": soloMinutes must be an integer between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES}.`,
-				);
+			const soloMinutesInput = record.soloMinutes;
+			if (soloMinutesInput !== undefined && !isValidNodeSoloMinutes(soloMinutesInput)) {
+				throw new Error(`Invalid input for "add-node": ${formatNodeSoloMinutesError()}`);
 			}
-			if (record.notes !== undefined && typeof record.notes !== "string") {
+			const notes = record.notes;
+			if (notes !== undefined && typeof notes !== "string") {
 				throw new Error('Invalid input for "add-node": notes must be a string.');
 			}
 			const keywords = parseOptionalKeywords(record.keywords, "add-node");
 			const expectedRevision = requireExpectedRevision(record, "add-node");
 
-			const current = stores.readAll();
-			const soloMinutes = record.soloMinutes ?? current.settings.value.tierSoloMinutes[tier];
 			const nodeId = `node_${randomUUID()}`;
-			const next = addSyllabusNode(current.syllabus.value, {
-				trackId,
-				parentId,
-				id: nodeId,
-				title: record.title,
-				tier,
-				soloMinutes,
-				...(record.notes !== undefined ? { notes: record.notes } : {}),
-				...(keywords !== undefined ? { keywords } : {}),
+			const state = persistSyllabusMutation(trackId, expectedRevision, (current) => {
+				const soloMinutes = soloMinutesInput ?? current.settings.value.tierSoloMinutes[tier];
+				return addSyllabusNode(current.syllabus.value, {
+					trackId,
+					parentId,
+					id: nodeId,
+					title,
+					tier,
+					soloMinutes,
+					...(notes !== undefined ? { notes } : {}),
+					...(keywords !== undefined ? { keywords } : {}),
+				});
 			});
-			stores.syllabus.write(expectedRevision, next);
-			emitChanged({ kind: "syllabus", trackId });
-			return { state: buildState(), nodeId };
+			return { state, nodeId };
 		}),
 	);
 
@@ -215,17 +226,17 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (typeof record.title !== "string") {
 				throw new Error('Invalid input for "rename-node": title must be a string.');
 			}
+			const title = record.title;
 			const expectedRevision = requireExpectedRevision(record, "rename-node");
 
-			const current = stores.readAll();
-			const next = renameSyllabusNode(current.syllabus.value, {
-				trackId,
-				nodeId,
-				title: record.title,
-			});
-			stores.syllabus.write(expectedRevision, next);
-			emitChanged({ kind: "syllabus", trackId });
-			return { state: buildState() };
+			const state = persistSyllabusMutation(trackId, expectedRevision, (current) =>
+				renameSyllabusNode(current.syllabus.value, {
+					trackId,
+					nodeId,
+					title,
+				}),
+			);
+			return { state };
 		}),
 	);
 
@@ -245,15 +256,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 			}
 			const expectedRevision = requireExpectedRevision(record, "reorder-node");
 
-			const current = stores.readAll();
-			const next = reorderSyllabusNode(current.syllabus.value, {
-				trackId,
-				nodeId,
-				direction,
-			});
-			stores.syllabus.write(expectedRevision, next);
-			emitChanged({ kind: "syllabus", trackId });
-			return { state: buildState() };
+			const state = persistSyllabusMutation(trackId, expectedRevision, (current) =>
+				reorderSyllabusNode(current.syllabus.value, {
+					trackId,
+					nodeId,
+					direction,
+				}),
+			);
+			return { state };
 		}),
 	);
 
@@ -270,27 +280,26 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (typeof record.notes !== "string") {
 				throw new Error('Invalid input for "annotate-node": notes must be a string.');
 			}
+			const notes = record.notes;
 			const tier = record.tier !== undefined ? requireTierId(record.tier, "annotate-node") : undefined;
-			if (record.soloMinutes !== undefined && !isValidNodeSoloMinutes(record.soloMinutes)) {
-				throw new Error(
-					`Invalid input for "annotate-node": soloMinutes must be an integer between ${MIN_NODE_SOLO_MINUTES} and ${MAX_NODE_SOLO_MINUTES}.`,
-				);
+			const soloMinutes = record.soloMinutes;
+			if (soloMinutes !== undefined && !isValidNodeSoloMinutes(soloMinutes)) {
+				throw new Error(`Invalid input for "annotate-node": ${formatNodeSoloMinutesError()}`);
 			}
 			const keywords = parseOptionalKeywords(record.keywords, "annotate-node");
 			const expectedRevision = requireExpectedRevision(record, "annotate-node");
 
-			const current = stores.readAll();
-			const next = annotateSyllabusNode(current.syllabus.value, {
-				trackId,
-				nodeId,
-				notes: record.notes,
-				...(tier !== undefined ? { tier } : {}),
-				...(record.soloMinutes !== undefined ? { soloMinutes: record.soloMinutes } : {}),
-				...(keywords !== undefined ? { keywords } : {}),
-			});
-			stores.syllabus.write(expectedRevision, next);
-			emitChanged({ kind: "syllabus", trackId });
-			return { state: buildState() };
+			const state = persistSyllabusMutation(trackId, expectedRevision, (current) =>
+				annotateSyllabusNode(current.syllabus.value, {
+					trackId,
+					nodeId,
+					notes,
+					...(tier !== undefined ? { tier } : {}),
+					...(soloMinutes !== undefined ? { soloMinutes } : {}),
+					...(keywords !== undefined ? { keywords } : {}),
+				}),
+			);
+			return { state };
 		}),
 	);
 
@@ -327,11 +336,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 						);
 					}
 					if (rawValue === undefined) continue;
-					const def = TIER_DEFINITIONS[key];
 					if (!isValidSoloMinutesForTier(key, rawValue)) {
-						throw new Error(
-							`${key} (${def.name}) solo budget must be a whole number between ${def.minSoloMinutes} and ${def.maxSoloMinutes} minutes.`,
-						);
+						throw new Error(formatTierSoloBudgetError(key));
 					}
 					budgetPatch[key] = rawValue;
 					hasBudgetUpdate = true;
@@ -342,7 +348,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				throw new Error('Invalid input for "save-settings": provide defaultTrack or tierSoloMinutes.');
 			}
 
-			const current = stores.readAll();
+			const current = stores.loadAll();
 			const nextSettings: OlympiadSettings = {
 				defaultTrack: defaultTrack ?? current.settings.value.defaultTrack,
 				tierSoloMinutes: {

@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
 	defaultSettings,
+	isPlainObject,
 	isValidReservedAttemptList,
 	isValidReservedTaskList,
 	isValidSettings,
@@ -22,19 +23,21 @@ export class StoreCorruptError extends Error {
 	readonly fileName: string;
 	readonly code: StoreCorruptCode;
 	readonly hasBackup: boolean;
+	readonly quarantineFile?: string;
 
 	constructor(
 		fileName: string,
 		code: StoreCorruptCode,
 		hasBackup: boolean,
 		message: string,
-		options?: ErrorOptions,
+		options?: ErrorOptions & { quarantineFile?: string },
 	) {
 		super(message, options);
 		this.name = "StoreCorruptError";
 		this.fileName = fileName;
 		this.code = code;
 		this.hasBackup = hasBackup;
+		this.quarantineFile = options?.quarantineFile;
 	}
 }
 
@@ -65,7 +68,14 @@ export interface VersionedStore<T> {
 	readonly filePath: string;
 	read(): VersionedEnvelope<T> | undefined;
 	write(expectedRevision: number, value: T): VersionedEnvelope<T>;
-	ensureSeeded(seedValue: () => T): VersionedEnvelope<T>;
+}
+
+export interface LoadedOlympiadStores {
+	settings: VersionedEnvelope<OlympiadSettings>;
+	syllabus: VersionedEnvelope<SyllabiByTrack>;
+	tasks: VersionedEnvelope<ReservedTaskRecord[]>;
+	attempts: VersionedEnvelope<ReservedAttemptRecord[]>;
+	recoveryNotices: string[];
 }
 
 export interface OlympiadStores {
@@ -74,21 +84,21 @@ export interface OlympiadStores {
 	readonly tasks: VersionedStore<ReservedTaskRecord[]>;
 	readonly attempts: VersionedStore<ReservedAttemptRecord[]>;
 	seedMissingStoresSafely(): void;
-	readAll(): {
-		settings: VersionedEnvelope<OlympiadSettings>;
-		syllabus: VersionedEnvelope<SyllabiByTrack>;
-		tasks: VersionedEnvelope<ReservedTaskRecord[]>;
-		attempts: VersionedEnvelope<ReservedAttemptRecord[]>;
-	};
+	loadAll(): LoadedOlympiadStores;
+}
+
+export interface VersionedStoreOptions {
+	onRecovery?: (notice: string) => void;
 }
 
 const VALID_STORE_NAME = /^[a-z0-9_-]+$/;
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
+type ParseEnvelopeResult<T> =
+	| { ok: true; envelope: VersionedEnvelope<T> }
+	| { ok: false; kind: "unsupported_version"; version: number }
+	| { ok: false; kind: "corrupt"; reason: string; cause?: unknown };
 
 function assertSafeDirectory(dir: string, fileName: string): void {
 	const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -146,6 +156,143 @@ function atomicWriteText(targetPath: string, tempPrefix: string, content: string
 	}
 }
 
+function quarantineCorruptBytes(filePath: string, raw: Buffer): string | undefined {
+	const dir = path.dirname(filePath);
+	const baseName = path.basename(filePath);
+	const hash = createHash("sha256").update(raw).digest("hex").slice(0, 8);
+	const prefix = `${baseName}.corrupt-`;
+	const suffix = `-${hash}`;
+
+	try {
+		const existing = fs
+			.readdirSync(dir)
+			.filter((entry) => entry.startsWith(prefix) && entry.endsWith(suffix))
+			.sort();
+		for (const entry of existing) {
+			const candidatePath = path.join(dir, entry);
+			const stat = fs.lstatSync(candidatePath, { throwIfNoEntry: false });
+			if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+				return entry;
+			}
+		}
+	} catch {
+		return undefined;
+	}
+
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const quarantineName = `${prefix}${stamp}${suffix}`;
+	const quarantinePath = path.join(dir, quarantineName);
+
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(quarantinePath, "wx", 0o600);
+		fs.writeFileSync(fd, raw);
+		fs.fsyncSync(fd);
+		fs.closeSync(fd);
+		fd = undefined;
+		return quarantineName;
+	} catch (error) {
+		const opened = fd !== undefined;
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Ignore secondary close error.
+			}
+		}
+		if (opened) {
+			try {
+				fs.unlinkSync(quarantinePath);
+			} catch {
+				// Ignore secondary cleanup error.
+			}
+		}
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+			const stat = fs.lstatSync(quarantinePath, { throwIfNoEntry: false });
+			if (stat && !stat.isSymbolicLink() && stat.isFile()) {
+				return quarantineName;
+			}
+		}
+		return undefined;
+	}
+}
+
+function parseEnvelopeBytes<T>(
+	raw: Buffer,
+	valid: (value: unknown) => value is T,
+): ParseEnvelopeResult<T> {
+	let text: string;
+	try {
+		text = UTF8_DECODER.decode(raw);
+	} catch (error) {
+		return {
+			ok: false,
+			kind: "corrupt",
+			reason: "could not be read as valid UTF-8",
+			cause: error,
+		};
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		return {
+			ok: false,
+			kind: "corrupt",
+			reason: "contains corrupt JSON",
+			cause: error,
+		};
+	}
+
+	if (!isPlainObject(parsed)) {
+		return {
+			ok: false,
+			kind: "corrupt",
+			reason: "does not contain a valid store envelope",
+		};
+	}
+
+	if (parsed.version !== STORE_VERSION) {
+		if (typeof parsed.version === "number" && Number.isFinite(parsed.version)) {
+			return {
+				ok: false,
+				kind: "unsupported_version",
+				version: parsed.version,
+			};
+		}
+		return {
+			ok: false,
+			kind: "corrupt",
+			reason: "is missing a valid schema version",
+		};
+	}
+
+	const { revision, value } = parsed;
+	if (
+		typeof revision !== "number" ||
+		!Number.isSafeInteger(revision) ||
+		revision < 1 ||
+		!Object.hasOwn(parsed, "value") ||
+		!valid(value)
+	) {
+		return {
+			ok: false,
+			kind: "corrupt",
+			reason: "failed schema validation",
+		};
+	}
+
+	return {
+		ok: true,
+		envelope: {
+			version: STORE_VERSION,
+			revision,
+			value,
+		},
+	};
+}
+
 function backupNotice(fileName: string, hasBackup: boolean): string {
 	return hasBackup
 		? `A backup (${fileName}.bak) is present in the plugin data directory.`
@@ -156,6 +303,7 @@ export function createVersionedStore<T>(
 	directory: string,
 	name: string,
 	valid: (value: unknown) => value is T,
+	options?: VersionedStoreOptions,
 ): VersionedStore<T> {
 	if (typeof directory !== "string" || directory.trim().length === 0) {
 		throw new StoreCorruptError(
@@ -183,6 +331,22 @@ export function createVersionedStore<T>(
 		throw new StoreCorruptError(fileName, "UNSAFE_PATH", false, `Store path escapes plugin data directory.`);
 	}
 
+	function tryReadValidBackup(): { envelope: VersionedEnvelope<T>; text: string } | undefined {
+		if (!hasRegularBackup(backupPath)) return undefined;
+		let backupBytes: Buffer;
+		try {
+			backupBytes = fs.readFileSync(backupPath);
+		} catch {
+			return undefined;
+		}
+		const parsed = parseEnvelopeBytes(backupBytes, valid);
+		if (!parsed.ok) return undefined;
+		return {
+			envelope: parsed.envelope,
+			text: `${JSON.stringify(parsed.envelope, null, 2)}\n`,
+		};
+	}
+
 	function read(): VersionedEnvelope<T> | undefined {
 		assertSafeDirectory(dir, fileName);
 		const backupExists = hasRegularBackup(backupPath);
@@ -190,80 +354,61 @@ export function createVersionedStore<T>(
 			return undefined;
 		}
 
-		let text: string;
+		let rawBytes: Buffer;
 		try {
-			const bytes = fs.readFileSync(filePath);
-			text = UTF8_DECODER.decode(bytes);
+			rawBytes = fs.readFileSync(filePath);
 		} catch (error) {
 			throw new StoreCorruptError(
 				fileName,
 				"CORRUPT_STORE",
 				backupExists,
-				`Stored file ${fileName} could not be read as valid UTF-8. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
+				`Stored file ${fileName} could not be read. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
 				{ cause: error },
 			);
 		}
 
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text);
-		} catch (error) {
+		const parsed = parseEnvelopeBytes(rawBytes, valid);
+		if (parsed.ok) {
+			return parsed.envelope;
+		}
+
+		if (parsed.kind === "unsupported_version") {
 			throw new StoreCorruptError(
 				fileName,
-				"CORRUPT_STORE",
+				"UNSUPPORTED_VERSION",
 				backupExists,
-				`Stored file ${fileName} contains corrupt JSON. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
-				{ cause: error },
+				`Stored file ${fileName} uses unsupported schema version ${parsed.version} (expected ${STORE_VERSION}). ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
 			);
 		}
 
-		if (!isPlainObject(parsed)) {
-			throw new StoreCorruptError(
-				fileName,
-				"CORRUPT_STORE",
-				backupExists,
-				`Stored file ${fileName} does not contain a valid store envelope. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
-			);
+		const validBackup = tryReadValidBackup();
+		if (validBackup) {
+			const quarantineName = quarantineCorruptBytes(filePath, rawBytes);
+			atomicWriteText(filePath, filePath, validBackup.text);
+			const notice = quarantineName
+				? `Restored ${fileName} from ${fileName}.bak after detecting corrupt data; corrupt bytes were quarantined to ${quarantineName}.`
+				: `Restored ${fileName} from ${fileName}.bak after detecting corrupt data.`;
+			options?.onRecovery?.(notice);
+			return validBackup.envelope;
 		}
 
-		if (parsed.version !== STORE_VERSION) {
-			if (typeof parsed.version === "number" && Number.isFinite(parsed.version)) {
-				throw new StoreCorruptError(
-					fileName,
-					"UNSUPPORTED_VERSION",
-					backupExists,
-					`Stored file ${fileName} uses unsupported schema version ${parsed.version} (expected ${STORE_VERSION}). ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
-				);
-			}
-			throw new StoreCorruptError(
-				fileName,
-				"CORRUPT_STORE",
-				backupExists,
-				`Stored file ${fileName} is missing a valid schema version. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
-			);
-		}
-
-		const { revision, value } = parsed;
-		if (
-			typeof revision !== "number" ||
-			!Number.isSafeInteger(revision) ||
-			revision < 1 ||
-			!Object.hasOwn(parsed, "value") ||
-			!valid(value)
-		) {
-			throw new StoreCorruptError(
-				fileName,
-				"CORRUPT_STORE",
-				backupExists,
-				`Stored file ${fileName} failed schema validation. ${backupNotice(fileName, backupExists)} Saved files were left unchanged.`,
-			);
-		}
-
-		return {
-			version: STORE_VERSION,
-			revision,
-			value,
-		};
+		const quarantineName = quarantineCorruptBytes(filePath, rawBytes);
+		const quarantineDetail = quarantineName
+			? ` Corrupt bytes were quarantined to ${quarantineName}.`
+			: "";
+		const backupDetail = backupExists
+			? `Backup (${fileName}.bak) is also unreadable or invalid.`
+			: `No valid backup (${fileName}.bak) was found.`;
+		throw new StoreCorruptError(
+			fileName,
+			"CORRUPT_STORE",
+			backupExists,
+			`Stored file ${fileName} ${parsed.reason}. ${backupDetail}${quarantineDetail} Saved files were left unchanged.`,
+			{
+				cause: parsed.cause,
+				...(quarantineName ? { quarantineFile: quarantineName } : {}),
+			},
+		);
 	}
 
 	function write(expectedRevision: number, value: T): VersionedEnvelope<T> {
@@ -297,18 +442,11 @@ export function createVersionedStore<T>(
 		return next;
 	}
 
-	function ensureSeeded(seedValue: () => T): VersionedEnvelope<T> {
-		const current = read();
-		if (current !== undefined) return current;
-		return write(0, seedValue());
-	}
-
 	return {
 		fileName,
 		filePath,
 		read,
 		write,
-		ensureSeeded,
 	};
 }
 
@@ -322,41 +460,27 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		);
 	}
 	const dir = path.resolve(dataDirectory);
-	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidSettings);
-	const syllabus = createVersionedStore<SyllabiByTrack>(dir, "syllabus", isValidSyllabiByTrack);
-	const tasks = createVersionedStore<ReservedTaskRecord[]>(dir, "tasks", isValidReservedTaskList);
-	const attempts = createVersionedStore<ReservedAttemptRecord[]>(dir, "attempts", isValidReservedAttemptList);
+	const sessionRecoveryNotices: string[] = [];
+	const recordRecovery = (notice: string): void => {
+		if (!sessionRecoveryNotices.includes(notice)) {
+			sessionRecoveryNotices.push(notice);
+		}
+	};
 
-	function seedMissingStoresSafely(): void {
+	const storeOptions: VersionedStoreOptions = { onRecovery: recordRecovery };
+	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidSettings, storeOptions);
+	const syllabus = createVersionedStore<SyllabiByTrack>(dir, "syllabus", isValidSyllabiByTrack, storeOptions);
+	const tasks = createVersionedStore<ReservedTaskRecord[]>(dir, "tasks", isValidReservedTaskList, storeOptions);
+	const attempts = createVersionedStore<ReservedAttemptRecord[]>(
+		dir,
+		"attempts",
+		isValidReservedAttemptList,
+		storeOptions,
+	);
+
+	function loadAll(): LoadedOlympiadStores {
 		assertSafeDirectory(dir, settings.fileName);
 
-		if (!fs.lstatSync(settings.filePath, { throwIfNoEntry: false })) {
-			settings.write(0, defaultSettings());
-		}
-
-		if (!fs.lstatSync(syllabus.filePath, { throwIfNoEntry: false })) {
-			let tierSoloMinutes = defaultSettings().tierSoloMinutes;
-			try {
-				const savedSettings = settings.read();
-				if (savedSettings) {
-					tierSoloMinutes = savedSettings.value.tierSoloMinutes;
-				}
-			} catch {
-				// Keep corrupt settings untouched; seed missing syllabus with default tier budgets.
-			}
-			syllabus.write(0, createSeedSyllabi(tierSoloMinutes));
-		}
-
-		if (!fs.lstatSync(tasks.filePath, { throwIfNoEntry: false })) {
-			tasks.write(0, []);
-		}
-
-		if (!fs.lstatSync(attempts.filePath, { throwIfNoEntry: false })) {
-			attempts.write(0, []);
-		}
-	}
-
-	function readAll() {
 		const existingSettings = settings.read();
 		const existingSyllabus = syllabus.read();
 		const existingTasks = tasks.read();
@@ -373,7 +497,12 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			syllabus: resolvedSyllabus,
 			tasks: resolvedTasks,
 			attempts: resolvedAttempts,
+			recoveryNotices: [...sessionRecoveryNotices],
 		};
+	}
+
+	function seedMissingStoresSafely(): void {
+		loadAll();
 	}
 
 	return {
@@ -382,6 +511,6 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		tasks,
 		attempts,
 		seedMissingStoresSafely,
-		readAll,
+		loadAll,
 	};
 }
