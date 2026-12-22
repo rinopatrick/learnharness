@@ -4,6 +4,24 @@ import type {
 	PluginTaskOutcome,
 	PluginTaskSnapshot,
 } from "learnharness-plugin-api";
+import {
+	ATTEMPT_ATTACHMENT_KINDS,
+	OBSERVATION_KINDS,
+	addAttemptAttachment,
+	addAttemptObservation,
+	completeAttemptRecord,
+	computeTimerSnapshot,
+	createAttemptRecord,
+	isAttemptAttachmentKind,
+	isObservationKind,
+	pauseAttemptRecord,
+	removeAttemptAttachment,
+	removeAttemptObservation,
+	resumeAttemptRecord,
+	saveAttemptDraft,
+	type AttemptRecord,
+	type SubpartAnswerPatch,
+} from "./attempts.ts";
 import { computeGraphCoverageByTrack } from "./coverage.ts";
 import {
 	OLYMPIAD_MODEL_ROLES,
@@ -34,6 +52,7 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
+import { ALLOWED_DIAGRAM_MIME_TYPES, isDiagramMimeType } from "./media.ts";
 import {
 	requireResolvedModelForRole,
 	resolveAllModelRoles,
@@ -52,11 +71,15 @@ import {
 	type StoredParserDraftRecord,
 } from "./parser-worker.ts";
 import type {
+	AddAttemptAttachmentOutput,
+	AddAttemptObservationOutput,
 	AddNodeOutput,
+	AttemptMutationOutput,
 	CommitParserDraftOutput,
 	CompleteAttemptOutput,
 	ConfirmTaskSpoilerUnlockOutput,
 	CreateTaskOutput,
+	GetAttemptOutput,
 	GetParserDraftOutput,
 	GetTaskOutput,
 	ListTasksOutput,
@@ -85,9 +108,6 @@ import {
 	TASK_PROVENANCES,
 	TASK_SOURCE_KINDS,
 	TASK_STATUSES,
-	completeAttemptRecord,
-	computeTimerSnapshot,
-	createAttemptRecord,
 	createTaskRecord,
 	filterPublicTasks,
 	getRevealedSpoiler,
@@ -102,6 +122,7 @@ import {
 	toPublicTaskView,
 	unlockTaskSpoiler,
 	updateTaskRecord,
+	type StoredTaskRecord,
 	type TaskDiagramAttachment,
 	type TaskFilterCriteria,
 	type TaskOriginFormat,
@@ -110,6 +131,14 @@ import {
 	type TaskSubpart,
 	type TaskWorkspaceLinks,
 } from "./tasks.ts";
+
+export interface BackendClock {
+	nowMs(): number;
+}
+
+export interface ActivateBackendOptions {
+	readonly clock?: BackendClock;
+}
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const SPOILER_UNLOCK_TOKEN_TTL_MS = 5 * 60 * 1000;
@@ -377,7 +406,13 @@ function applyWorkerOutcomeToDraft(
 	return next;
 }
 
-export function activate(ctx: PluginBackendContext): () => void {
+export function activate(
+	ctx: PluginBackendContext,
+	options?: ActivateBackendOptions,
+): () => void {
+	const nowMs = (): number => options?.clock?.nowMs() ?? Date.now();
+	const nowIso = (): string => new Date(nowMs()).toISOString();
+
 	const stores = createOlympiadStores(ctx.dataDirectory);
 	try {
 		stores.seedMissingStoresSafely();
@@ -406,9 +441,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}
 	}
 
-	function pruneExpiredUnlockTokens(nowMs: number): void {
+	function pruneExpiredUnlockTokens(currentNowMs: number): void {
 		for (const [token, entry] of unlockTokens) {
-			if (entry.expiresAtMs <= nowMs) {
+			if (entry.expiresAtMs <= currentNowMs) {
 				unlockTokens.delete(token);
 			}
 		}
@@ -422,7 +457,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}
 	}
 
-	function buildState(): StudioState {
+	function buildState(serverNowIso = nowIso()): StudioState {
 		assertActive();
 		const { settings, syllabus, tasks, attempts, drafts, recoveryNotices } = stores.loadAll();
 		const graph = ctx.learning.graph();
@@ -450,8 +485,82 @@ export function activate(ctx: PluginBackendContext): () => void {
 				drafts: drafts.revision,
 			},
 			recoveryNotices,
-			serverNow: new Date().toISOString(),
+			serverNow: serverNowIso,
 		};
+	}
+
+	function mutateAttempt(
+		attemptId: string,
+		expectedRevision: number,
+		transform: (params: {
+			current: LoadedOlympiadStores;
+			attempt: AttemptRecord;
+			task: StoredTaskRecord;
+			nowMs: number;
+			nowIso: string;
+		}) => AttemptRecord,
+	): AttemptMutationOutput;
+	function mutateAttempt<TExtra extends object>(
+		attemptId: string,
+		expectedRevision: number,
+		transform: (params: {
+			current: LoadedOlympiadStores;
+			attempt: AttemptRecord;
+			task: StoredTaskRecord;
+			nowMs: number;
+			nowIso: string;
+		}) => { updated: AttemptRecord; extra: TExtra },
+	): AttemptMutationOutput & TExtra;
+	function mutateAttempt<TExtra extends object>(
+		attemptId: string,
+		expectedRevision: number,
+		transform: (params: {
+			current: LoadedOlympiadStores;
+			attempt: AttemptRecord;
+			task: StoredTaskRecord;
+			nowMs: number;
+			nowIso: string;
+		}) => AttemptRecord | { updated: AttemptRecord; extra: TExtra },
+	): AttemptMutationOutput | (AttemptMutationOutput & TExtra) {
+		const current = stores.loadAll();
+		const existingAttempt = current.attempts.value.find((entry) => entry.id === attemptId);
+		if (!existingAttempt) {
+			throw new Error(`Attempt "${attemptId}" not found.`);
+		}
+		const task = current.tasks.value.find((entry) => entry.id === existingAttempt.taskId);
+		if (!task) {
+			throw new Error(`Task "${existingAttempt.taskId}" not found for attempt "${attemptId}".`);
+		}
+
+		const currentNowMs = nowMs();
+		const currentNowIso = new Date(currentNowMs).toISOString();
+		const result = transform({
+			current,
+			attempt: existingAttempt,
+			task,
+			nowMs: currentNowMs,
+			nowIso: currentNowIso,
+		});
+		const updated = "updated" in result ? result.updated : result;
+		const nextAttempts = current.attempts.value.map((entry) =>
+			entry.id === attemptId ? updated : entry,
+		);
+		stores.attempts.write(expectedRevision, nextAttempts);
+		emitChanged({
+			kind: "attempts",
+			trackId: task.trackId,
+			taskId: task.id,
+			attemptId: updated.id,
+		});
+		const state = buildState(currentNowIso);
+		const output: AttemptMutationOutput = {
+			state,
+			attempt: updated,
+			task: toPublicTaskView(task, nextAttempts),
+			timerSnapshot: computeTimerSnapshot(updated.timer, currentNowMs),
+			serverNow: currentNowIso,
+		};
+		return "updated" in result ? { ...output, ...result.extra } : output;
 	}
 
 	function persistSyllabusMutation(
@@ -551,7 +660,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 								...draft,
 								workerTaskId: snapshot.id,
 								status: liveStatus,
-								updatedAt: new Date().toISOString(),
+								updatedAt: nowIso(),
 							};
 						});
 					}
@@ -566,16 +675,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 				void waitPromise
 					.then((outcome) => {
 						if (disposed || ctx.signal.aborted || watchController.signal.aborted) return;
-						const nowIso = new Date().toISOString();
+						const currentNowIso = nowIso();
 						const syllabi = stores.syllabus.read()?.value ?? stores.loadAll().syllabus.value;
 						mutateDraftInPlace(draftId, (draft) => {
 							if (draft.status !== "queued" && draft.status !== "running") return null;
-							return applyWorkerOutcomeToDraft(draft, outcome, syllabi, nowIso);
+							return applyWorkerOutcomeToDraft(draft, outcome, syllabi, currentNowIso);
 						});
 					})
 					.catch((error) => {
 						if (disposed || ctx.signal.aborted || watchController.signal.aborted) return;
-						const nowIso = new Date().toISOString();
+						const currentNowIso = nowIso();
 						mutateDraftInPlace(draftId, (draft) => {
 							if (draft.status !== "queued" && draft.status !== "running") return null;
 							return {
@@ -585,7 +694,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 									error instanceof Error ? error.message : String(error),
 									"Parser worker failed unexpectedly.",
 								),
-								updatedAt: nowIso,
+								updatedAt: currentNowIso,
 							};
 						});
 					})
@@ -629,7 +738,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				return syllabi;
 			};
 
-			const nowIso = new Date().toISOString();
+			const currentNowIso = nowIso();
 			let changed = false;
 			const toWatch: Array<{ draftId: string; workerTaskId: string }> = [];
 
@@ -648,7 +757,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						...draft,
 						status: "interrupted" as const,
 						error: "Parser worker task was not found after restart. Review manually or start a new parser run.",
-						updatedAt: nowIso,
+						updatedAt: currentNowIso,
 					};
 				}
 
@@ -660,7 +769,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 							...draft,
 							workerTaskId: matched.id,
 							status: matched.status,
-							updatedAt: nowIso,
+							updatedAt: currentNowIso,
 						};
 					}
 					return draft;
@@ -671,7 +780,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					draft,
 					snapshotToWorkerOutcome(matched),
 					getSyllabi(),
-					nowIso,
+					currentNowIso,
 				);
 			});
 
@@ -1139,7 +1248,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 
 			const current = stores.loadAll();
 			const soloMinutes = record.soloMinutes ?? current.settings.value.tierSoloMinutes[tier];
-			const nowIso = new Date().toISOString();
+			const currentNowIso = nowIso();
 			const taskRecord = createTaskRecord({
 				id: `task_${randomUUID()}`,
 				trackId,
@@ -1166,7 +1275,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				...(record.spoilerVault !== undefined
 					? { spoilerVault: record.spoilerVault as TaskSpoilerVault }
 					: {}),
-				createdAt: nowIso,
+				createdAt: currentNowIso,
 				syllabi: current.syllabus.value,
 			});
 
@@ -1273,7 +1382,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				...(record.spoilerVault !== undefined
 					? { spoilerVault: record.spoilerVault as TaskSpoilerVault | null }
 					: {}),
-				updatedAt: new Date().toISOString(),
+				updatedAt: nowIso(),
 				syllabi: current.syllabus.value,
 			});
 
@@ -1367,10 +1476,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 				throw new Error(`Task "${taskId}" spoiler vault is already unlocked.`);
 			}
 
-			const nowMs = Date.now();
-			pruneExpiredUnlockTokens(nowMs);
+			const currentNowMs = nowMs();
+			pruneExpiredUnlockTokens(currentNowMs);
 			const unlockToken = randomBytes(24).toString("base64url");
-			const expiresAtMs = nowMs + SPOILER_UNLOCK_TOKEN_TTL_MS;
+			const expiresAtMs = currentNowMs + SPOILER_UNLOCK_TOKEN_TTL_MS;
 			unlockTokens.set(unlockToken, {
 				taskId,
 				expectedRevision,
@@ -1410,8 +1519,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 				);
 			}
 
-			const nowMs = Date.now();
-			pruneExpiredUnlockTokens(nowMs);
+			const currentNowMs = nowMs();
+			pruneExpiredUnlockTokens(currentNowMs);
 			const tokenEntry = unlockTokens.get(record.unlockToken);
 			if (!tokenEntry || tokenEntry.taskId !== taskId) {
 				throw new Error(
@@ -1440,7 +1549,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				throw new Error(`Task "${taskId}" spoiler vault is already unlocked.`);
 			}
 
-			const unlocked = unlockTaskSpoiler(task, new Date(nowMs).toISOString());
+			const unlocked = unlockTaskSpoiler(task, new Date(currentNowMs).toISOString());
 			stores.tasks.write(
 				expectedRevision,
 				current.tasks.value.map((entry) => (entry.id === taskId ? unlocked : entry)),
@@ -1477,12 +1586,18 @@ export function activate(ctx: PluginBackendContext): () => void {
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["taskId", "notes", "expectedRevision"],
+				["taskId", "notes", "strictTimed", "budgetMinutes", "expectedRevision"],
 				"start-attempt",
 			);
 			const taskId = requireNonEmptyId(record.taskId, "taskId", "start-attempt");
 			if (record.notes !== undefined && typeof record.notes !== "string") {
 				throw new Error('Invalid input for "start-attempt": notes must be a string.');
+			}
+			if (record.strictTimed !== undefined && typeof record.strictTimed !== "boolean") {
+				throw new Error('Invalid input for "start-attempt": strictTimed must be a boolean.');
+			}
+			if (record.budgetMinutes !== undefined && !isValidNodeSoloMinutes(record.budgetMinutes)) {
+				throw new Error(`Invalid input for "start-attempt": ${formatNodeSoloMinutesError()}`);
 			}
 			const expectedRevision = requireExpectedRevision(record, "start-attempt");
 
@@ -1491,24 +1606,247 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (!task) {
 				throw new Error(`Task "${taskId}" not found.`);
 			}
+			if (current.attempts.value.some((entry) => entry.taskId === taskId && entry.status === "in_progress")) {
+				throw new Error(`Task "${taskId}" already has an in-progress attempt.`);
+			}
 
-			const nowIso = new Date().toISOString();
+			const currentNowMs = nowMs();
+			const currentNowIso = new Date(currentNowMs).toISOString();
 			const attempt = createAttemptRecord(task, {
 				id: `attempt_${randomUUID()}`,
 				...(record.notes !== undefined ? { notes: record.notes } : {}),
-				createdAt: nowIso,
+				...(record.strictTimed !== undefined ? { strictTimed: record.strictTimed } : {}),
+				...(record.budgetMinutes !== undefined ? { budgetMinutes: record.budgetMinutes } : {}),
+				createdAt: currentNowIso,
 			});
 			const nextAttempts = [...current.attempts.value, attempt];
 			stores.attempts.write(expectedRevision, nextAttempts);
-			emitChanged({ kind: "attempts", trackId: task.trackId, taskId: task.id });
-			const state = buildState();
+			emitChanged({
+				kind: "attempts",
+				trackId: task.trackId,
+				taskId: task.id,
+				attemptId: attempt.id,
+			});
+			const state = buildState(currentNowIso);
 			return {
 				state,
 				attempt,
 				task: toPublicTaskView(task, nextAttempts),
-				timerSnapshot: computeTimerSnapshot(attempt.timer, Date.parse(nowIso)),
-				serverNow: nowIso,
+				timerSnapshot: computeTimerSnapshot(attempt.timer, currentNowMs),
+				serverNow: currentNowIso,
 			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("get-attempt", (input): GetAttemptOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["attemptId"], "get-attempt");
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "get-attempt");
+			const current = stores.loadAll();
+			const attempt = current.attempts.value.find((entry) => entry.id === attemptId);
+			if (!attempt) {
+				throw new Error(`Attempt "${attemptId}" not found.`);
+			}
+			const task = current.tasks.value.find((entry) => entry.id === attempt.taskId);
+			if (!task) {
+				throw new Error(`Task "${attempt.taskId}" not found for attempt "${attemptId}".`);
+			}
+			const taskAttempts = current.attempts.value.filter((entry) => entry.taskId === task.id);
+			const currentNowMs = nowMs();
+			const currentNowIso = new Date(currentNowMs).toISOString();
+			return {
+				attempt,
+				task: toPublicTaskView(task, taskAttempts),
+				timerSnapshot: computeTimerSnapshot(attempt.timer, currentNowMs),
+				serverNow: currentNowIso,
+				attemptsRevision: current.attempts.revision,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("pause-attempt", (input): AttemptMutationOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["attemptId", "expectedRevision"], "pause-attempt");
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "pause-attempt");
+			const expectedRevision = requireExpectedRevision(record, "pause-attempt");
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, nowIso: pausedAt }) =>
+				pauseAttemptRecord(attempt, pausedAt),
+			);
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("resume-attempt", (input): AttemptMutationOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["attemptId", "expectedRevision"], "resume-attempt");
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "resume-attempt");
+			const expectedRevision = requireExpectedRevision(record, "resume-attempt");
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, nowIso: resumedAt }) =>
+				resumeAttemptRecord(attempt, resumedAt),
+			);
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-attempt-draft", (input): AttemptMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
+				"save-attempt-draft",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "save-attempt-draft");
+			if (record.scratchpad !== undefined && typeof record.scratchpad !== "string") {
+				throw new Error('Invalid input for "save-attempt-draft": scratchpad must be a string.');
+			}
+			if (record.notes !== undefined && typeof record.notes !== "string") {
+				throw new Error('Invalid input for "save-attempt-draft": notes must be a string.');
+			}
+			if (record.subpartAnswers !== undefined && !Array.isArray(record.subpartAnswers)) {
+				throw new Error('Invalid input for "save-attempt-draft": subpartAnswers must be an array.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "save-attempt-draft");
+			const scratchpad = record.scratchpad;
+			const notes = record.notes;
+			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: updatedAt }) =>
+				saveAttemptDraft(task, attempt, {
+					...(scratchpad !== undefined ? { scratchpad } : {}),
+					...(notes !== undefined ? { notes } : {}),
+					...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
+					updatedAt,
+				}),
+			);
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("add-attempt-observation", (input): AddAttemptObservationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "kind", "text", "subpartId", "expectedRevision"],
+				"add-attempt-observation",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "add-attempt-observation");
+			if (!isObservationKind(record.kind)) {
+				throw new Error(
+					`Invalid input for "add-attempt-observation": kind must be one of ${OBSERVATION_KINDS.join(", ")}.`,
+				);
+			}
+			if (typeof record.text !== "string") {
+				throw new Error('Invalid input for "add-attempt-observation": text must be a string.');
+			}
+			if (record.subpartId !== undefined && typeof record.subpartId !== "string") {
+				throw new Error('Invalid input for "add-attempt-observation": subpartId must be a string.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "add-attempt-observation");
+			const kind = record.kind;
+			const text = record.text;
+			const subpartId = record.subpartId;
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: createdAt }) => {
+				const { attempt: updated, observation } = addAttemptObservation(task, attempt, {
+					id: `obs_${randomUUID()}`,
+					kind,
+					text,
+					...(subpartId !== undefined ? { subpartId } : {}),
+					createdAt,
+				});
+				return { updated, extra: { observation } };
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("remove-attempt-observation", (input): AttemptMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "observationId", "expectedRevision"],
+				"remove-attempt-observation",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "remove-attempt-observation");
+			const observationId = requireNonEmptyId(
+				record.observationId,
+				"observationId",
+				"remove-attempt-observation",
+			);
+			const expectedRevision = requireExpectedRevision(record, "remove-attempt-observation");
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, nowIso: updatedAt }) =>
+				removeAttemptObservation(attempt, observationId, updatedAt),
+			);
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("add-attempt-attachment", (input): AddAttemptAttachmentOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "kind", "src", "mimeType", "caption", "subpartId", "expectedRevision"],
+				"add-attempt-attachment",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "add-attempt-attachment");
+			if (!isAttemptAttachmentKind(record.kind)) {
+				throw new Error(
+					`Invalid input for "add-attempt-attachment": kind must be one of ${ATTEMPT_ATTACHMENT_KINDS.join(", ")}.`,
+				);
+			}
+			if (typeof record.src !== "string") {
+				throw new Error('Invalid input for "add-attempt-attachment": src must be a string.');
+			}
+			if (!isDiagramMimeType(record.mimeType)) {
+				throw new Error(
+					`Invalid input for "add-attempt-attachment": mimeType must be one of ${ALLOWED_DIAGRAM_MIME_TYPES.join(", ")}.`,
+				);
+			}
+			if (record.caption !== undefined && typeof record.caption !== "string") {
+				throw new Error('Invalid input for "add-attempt-attachment": caption must be a string.');
+			}
+			if (record.subpartId !== undefined && typeof record.subpartId !== "string") {
+				throw new Error('Invalid input for "add-attempt-attachment": subpartId must be a string.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "add-attempt-attachment");
+			const kind = record.kind;
+			const src = record.src;
+			const mimeType = record.mimeType;
+			const caption = record.caption;
+			const subpartId = record.subpartId;
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: createdAt }) => {
+				const { attempt: updated, attachment } = addAttemptAttachment(task, attempt, {
+					id: `attimg_${randomUUID()}`,
+					kind,
+					src,
+					mimeType,
+					...(caption !== undefined ? { caption } : {}),
+					...(subpartId !== undefined ? { subpartId } : {}),
+					createdAt,
+				});
+				return { updated, extra: { attachment } };
+			});
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("remove-attempt-attachment", (input): AttemptMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "attachmentId", "expectedRevision"],
+				"remove-attempt-attachment",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "remove-attempt-attachment");
+			const attachmentId = requireNonEmptyId(
+				record.attachmentId,
+				"attachmentId",
+				"remove-attempt-attachment",
+			);
+			const expectedRevision = requireExpectedRevision(record, "remove-attempt-attachment");
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, nowIso: updatedAt }) =>
+				removeAttemptAttachment(attempt, attachmentId, updatedAt),
+			);
 		}),
 	);
 
@@ -1517,7 +1855,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["attemptId", "outcome", "hintsUsed", "notes", "expectedRevision"],
+				["attemptId", "outcome", "hintsUsed", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
 				"complete-attempt",
 			);
 			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "complete-attempt");
@@ -1530,41 +1868,31 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (record.hintsUsed !== undefined && typeof record.hintsUsed !== "number") {
 				throw new Error('Invalid input for "complete-attempt": hintsUsed must be a number.');
 			}
+			if (record.scratchpad !== undefined && typeof record.scratchpad !== "string") {
+				throw new Error('Invalid input for "complete-attempt": scratchpad must be a string.');
+			}
 			if (record.notes !== undefined && typeof record.notes !== "string") {
 				throw new Error('Invalid input for "complete-attempt": notes must be a string.');
 			}
+			if (record.subpartAnswers !== undefined && !Array.isArray(record.subpartAnswers)) {
+				throw new Error('Invalid input for "complete-attempt": subpartAnswers must be an array.');
+			}
 			const expectedRevision = requireExpectedRevision(record, "complete-attempt");
+			const hintsUsed = record.hintsUsed;
+			const scratchpad = record.scratchpad;
+			const notes = record.notes;
+			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
 
-			const current = stores.loadAll();
-			const existingAttempt = current.attempts.value.find((entry) => entry.id === attemptId);
-			if (!existingAttempt) {
-				throw new Error(`Attempt "${attemptId}" not found.`);
-			}
-			const task = current.tasks.value.find((entry) => entry.id === existingAttempt.taskId);
-			if (!task) {
-				throw new Error(`Task "${existingAttempt.taskId}" not found for attempt "${attemptId}".`);
-			}
-
-			const nowIso = new Date().toISOString();
-			const completed = completeAttemptRecord(task, existingAttempt, {
-				outcome,
-				...(record.hintsUsed !== undefined ? { hintsUsed: record.hintsUsed } : {}),
-				...(record.notes !== undefined ? { notes: record.notes } : {}),
-				completedAt: nowIso,
-			});
-			const nextAttempts = current.attempts.value.map((entry) =>
-				entry.id === attemptId ? completed : entry,
+			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: completedAt }) =>
+				completeAttemptRecord(task, attempt, {
+					outcome,
+					...(hintsUsed !== undefined ? { hintsUsed } : {}),
+					...(scratchpad !== undefined ? { scratchpad } : {}),
+					...(notes !== undefined ? { notes } : {}),
+					...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
+					completedAt,
+				}),
 			);
-			stores.attempts.write(expectedRevision, nextAttempts);
-			emitChanged({ kind: "attempts", trackId: task.trackId, taskId: task.id });
-			const state = buildState();
-			return {
-				state,
-				attempt: completed,
-				task: toPublicTaskView(task, nextAttempts),
-				timerSnapshot: computeTimerSnapshot(completed.timer, Date.parse(nowIso)),
-				serverNow: nowIso,
-			};
 		}),
 	);
 
@@ -1743,7 +2071,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					throw new VersionConflictError("drafts.json", expectedRevision, current.drafts.revision);
 				}
 
-				const nowIso = new Date().toISOString();
+				const currentNowIso = nowIso();
 				const draftId = `draft_${randomUUID()}`;
 				const targetTaskId = `task_${randomUUID()}`;
 				const draftRecord: StoredParserDraftRecord = {
@@ -1762,8 +2090,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(workspaceLinks !== undefined ? { workspaceLinks } : {}),
 					...(sourceCitation !== undefined ? { sourceCitation } : {}),
 					...(spoilerVault !== undefined ? { spoilerVault } : {}),
-					createdAt: nowIso,
-					updatedAt: nowIso,
+					createdAt: currentNowIso,
+					updatedAt: currentNowIso,
 				};
 
 				const afterCreate = stores.drafts.write(expectedRevision, [...current.drafts.value, draftRecord]);
@@ -1818,7 +2146,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					workerTask = accepted;
 				}
 
-				const updateIso = new Date().toISOString();
+				const updateIso = nowIso();
 				let savedDraft: StoredParserDraftRecord;
 				let shouldWatch = false;
 				if (workerTask.status === "queued" || workerTask.status === "running") {
@@ -1914,7 +2242,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			const cancelled: StoredParserDraftRecord = {
 				...draft,
 				status: "cancelled",
-				updatedAt: new Date().toISOString(),
+				updatedAt: nowIso(),
 			};
 			delete cancelled.error;
 			stores.drafts.write(
@@ -2062,7 +2390,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				);
 			}
 
-			const nowIso = new Date().toISOString();
+			const currentNowIso = nowIso();
 			let targetTask = current.tasks.value.find((task) => task.id === draft.targetTaskId);
 			if (!targetTask) {
 				if (current.tasks.revision !== expectedTasksRevision) {
@@ -2132,7 +2460,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(draft.importedFileName !== undefined ? { importedFileName: draft.importedFileName } : {}),
 					soloMinutes,
 					...(spoilerVault !== undefined ? { spoilerVault } : {}),
-					createdAt: nowIso,
+					createdAt: currentNowIso,
 					syllabi: current.syllabus.value,
 				});
 
@@ -2144,7 +2472,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				status: "committed",
 				committedTaskId: targetTask.id,
 				diagrams: [],
-				updatedAt: nowIso,
+				updatedAt: currentNowIso,
 			};
 			delete committedDraft.spoilerVault;
 
