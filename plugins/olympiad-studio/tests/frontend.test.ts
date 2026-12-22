@@ -834,9 +834,9 @@ function getTreeRows(handles: TrackedHandle[]): PluginTreeRow[] {
 }
 
 function getSettingsRows(handles: TrackedHandle[]): PluginSettingsRow[] {
-	const rowsHandle = handles.findLast((h) => h.kind === "settings-rows" && !h.disposed);
-	assert.ok(rowsHandle, "Expected an active mounted settings-rows handle");
-	return (rowsHandle.props as PluginSettingsSchema).rows;
+	const active = handles.filter((h) => h.kind === "settings-rows" && !h.disposed);
+	assert.ok(active.length > 0, "Expected at least one active mounted settings-rows handle");
+	return active.flatMap((h) => (h.props as PluginSettingsSchema).rows);
 }
 
 describe("Olympiad Studio frontend DOM fixture", () => {

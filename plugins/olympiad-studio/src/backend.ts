@@ -116,6 +116,7 @@ const SPOILER_UNLOCK_WARNING =
 	"Unlocking reveals the hidden reference solution and marking scheme and permanently marks this Task as solution-viewed. All future Attempts will record as re-attempt (after solution) rather than blind solo.";
 const PARSER_MAX_TURNS = 4;
 const PARSER_TIMEOUT_MS = 120_000;
+const MAX_DRAFT_MUTATION_ATTEMPTS = 4;
 const MAX_FILTER_QUERY_LENGTH = 500;
 const MAX_REQUEST_ID_LENGTH = 120;
 
@@ -205,14 +206,6 @@ function requireTaskOriginFormat(value: unknown, operation: string): TaskOriginF
 	return value;
 }
 
-function parseOptionalKeywords(value: unknown, operation: string): string[] | undefined {
-	if (value === undefined) return undefined;
-	if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
-		throw new Error(`Invalid input for "${operation}": keywords must be an array of strings.`);
-	}
-	return value;
-}
-
 function parseOptionalStringArray(
 	value: unknown,
 	fieldName: string,
@@ -263,6 +256,29 @@ function defaultWorkerErrorMessage(status: "failed" | "cancelled" | "interrupted
 		default:
 			return "Parser worker failed to parse the imported statement.";
 	}
+}
+
+function snapshotToWorkerOutcome(snapshot: PluginTaskSnapshot): PluginTaskOutcome {
+	if (snapshot.status === "succeeded") {
+		return { id: snapshot.id, status: "succeeded", result: snapshot.result };
+	}
+	const terminalStatus =
+		snapshot.status === "cancelled" || snapshot.status === "interrupted"
+			? snapshot.status
+			: "failed";
+	return {
+		id: snapshot.id,
+		status: terminalStatus,
+		error: snapshot.error ?? {
+			code:
+				terminalStatus === "cancelled"
+					? "cancelled"
+					: terminalStatus === "interrupted"
+						? "interrupted"
+						: "run_error",
+			message: defaultWorkerErrorMessage(terminalStatus),
+		},
+	};
 }
 
 function applyWorkerOutcomeToDraft(
@@ -333,7 +349,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
 	const unregisters: Array<() => void> = [];
 
-	// Host admission tests can supply a minimal workers stub without register/list.
 	const hasWorkers =
 		typeof ctx.workers?.register === "function" && typeof ctx.workers?.list === "function";
 
@@ -378,7 +393,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 			coverage,
 			tasks: tasks.value.map((task) => toPublicTaskView(task, attempts.value)),
 			attempts: attempts.value,
-			drafts: drafts.value.map((draft) => toPublicParserDraftView(draft)),
+			drafts: drafts.value
+				.filter((draft) => draft.status !== "committed" && draft.status !== "discarded")
+				.map((draft) => toPublicParserDraftView(draft)),
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -406,25 +423,41 @@ export function activate(ctx: PluginBackendContext): () => void {
 		return buildState();
 	}
 
+	function cancelDraftWorker(draft: StoredParserDraftRecord): void {
+		activeDraftWatchers.get(draft.id)?.();
+		if (hasWorkers && draft.workerTaskId && typeof ctx.workers.cancel === "function") {
+			try {
+				ctx.workers.cancel(draft.workerTaskId);
+			} catch {
+			}
+		}
+	}
+
 	function mutateDraftInPlace(
 		draftId: string,
 		transform: (draft: StoredParserDraftRecord) => StoredParserDraftRecord | null,
 	): void {
 		if (disposed || ctx.signal.aborted) return;
-		try {
-			const envelope = stores.drafts.read();
-			if (!envelope) return;
-			const index = envelope.value.findIndex((entry) => entry.id === draftId);
-			if (index === -1) return;
-			const currentDraft = envelope.value[index];
-			if (!currentDraft) return;
-			const updated = transform(currentDraft);
-			if (!updated) return;
-			const nextList = envelope.value.map((entry, idx) => (idx === index ? updated : entry));
-			stores.drafts.write(envelope.revision, nextList);
-			emitChanged({ kind: "drafts", draftId });
-		} catch {
-			// Background watcher transitions must never trigger unhandled rejections.
+		for (let attempt = 0; attempt < MAX_DRAFT_MUTATION_ATTEMPTS; attempt++) {
+			try {
+				const envelope = stores.drafts.read();
+				if (!envelope) return;
+				const index = envelope.value.findIndex((entry) => entry.id === draftId);
+				if (index === -1) return;
+				const currentDraft = envelope.value[index];
+				if (!currentDraft) return;
+				const updated = transform(currentDraft);
+				if (!updated) return;
+				const nextList = envelope.value.map((entry, idx) => (idx === index ? updated : entry));
+				stores.drafts.write(envelope.revision, nextList);
+				emitChanged({ kind: "drafts", draftId });
+				return;
+			} catch (error) {
+				if (error instanceof VersionConflictError && attempt < MAX_DRAFT_MUTATION_ATTEMPTS - 1) {
+					continue;
+				}
+				return;
+			}
 		}
 	}
 
@@ -455,7 +488,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 				try {
 					fn();
 				} catch {
-					// Ignore unsubscribe errors during cleanup.
 				}
 			}
 		};
@@ -482,7 +514,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 					}
 				});
 			} catch {
-				// Continue to wait() even if live subscription is unavailable.
 			}
 		}
 
@@ -530,7 +561,6 @@ export function activate(ctx: PluginBackendContext): () => void {
 		if (!hasWorkers || disposed || ctx.signal.aborted) return;
 		try {
 			const envelope = stores.drafts.read();
-			// Avoid writing drafts.json when absent or when no drafts are unfinished.
 			if (!envelope || envelope.value.length === 0) return;
 
 			const hasUnfinished = envelope.value.some(
@@ -594,23 +624,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 				}
 
 				changed = true;
-				const outcome: PluginTaskOutcome =
-					matched.status === "succeeded"
-						? { id: matched.id, status: "succeeded", result: matched.result }
-						: {
-								id: matched.id,
-								status: matched.status,
-								error: matched.error ?? {
-									code:
-										matched.status === "cancelled"
-											? "cancelled"
-											: matched.status === "interrupted"
-												? "interrupted"
-												: "run_error",
-									message: defaultWorkerErrorMessage(matched.status),
-								},
-						  };
-				return applyWorkerOutcomeToDraft(draft, outcome, getSyllabi(), nowIso);
+				return applyWorkerOutcomeToDraft(
+					draft,
+					snapshotToWorkerOutcome(matched),
+					getSyllabi(),
+					nowIso,
+				);
 			});
 
 			if (changed) {
@@ -673,7 +692,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (notes !== undefined && typeof notes !== "string") {
 				throw new Error('Invalid input for "add-node": notes must be a string.');
 			}
-			const keywords = parseOptionalKeywords(record.keywords, "add-node");
+			const keywords = parseOptionalStringArray(record.keywords, "keywords", "add-node");
 			const expectedRevision = requireExpectedRevision(record, "add-node");
 
 			const nodeId = `node_${randomUUID()}`;
@@ -767,7 +786,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 			if (soloMinutes !== undefined && !isValidNodeSoloMinutes(soloMinutes)) {
 				throw new Error(`Invalid input for "annotate-node": ${formatNodeSoloMinutesError()}`);
 			}
-			const keywords = parseOptionalKeywords(record.keywords, "annotate-node");
+			const keywords = parseOptionalStringArray(record.keywords, "keywords", "annotate-node");
 			const expectedRevision = requireExpectedRevision(record, "annotate-node");
 
 			const state = persistSyllabusMutation(trackId, expectedRevision, (current) =>
@@ -1175,6 +1194,15 @@ export function activate(ctx: PluginBackendContext): () => void {
 			const existing = current.tasks.value.find((task) => task.id === taskId);
 			if (!existing) {
 				throw new Error(`Task "${taskId}" not found.`);
+			}
+			if (
+				trackId !== undefined &&
+				trackId !== existing.trackId &&
+				current.attempts.value.some((attempt) => attempt.taskId === taskId)
+			) {
+				throw new Error(
+					`Cannot change Track for task "${taskId}" because it has recorded attempts in attempts.json.`,
+				);
 			}
 
 			const updated = updateTaskRecord(existing, {
@@ -1594,6 +1622,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 					...(importedFileName !== undefined ? { importedFileName } : {}),
 					...(preferredTier !== undefined ? { preferredTier } : {}),
 					rawStatementMarkdown,
+					diagrams,
+					...(workspaceLinks !== undefined ? { workspaceLinks } : {}),
+					...(sourceCitation !== undefined ? { sourceCitation } : {}),
+					...(spoilerVault !== undefined ? { spoilerVault } : {}),
 					model: {
 						provider: resolved.spec.provider,
 						id: resolved.spec.id,
@@ -1608,6 +1640,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 					if (existingByRequest.requestHash !== requestHash) {
 						throw new Error(
 							`Conflicting parser draft requestId "${requestId}": an existing draft uses this requestId with a different payload or model.`,
+						);
+					}
+					if (existingByRequest.status === "failed" || existingByRequest.status === "discarded") {
+						throw new Error(
+							`Parser draft for requestId "${requestId}" already ended with status "${existingByRequest.status}". Use a new requestId to start another parser run.`,
 						);
 					}
 					return {
@@ -1667,7 +1704,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 						purpose: "user",
 						maxTurns: PARSER_MAX_TURNS,
 						timeoutMs: PARSER_TIMEOUT_MS,
-						options: { maxRetries: 0 },
+						...(resolved.spec.provider === "antigravity" ? {} : { options: { maxRetries: 0 } }),
 					});
 				} catch (startError) {
 					let accepted: PluginTaskSnapshot | undefined;
@@ -1679,24 +1716,16 @@ export function activate(ctx: PluginBackendContext): () => void {
 						accepted = undefined;
 					}
 					if (!accepted) {
-						const failIso = new Date().toISOString();
-						const failedDraft: StoredParserDraftRecord = {
-							...draftRecord,
-							status: "failed",
-							error: normalizeParserError(
-								startError instanceof Error ? startError.message : String(startError),
-								"Failed to start parser worker.",
-							),
-							updatedAt: failIso,
-						};
 						try {
-							stores.drafts.write(
-								afterCreate.revision,
-								afterCreate.value.map((entry) => (entry.id === draftId ? failedDraft : entry)),
-							);
-							emitChanged({ kind: "drafts", draftId });
+							const latestDrafts = stores.drafts.read();
+							if (latestDrafts && latestDrafts.value.some((entry) => entry.id === draftId)) {
+								stores.drafts.write(
+									latestDrafts.revision,
+									latestDrafts.value.filter((entry) => entry.id !== draftId),
+								);
+								emitChanged({ kind: "drafts", draftId });
+							}
 						} catch {
-							// Preserve original worker start error.
 						}
 						throw startError;
 					}
@@ -1715,23 +1744,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 					};
 					shouldWatch = true;
 				} else {
-					const outcome: PluginTaskOutcome =
-						workerTask.status === "succeeded"
-							? { id: workerTask.id, status: "succeeded", result: workerTask.result }
-							: {
-									id: workerTask.id,
-									status: workerTask.status,
-									error: workerTask.error ?? {
-										code:
-											workerTask.status === "cancelled"
-												? "cancelled"
-												: workerTask.status === "interrupted"
-													? "interrupted"
-													: "run_error",
-										message: defaultWorkerErrorMessage(workerTask.status),
-									},
-							  };
-					savedDraft = applyWorkerOutcomeToDraft(draftRecord, outcome, current.syllabus.value, updateIso);
+					savedDraft = applyWorkerOutcomeToDraft(
+						draftRecord,
+						snapshotToWorkerOutcome(workerTask),
+						current.syllabus.value,
+						updateIso,
+					);
 				}
 
 				stores.drafts.write(
@@ -1805,14 +1823,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				);
 			}
 
-			activeDraftWatchers.get(draftId)?.();
-			if (hasWorkers && draft.workerTaskId && typeof ctx.workers.cancel === "function") {
-				try {
-					ctx.workers.cancel(draft.workerTaskId);
-				} catch {
-					// Ignore if the worker task already settled before cancel arrived.
-				}
-			}
+			cancelDraftWorker(draft);
 
 			const cancelled: StoredParserDraftRecord = {
 				...draft,
@@ -1855,25 +1866,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 			}
 
 			if (draft.status === "queued" || draft.status === "running") {
-				activeDraftWatchers.get(draftId)?.();
-				if (hasWorkers && draft.workerTaskId && typeof ctx.workers.cancel === "function") {
-					try {
-						ctx.workers.cancel(draft.workerTaskId);
-					} catch {
-						// Ignore if the worker task already settled before cancel arrived.
-					}
-				}
+				cancelDraftWorker(draft);
 			}
 
-			const discarded: StoredParserDraftRecord = {
-				...draft,
-				status: "discarded",
-				updatedAt: new Date().toISOString(),
-			};
-			delete discarded.spoilerVault;
 			stores.drafts.write(
 				expectedRevision,
-				current.drafts.value.map((entry) => (entry.id === draftId ? discarded : entry)),
+				current.drafts.value.filter((entry) => entry.id !== draftId),
 			);
 			emitChanged({ kind: "drafts", draftId });
 			return { state: buildState() };
@@ -2049,9 +2047,9 @@ export function activate(ctx: PluginBackendContext): () => void {
 				...draft,
 				status: "committed",
 				committedTaskId: targetTask.id,
+				diagrams: [],
 				updatedAt: nowIso,
 			};
-			// Clear spoilerVault from drafts.json once committed so spoilers live solely in tasks.json.
 			delete committedDraft.spoilerVault;
 
 			stores.drafts.write(

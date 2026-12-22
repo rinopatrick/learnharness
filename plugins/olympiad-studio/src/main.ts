@@ -88,23 +88,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 	let lastError: string | null = null;
 	let refreshing: Promise<void> | null = null;
 	let refreshAgain = false;
+	let stateSequence = 0;
 
 	const observers = new Set<StateObserver>();
 	const registrations: Array<() => void> = [];
 
-	const publish = (next: StudioState): void => {
-		if (disposed || ctx.signal.aborted) return;
-		if (
-			snapshot &&
-			lastError === null &&
-			(next.revisions.syllabus < snapshot.revisions.syllabus ||
-				next.revisions.settings < snapshot.revisions.settings ||
-				next.revisions.tasks < snapshot.revisions.tasks ||
-				next.revisions.attempts < snapshot.revisions.attempts ||
-				next.revisions.drafts < snapshot.revisions.drafts)
-		) {
-			return;
-		}
+	const applyState = (next: StudioState): void => {
 		snapshot = next;
 		lastError = null;
 		for (const observer of [...observers]) {
@@ -112,8 +101,15 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		}
 	};
 
+	const publish = (next: StudioState): void => {
+		if (disposed || ctx.signal.aborted) return;
+		stateSequence += 1;
+		applyState(next);
+	};
+
 	const report = (cause: unknown): void => {
 		if (disposed || ctx.signal.aborted) return;
+		stateSequence += 1;
 		snapshot = null;
 		lastError = errorMessage(cause);
 		for (const observer of [...observers]) {
@@ -132,13 +128,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		refreshing = (async () => {
 			do {
 				refreshAgain = false;
+				const seq = stateSequence;
 				try {
 					const state = await ctx.call<StudioState>("get-state");
 					if (observers.size > 0 && !disposed && !ctx.signal.aborted) {
-						publish(state);
+						if (seq !== stateSequence) {
+							continue;
+						}
+						applyState(state);
 					}
 				} catch (cause) {
 					if (observers.size > 0 && !disposed && !ctx.signal.aborted) {
+						if (seq !== stateSequence) {
+							continue;
+						}
 						report(cause);
 					}
 				}
@@ -264,6 +267,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const applySectionVisibility = (): void => {
 			syllabusSection.hidden = activeSection !== "syllabus";
 			tasksSection.hidden = activeSection !== "tasks";
+			switcherSlot.hidden = activeSection !== "syllabus";
 			sectionSwitcher.update({ value: activeSection });
 		};
 
@@ -310,7 +314,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			signal,
 		);
 
-		const openImport = (): void => {
+		const openImport = (resumeDraftId?: string): void => {
 			if (!currentState || signal.aborted) return;
 			openImportTaskDialog({
 				ctx,
@@ -319,6 +323,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				observe,
 				parentSignal: signal,
 				initialTrackId: activeTrack ?? currentState.settings.defaultTrack,
+				...(resumeDraftId ? { resumeDraftId } : {}),
 				onImported: (taskId) => {
 					activeSection = "tasks";
 					applySectionVisibility();
@@ -327,7 +332,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			});
 		};
 
-		mountButton(ctx.ui, importButtonSlot, "Import task", openImport, signal, {
+		mountButton(ctx.ui, importButtonSlot, "Import task", () => openImport(), signal, {
 			variant: "default",
 			icon: uploadIcon,
 		});
@@ -337,7 +342,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			getSnapshot: () => snapshot,
 			publish,
 			signal,
-			onOpenImport: openImport,
+			onOpenImport: () => openImport(),
+			onResumeDraft: (draftId) => openImport(draftId),
 		});
 		tasksSection.append(taskBank.element);
 

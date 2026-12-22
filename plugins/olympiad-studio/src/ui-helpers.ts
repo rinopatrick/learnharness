@@ -380,7 +380,6 @@ export function readImageFileAsDataUrl(
 			try {
 				reader.abort();
 			} catch {
-				// Ignore reader abort errors after cancellation.
 			}
 			fail(new Error("Diagram upload cancelled."));
 		};

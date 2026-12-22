@@ -569,7 +569,6 @@ describe("atomic versioned storage", () => {
 			assert.equal(reloaded.drafts.value[0]?.status, "running");
 			assert.equal(reloaded.drafts.value[0]?.spoilerVault?.referenceSolution, "Balance torques around the pivot.");
 
-			// Corrupt drafts.json while valid drafts.json.bak exists -> restore from .bak with recovery notice.
 			fs.writeFileSync(path.join(dataDir, "drafts.json"), "{ broken drafts json", "utf8");
 			const recovered = createOlympiadStores(dataDir).loadAll();
 			assert.equal(recovered.drafts.revision, 1);
@@ -580,7 +579,6 @@ describe("atomic versioned storage", () => {
 			cleanupDir(dataDir);
 		}
 
-		// Corrupt drafts.json without .bak must fail closed before seeding missing base stores.
 		const failClosedDir = makeTempDir();
 		try {
 			fs.writeFileSync(path.join(failClosedDir, "drafts.json"), "{ corrupt drafts", "utf8");

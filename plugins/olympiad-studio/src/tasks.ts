@@ -886,29 +886,30 @@ export function deriveTaskStatus(
 		return "in_progress";
 	}
 	const viewedMs = task.solutionViewedAt !== null ? Date.parse(task.solutionViewedAt) : null;
-	const hasBlindSoloSolved = relevant.some((attempt) => {
-		if (
-			attempt.status !== "completed" ||
-			attempt.outcome !== "solved" ||
-			attempt.provenance !== "blind_solo" ||
-			attempt.hintsUsed !== 0
-		) {
-			return false;
-		}
+	const completedBeforeOrAtUnlock = (attempt: AttemptRecord): boolean => {
 		if (viewedMs === null) return true;
 		if (attempt.completedAt === null) return false;
 		const completedMs = Date.parse(attempt.completedAt);
 		return Number.isFinite(completedMs) && Number.isFinite(viewedMs)
-			? completedMs < viewedMs
-			: attempt.completedAt < task.solutionViewedAt!;
-	});
+			? completedMs <= viewedMs
+			: attempt.completedAt <= task.solutionViewedAt!;
+	};
+	const hasBlindSoloSolved = relevant.some(
+		(attempt) =>
+			attempt.status === "completed" &&
+			attempt.outcome === "solved" &&
+			attempt.provenance === "blind_solo" &&
+			attempt.hintsUsed === 0 &&
+			completedBeforeOrAtUnlock(attempt),
+	);
 	if (hasBlindSoloSolved) return "blind_solo_solved";
 	const hasSolvedWithHints = relevant.some(
 		(attempt) =>
 			attempt.status === "completed" &&
 			attempt.outcome === "solved" &&
 			attempt.provenance === "blind_solo" &&
-			attempt.hintsUsed > 0,
+			attempt.hintsUsed > 0 &&
+			completedBeforeOrAtUnlock(attempt),
 	);
 	if (hasSolvedWithHints) return "solved_with_hints";
 	return "needs_re_attempt";

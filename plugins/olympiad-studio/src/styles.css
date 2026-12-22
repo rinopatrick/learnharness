@@ -553,6 +553,60 @@ textarea.os-input {
 	gap: 12px;
 }
 
+.os-pending-drafts {
+	border: 1px solid var(--border, #8886);
+	border-radius: 10px;
+	background: var(--card, var(--background, transparent));
+	padding: 12px 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.os-pending-draft-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.os-pending-draft-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	border: 1px solid var(--border, #8884);
+	border-radius: 8px;
+	background: var(--background, transparent);
+	padding: 8px 10px;
+}
+
+.os-pending-draft-meta {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	min-width: 0;
+}
+
+.os-pending-draft-title {
+	font-size: 13px;
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+.os-attempt-stats {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 14px;
+	font-size: 12px;
+	color: var(--muted-foreground, #888);
+}
+
+.os-attempt-stat {
+	white-space: nowrap;
+}
+
 .os-task-filters {
 	display: grid;
 	grid-template-columns: minmax(180px, 1.5fr) repeat(5, minmax(120px, 1fr)) auto;

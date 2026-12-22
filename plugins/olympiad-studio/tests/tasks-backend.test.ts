@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import type {
 	GraphSnapshot,
 	ModelCatalogResponse,
@@ -17,6 +18,8 @@ import type {
 } from "learnharness-plugin-api";
 import { activate } from "../src/backend.ts";
 import { PARSER_WORKER_ID } from "../src/parser-worker.ts";
+import { createOlympiadStores } from "../src/storage.ts";
+import { createTaskRecord } from "../src/tasks.ts";
 import type {
 	CommitParserDraftOutput,
 	CompleteAttemptOutput,
@@ -717,17 +720,36 @@ describe("Olympiad Studio task bank CRUD, provenance guards, diagrams, and works
 			});
 			await assert.rejects(
 				() =>
+					harness.call("update-task", {
+						taskId: ioiTask.task.id,
+						trackId: "IMO",
+						syllabusNodeIds: [],
+						workspaceLinks: null,
+						expectedRevision: startedAttempt.state.revisions.tasks,
+					}),
+				/cannot change track.*recorded attempts/i,
+			);
+			const updatedSameTrack = await harness.call<UpdateTaskOutput>("update-task", {
+				taskId: ioiTask.task.id,
+				trackId: "IOI",
+				title: "IOI 2022 Circuit (Updated)",
+				expectedRevision: startedAttempt.state.revisions.tasks,
+			});
+			assert.equal(updatedSameTrack.task.title, "IOI 2022 Circuit (Updated)");
+
+			await assert.rejects(
+				() =>
 					harness.call("delete-task", {
 						taskId: ioiTask.task.id,
-						expectedTasksRevision: startedAttempt.state.revisions.tasks,
+						expectedTasksRevision: updatedSameTrack.state.revisions.tasks,
 					}),
 				/recorded attempts/i,
 			);
 
 			const deleted = await harness.call<StateMutationOutput>("delete-task", {
 				taskId: textbookT1.task.id,
-				expectedTasksRevision: startedAttempt.state.revisions.tasks,
-				expectedAttemptsRevision: startedAttempt.state.revisions.attempts,
+				expectedTasksRevision: updatedSameTrack.state.revisions.tasks,
+				expectedAttemptsRevision: updatedSameTrack.state.revisions.attempts,
 			});
 			assert.equal(deleted.state.tasks.some((t) => t.id === textbookT1.task.id), false);
 
@@ -800,11 +822,36 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 				importedFileName: "ipho-2024-q2.pdf",
 				preferredTier: "T4",
 				rawStatementMarkdown: "# Magnetic Trap\nPart A.1: Find force.\nPart A.2: Find period.",
+				diagrams: [
+					{ id: "fig-1", src: PNG_1X1_DATA_URI, mimeType: "image/png", caption: "Trap schematic" },
+				],
+				spoilerVault: {
+					referenceSolution: SECRET_SOLUTION,
+					markingScheme: SECRET_SCHEME,
+				},
 				requestId: "req-ipho-1",
 				expectedRevision: initial.revisions.drafts,
 			});
 			assert.equal(idempotentRetry.draft.id, started.draft.id);
 			assert.equal(workerHub.startCalls.length, 1);
+
+			await assert.rejects(
+				() =>
+					harness.call("start-parser-draft", {
+						preferredTrackId: "IPhO",
+						sourceKind: "curated_external",
+						originFormat: "pdf",
+						importedFileName: "ipho-2024-q2.pdf",
+						preferredTier: "T4",
+						rawStatementMarkdown: "# Magnetic Trap\nPart A.1: Find force.\nPart A.2: Find period.",
+						diagrams: [
+							{ id: "fig-1", src: PNG_1X1_DATA_URI, mimeType: "image/png", caption: "Trap schematic" },
+						],
+						requestId: "req-ipho-1",
+						expectedRevision: started.state.revisions.drafts,
+					}),
+				/conflicting parser draft requestId/i,
+			);
 
 			await assert.rejects(
 				() =>
@@ -868,6 +915,11 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 			assert.equal(committed.draft.committedTaskId, committed.task.id);
 			assert.equal(committed.draft.hasReferenceSolution, false);
 			assert.equal(committed.draft.hasMarkingScheme, false);
+			assert.deepEqual(committed.draft.diagrams, []);
+			assert.equal(
+				committed.state.drafts.some((d) => d.id === started.draft.id),
+				false,
+			);
 			assert.equal(committed.task.provenance, "official");
 			assert.deepEqual(committed.task.spoilerLock, {
 				state: "locked",
@@ -883,6 +935,7 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 			const rawDraftsDisk = fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8");
 			assert.equal(rawDraftsDisk.includes(SECRET_SOLUTION), false);
 			assert.equal(rawDraftsDisk.includes(SECRET_SCHEME), false);
+			assert.equal(rawDraftsDisk.includes(PNG_1X1_DATA_URI), false);
 
 			const idempotentCommit = await harness.call<CommitParserDraftOutput>("commit-parser-draft", {
 				draftId: started.draft.id,
@@ -952,13 +1005,12 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 				expectedRevision: thirdDraft.state.revisions.drafts,
 			});
 			assert.equal(
-				discarded.state.drafts.find((d) => d.id === thirdDraft.draft.id)?.status,
-				"discarded",
+				discarded.state.drafts.find((d) => d.id === thirdDraft.draft.id),
+				undefined,
 			);
-			assert.equal(
-				fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8").includes(SECRET_SOLUTION),
-				false,
-			);
+			const draftsDiskAfterDiscard = fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8");
+			assert.equal(draftsDiskAfterDiscard.includes(thirdDraft.draft.id), false);
+			assert.equal(draftsDiskAfterDiscard.includes(SECRET_SOLUTION), false);
 			await assert.rejects(
 				() =>
 					harness.call("commit-parser-draft", {
@@ -970,7 +1022,7 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 						expectedDraftsRevision: discarded.state.revisions.drafts,
 						expectedTasksRevision: discarded.state.revisions.tasks,
 					}),
-				/cannot be committed.*discarded/i,
+				/not found/i,
 			);
 
 			const clearedOverride = await harness.call<StateMutationOutput>("save-settings", {
@@ -1014,6 +1066,7 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 			);
 
 			harness.setCatalog(makeCatalog());
+			const draftsCountBeforeSyncFail = clearedOverride.state.drafts.length;
 			workerHub.nextStartError = new Error("Worker queue saturated");
 			await assert.rejects(
 				() =>
@@ -1022,13 +1075,169 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 						sourceKind: "curated_external",
 						originFormat: "markdown",
 						rawStatementMarkdown: "Will hit synchronous worker start failure.",
+						spoilerVault: { referenceSolution: SECRET_SOLUTION },
 						expectedRevision: clearedOverride.state.revisions.drafts,
 					}),
 				/Worker queue saturated/i,
 			);
 			const afterSyncFail = await harness.call<StudioState>("get-state");
-			assert.equal(afterSyncFail.drafts.at(-1)?.status, "failed");
-			assert.match(afterSyncFail.drafts.at(-1)?.error ?? "", /Worker queue saturated/);
+			assert.equal(afterSyncFail.drafts.length, draftsCountBeforeSyncFail);
+			const draftsDiskAfterSyncFail = fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8");
+			assert.equal(draftsDiskAfterSyncFail.includes("Will hit synchronous worker start failure."), false);
+			assert.equal(draftsDiskAfterSyncFail.includes(SECRET_SOLUTION), false);
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("omits raw inference options for Antigravity parser models, rejects failed requestId reuse, and recovers idempotently when commit crashes after writing tasks.json", async () => {
+		const dataDir = makeTempDir();
+		const workerHub = new FakeWorkerHub();
+		const antigravityCatalog = makeCatalog({
+			models: [
+				{
+					id: "gemini-2.5-pro",
+					name: "Antigravity Gemini 2.5 Pro",
+					provider: "antigravity",
+					reasoning: true,
+					input: ["text", "image"],
+					supportedLevels: ["off", "low", "medium", "high"],
+					cost: null,
+					contextWindow: null,
+					maxTokens: null,
+				},
+			],
+			providers: [{ id: "antigravity", envVar: "", keyPresent: true }],
+			slots: {
+				strong: { model: { provider: "antigravity", id: "gemini-2.5-pro" }, thinkingLevel: "high" },
+				cheap: { model: { provider: "antigravity", id: "gemini-2.5-pro" }, thinkingLevel: "low" },
+				vision: { model: { provider: "antigravity", id: "gemini-2.5-pro" } },
+			},
+		});
+
+		const pluginValidationUrl = pathToFileURL(
+			path.resolve(import.meta.dirname, "../../../src/core/plugin-validation.ts"),
+		).href;
+		const { validatePluginInferenceOptions } = (await import(pluginValidationUrl)) as {
+			validatePluginInferenceOptions: (
+				value: Record<string, unknown> | undefined,
+			) => Record<string, unknown>;
+		};
+
+		const harness = createHarness({
+			dataDirectory: dataDir,
+			catalog: antigravityCatalog,
+			workerHub,
+		});
+		try {
+			const initial = await harness.call<StudioState>("get-state");
+			const agyDraft = await harness.call<StartParserDraftOutput>("start-parser-draft", {
+				preferredTrackId: "IMO",
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				rawStatementMarkdown: "Prove that there are infinitely many primes.",
+				requestId: "req-agy-1",
+				expectedRevision: initial.revisions.drafts,
+			});
+			const agyCall = workerHub.startCalls[0]!;
+			assert.equal(agyCall.options.model.provider, "antigravity");
+			assert.equal(agyCall.options.options, undefined);
+			const validatedOptions = validatePluginInferenceOptions(
+				agyCall.options.options as Record<string, unknown> | undefined,
+			);
+			assert.equal(
+				Object.keys(validatedOptions).some((key) => key !== "reasoning"),
+				false,
+				"Antigravity parser calls must pass no raw inference options other than reasoning",
+			);
+
+			workerHub.fail(agyDraft.draft.workerTaskId!, "Transient model error");
+			await flush();
+			const failedState = await harness.call<StudioState>("get-state");
+			assert.equal(
+				failedState.drafts.find((d) => d.id === agyDraft.draft.id)?.status,
+				"failed",
+			);
+
+			await assert.rejects(
+				() =>
+					harness.call("start-parser-draft", {
+						preferredTrackId: "IMO",
+						sourceKind: "curated_external",
+						originFormat: "markdown",
+						rawStatementMarkdown: "Prove that there are infinitely many primes.",
+						requestId: "req-agy-1",
+						expectedRevision: failedState.revisions.drafts,
+					}),
+				/new requestId/i,
+			);
+
+			const crashDraft = await harness.call<StartParserDraftOutput>("start-parser-draft", {
+				preferredTrackId: "IPhO",
+				sourceKind: "curated_external",
+				originFormat: "pdf",
+				rawStatementMarkdown: "Crash recovery test statement.",
+				diagrams: [
+					{ id: "d1", src: PNG_1X1_DATA_URI, mimeType: "image/png", caption: "Crash diagram" },
+				],
+				spoilerVault: { referenceSolution: SECRET_SOLUTION },
+				requestId: "req-crash-1",
+				expectedRevision: failedState.revisions.drafts,
+			});
+			await workerHub.succeed(crashDraft.draft.workerTaskId!, {
+				title: "Crash Recovery Pendulum",
+				statement: "A pendulum swings with small amplitude.",
+				suggestedTrackId: "IPhO",
+				suggestedTier: "T3",
+				syllabusNodeIds: ["ipho-mech-cons"],
+				subparts: [],
+				warnings: [],
+			});
+			await flush();
+
+			const preCrashState = await harness.call<StudioState>("get-state");
+			const stores = createOlympiadStores(dataDir);
+			const preCrashDisk = stores.loadAll();
+			const preWrittenTask = createTaskRecord({
+				id: crashDraft.draft.targetTaskId,
+				trackId: "IPhO",
+				tier: "T3",
+				title: "Crash Recovery Pendulum",
+				statement: "A pendulum swings with small amplitude.",
+				syllabusNodeIds: ["ipho-mech-cons"],
+				diagrams: [
+					{ id: "d1", src: PNG_1X1_DATA_URI, mimeType: "image/png", caption: "Crash diagram" },
+				],
+				sourceKind: "curated_external",
+				originFormat: "pdf",
+				soloMinutes: 60,
+				spoilerVault: { referenceSolution: SECRET_SOLUTION },
+				createdAt: new Date().toISOString(),
+				syllabi: preCrashDisk.syllabus.value,
+			});
+			stores.tasks.write(preCrashDisk.tasks.revision, [...preCrashDisk.tasks.value, preWrittenTask]);
+
+			const recoveredCommit = await harness.call<CommitParserDraftOutput>("commit-parser-draft", {
+				draftId: crashDraft.draft.id,
+				trackId: "IPhO",
+				tier: "T3",
+				title: "Crash Recovery Pendulum",
+				statement: "A pendulum swings with small amplitude.",
+				syllabusNodeIds: ["ipho-mech-cons"],
+				expectedDraftsRevision: preCrashState.revisions.drafts,
+				expectedTasksRevision: preCrashState.revisions.tasks,
+			});
+			assert.equal(recoveredCommit.task.id, crashDraft.draft.targetTaskId);
+			assert.equal(recoveredCommit.draft.status, "committed");
+			assert.deepEqual(recoveredCommit.draft.diagrams, []);
+			assert.equal(
+				recoveredCommit.state.tasks.filter((t) => t.id === crashDraft.draft.targetTaskId).length,
+				1,
+			);
+			const rawDraftsAfterRecovery = fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8");
+			assert.equal(rawDraftsAfterRecovery.includes(SECRET_SOLUTION), false);
+			assert.equal(rawDraftsAfterRecovery.includes(PNG_1X1_DATA_URI), false);
 		} finally {
 			await harness.deactivate();
 			cleanupDir(dataDir);

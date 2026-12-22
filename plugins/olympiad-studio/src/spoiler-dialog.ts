@@ -148,8 +148,8 @@ export function openSpoilerUnlockDialog(deps: SpoilerUnlockDialogDeps): void {
 						);
 						if (dialogSignal.aborted) return;
 						pending = null;
-						publish(result.state);
 						onUnlocked(task.id);
+						publish(result.state);
 						close();
 					}),
 					stepSignal,

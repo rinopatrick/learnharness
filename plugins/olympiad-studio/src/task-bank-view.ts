@@ -12,7 +12,7 @@ import {
 	type TrackId,
 } from "./domain.ts";
 import { lockIcon, uploadIcon } from "./icon.ts";
-import type { ReadTaskSpoilerOutput, StudioState } from "./protocol.ts";
+import type { ReadTaskSpoilerOutput, StateMutationOutput, StudioState } from "./protocol.ts";
 import { openSpoilerUnlockDialog } from "./spoiler-dialog.ts";
 import {
 	TASK_PROVENANCES,
@@ -45,6 +45,7 @@ export interface TaskBankViewDeps {
 	publish: (next: StudioState) => void;
 	signal: AbortSignal;
 	onOpenImport: () => void;
+	onResumeDraft: (draftId: string) => void;
 }
 
 export interface TaskBankController {
@@ -78,9 +79,18 @@ function provenancePillClass(provenance: TaskProvenance): string {
 }
 
 export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
-	const { ctx, getSnapshot, publish, signal, onOpenImport } = deps;
+	const { ctx, getSnapshot, publish, signal, onOpenImport, onResumeDraft } = deps;
 
 	const root = el("div", "os-task-bank");
+	const draftsBanner = el("section", "os-pending-drafts");
+	draftsBanner.setAttribute("aria-label", "Pending AI Parser Drafts");
+	draftsBanner.hidden = true;
+	const draftsHeading = el("h3", "os-section-heading", "Pending AI Parser Drafts");
+	const draftsError = el("p", "os-error");
+	draftsError.setAttribute("role", "alert");
+	const draftsList = el("div", "os-pending-draft-list");
+	draftsBanner.append(draftsHeading, draftsError, draftsList);
+
 	const filtersBar = el("div", "os-task-filters");
 
 	const searchInput = el("input", "os-input");
@@ -149,7 +159,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	detailPanel.setAttribute("aria-label", "Task details");
 
 	mainGrid.append(listPanel, detailPanel);
-	root.append(filtersBar, summaryLine, mainGrid);
+	root.append(draftsBanner, filtersBar, summaryLine, mainGrid);
 
 	let currentState: StudioState | null = null;
 	let selectedTaskId: string | null = null;
@@ -163,11 +173,38 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 
 	let lastSyllabusRev = -1;
 	let lastSyllabusTrackKey: TrackId | "ALL" | null = null;
+	let lastRenderedRevs: {
+		tasks: number;
+		attempts: number;
+		syllabus: number;
+		drafts: number;
+		tasksCount: number;
+		draftsCount: number;
+	} | null = null;
+	let draftsScope = lifetime(signal);
 	let listScope = lifetime(signal);
 	let detailScope = lifetime(signal);
 
 	const revealedSpoilers = new Map<string, RevealedSpoilerPayload>();
 	const inFlightSpoilers = new Map<string, Promise<RevealedSpoilerPayload>>();
+
+	function spoilerCacheKey(task: Pick<PublicTaskView, "id" | "updatedAt">): string {
+		return `${task.id}:${task.updatedAt}`;
+	}
+
+	function invalidateSpoilerCacheForTask(taskId: string): void {
+		const prefix = `${taskId}:`;
+		for (const key of [...revealedSpoilers.keys()]) {
+			if (key.startsWith(prefix)) {
+				revealedSpoilers.delete(key);
+			}
+		}
+		for (const key of [...inFlightSpoilers.keys()]) {
+			if (key.startsWith(prefix)) {
+				inFlightSpoilers.delete(key);
+			}
+		}
+	}
 
 	function buildFilterCriteria(): TaskFilterCriteria {
 		const criteria: TaskFilterCriteria = {};
@@ -299,25 +336,104 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		{ signal },
 	);
 
-	function fetchRevealedSpoiler(taskId: string): Promise<RevealedSpoilerPayload> {
-		const cached = revealedSpoilers.get(taskId);
+	function fetchRevealedSpoiler(
+		task: Pick<PublicTaskView, "id" | "updatedAt">,
+	): Promise<RevealedSpoilerPayload> {
+		const key = spoilerCacheKey(task);
+		const cached = revealedSpoilers.get(key);
 		if (cached) return Promise.resolve(cached);
-		const pending = inFlightSpoilers.get(taskId);
+		const pending = inFlightSpoilers.get(key);
 		if (pending) return pending;
 
 		const promise = ctx
-			.call<ReadTaskSpoilerOutput>("read-task-spoiler", { taskId })
+			.call<ReadTaskSpoilerOutput>("read-task-spoiler", { taskId: task.id })
 			.then((res) => {
-				revealedSpoilers.set(taskId, res.spoiler);
+				invalidateSpoilerCacheForTask(task.id);
+				revealedSpoilers.set(key, res.spoiler);
 				return res.spoiler;
 			})
 			.finally(() => {
-				if (inFlightSpoilers.get(taskId) === promise) {
-					inFlightSpoilers.delete(taskId);
+				if (inFlightSpoilers.get(key) === promise) {
+					inFlightSpoilers.delete(key);
 				}
 			});
-		inFlightSpoilers.set(taskId, promise);
+		inFlightSpoilers.set(key, promise);
 		return promise;
+	}
+
+	function renderDraftsBanner(): void {
+		draftsScope.abort();
+		draftsScope = lifetime(signal);
+		const draftsSignal = draftsScope.signal;
+		draftsList.replaceChildren();
+		draftsError.textContent = "";
+
+		if (!currentState || currentState.drafts.length === 0) {
+			draftsBanner.hidden = true;
+			return;
+		}
+
+		draftsBanner.hidden = false;
+		draftsHeading.textContent = `Pending AI Parser Drafts (${currentState.drafts.length})`;
+
+		for (const draft of currentState.drafts) {
+			const row = el("div", "os-pending-draft-row");
+			row.dataset.osDraftId = draft.id;
+
+			const meta = el("div", "os-pending-draft-meta");
+			const displayTitle =
+				draft.proposal?.title || draft.importedFileName || draft.sourceCitation || "Untitled draft";
+			const displayTrack = draft.proposal?.suggestedTrackId ?? draft.preferredTrackId;
+			meta.append(
+				el("span", "os-pending-draft-title", displayTitle),
+				el("span", "os-pill", displayTrack),
+				el("span", "os-pill", draft.status),
+			);
+			if (draft.hasReferenceSolution || draft.hasMarkingScheme) {
+				meta.append(el("span", "os-pill os-pill-locked", "Spoiler concealed"));
+			}
+
+			const rowActions = el("div", "os-actions");
+			const resumeLabel = draft.status === "ready" ? "Review & Confirm" : "View status";
+			mountButton(
+				ctx.ui,
+				rowActions,
+				resumeLabel,
+				() => {
+					onResumeDraft(draft.id);
+				},
+				draftsSignal,
+				{ variant: draft.status === "ready" ? "default" : "outline" },
+			);
+			mountButton(
+				ctx.ui,
+				rowActions,
+				"Discard",
+				async () => {
+					const latest = getSnapshot();
+					if (!latest || signal.aborted) return;
+					draftsError.textContent = "";
+					try {
+						const result = await ctx.call<StateMutationOutput>("discard-parser-draft", {
+							draftId: draft.id,
+							expectedRevision: latest.revisions.drafts,
+						});
+						if (!signal.aborted) {
+							publish(result.state);
+						}
+					} catch (cause) {
+						if (!signal.aborted) {
+							draftsError.textContent = errorMessage(cause);
+						}
+					}
+				},
+				draftsSignal,
+				{ variant: "ghost" },
+			);
+
+			row.append(meta, rowActions);
+			draftsList.append(row);
+		}
 	}
 
 	function updateRowHighlights(): void {
@@ -373,6 +489,19 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		}
 
 		header.append(badges);
+
+		const attemptStats = el("div", "os-attempt-stats");
+		attemptStats.append(
+			el("span", "os-attempt-stat", `Blind solo attempts: ${task.blindSoloAttemptCount}`),
+			el("span", "os-attempt-stat", `Re-attempts (after solution): ${task.reAttemptCount}`),
+		);
+		if (task.solutionViewedAt !== null) {
+			attemptStats.append(
+				el("span", "os-attempt-stat", `Solution viewed: ${task.solutionViewedAt}`),
+			);
+		}
+		header.append(attemptStats);
+
 		detailPanel.append(header);
 
 		const statementSection = el("section", "os-task-detail-section");
@@ -510,11 +639,8 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 							hasMarkingScheme: lockInfo.hasMarkingScheme,
 						},
 						onUnlocked: (unlockedTaskId) => {
-							revealedSpoilers.delete(unlockedTaskId);
-							if (selectedTaskId !== unlockedTaskId) {
-								selectedTaskId = unlockedTaskId;
-								render();
-							}
+							invalidateSpoilerCacheForTask(unlockedTaskId);
+							selectedTaskId = unlockedTaskId;
 						},
 					});
 				},
@@ -560,12 +686,12 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				}
 			};
 
-			const cached = revealedSpoilers.get(task.id);
+			const cached = revealedSpoilers.get(spoilerCacheKey(task));
 			if (cached) {
 				renderRevealed(cached);
 			} else {
 				contentHost.append(el("p", "os-muted", "Loading revealed solution..."));
-				void fetchRevealedSpoiler(task.id).then(
+				void fetchRevealedSpoiler(task).then(
 					(spoiler) => {
 						renderRevealed(spoiler);
 					},
@@ -583,6 +709,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 
 	function render(): void {
 		if (signal.aborted || !currentState) return;
+		renderDraftsBanner();
 		rebuildSyllabusOptions(currentState.syllabi, currentState.revisions.syllabus);
 
 		const total = currentState.tasks.length;
@@ -658,7 +785,25 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	return {
 		element: root,
 		update(state: StudioState): void {
+			const unchanged =
+				currentState !== null &&
+				lastRenderedRevs !== null &&
+				lastRenderedRevs.tasks === state.revisions.tasks &&
+				lastRenderedRevs.attempts === state.revisions.attempts &&
+				lastRenderedRevs.syllabus === state.revisions.syllabus &&
+				lastRenderedRevs.drafts === state.revisions.drafts &&
+				lastRenderedRevs.tasksCount === state.tasks.length &&
+				lastRenderedRevs.draftsCount === state.drafts.length;
 			currentState = state;
+			if (unchanged) return;
+			lastRenderedRevs = {
+				tasks: state.revisions.tasks,
+				attempts: state.revisions.attempts,
+				syllabus: state.revisions.syllabus,
+				drafts: state.revisions.drafts,
+				tasksCount: state.tasks.length,
+				draftsCount: state.drafts.length,
+			};
 			render();
 		},
 		selectTask(taskId: string, options?: { resetFiltersIfHidden?: boolean }): void {

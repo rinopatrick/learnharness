@@ -60,7 +60,7 @@ const ROLE_META: readonly RoleMeta[] = [
 	{
 		role: "coach",
 		title: "Coach & Critique model",
-		description: "Used for proof critique, Socratic coaching, and deep problem evaluation.",
+		description: "Used for proof critique, Socratic coaching, and deep Task evaluation.",
 	},
 	{
 		role: "parser",
@@ -113,7 +113,7 @@ export function mountSettingsView(
 	const generalSection = el("section", "os-settings-section");
 	const modelSection = el("section", "os-settings-section os-model-settings");
 	modelSection.append(
-		el("h3", "os-settings-heading", "Model Slot Overrides"),
+		el("h3", "os-settings-heading", "Model Role Overrides"),
 		el(
 			"p",
 			"os-muted",
@@ -172,7 +172,6 @@ export function mountSettingsView(
 	}
 
 	modelSection.append(routingNote, modelRolesContainer);
-	// Keep generalSection visually before modelSection in DOM order.
 	body.append(generalSection, modelSection);
 
 	root.append(recovery.element, errorEl, body);
@@ -182,8 +181,10 @@ export function mountSettingsView(
 	let currentState: StudioState | null = null;
 	let routingState: ModelRoutingStateOutput | null = null;
 	let routingAttempted = false;
+	let routingRefreshing = false;
 	let routingFetchSeq = 0;
 	let lastSettingsRevForRouting = -1;
+	let hadLoadError = false;
 	const overrideDraft = new Set<OlympiadModelRole>();
 
 	const disposeRolePickers = (role: OlympiadModelRole): void => {
@@ -352,12 +353,25 @@ export function mountSettingsView(
 		routing: ModelRoutingStateOutput | null,
 	): { text: string; warn: boolean } {
 		const slotName = OLYMPIAD_ROLE_DEFAULT_SLOTS[role];
+		if (routingRefreshing) {
+			if (pin !== null) {
+				const thinking = pin.thinkingLevel ? ` · Thinking level: ${pin.thinkingLevel}` : "";
+				return {
+					text: `Override active: ${pin.provider}/${pin.id}${thinking} · Refreshing status...`,
+					warn: false,
+				};
+			}
+			return {
+				text: `Refreshing host "${slotName}" slot status...`,
+				warn: false,
+			};
+		}
 		const resolved = routing?.resolved[role];
 		if (pin !== null) {
 			if (resolved && !resolved.ok) {
 				return { text: resolved.message, warn: true };
 			}
-			const thinking = pin.thinkingLevel ? ` · thinking: ${pin.thinkingLevel}` : "";
+			const thinking = pin.thinkingLevel ? ` · Thinking level: ${pin.thinkingLevel}` : "";
 			return {
 				text: `Override active: ${pin.provider}/${pin.id}${thinking}`,
 				warn: false,
@@ -371,7 +385,7 @@ export function mountSettingsView(
 		}
 		if (resolved?.ok) {
 			const thinking = resolved.spec.thinkingLevel
-				? ` · thinking: ${resolved.spec.thinkingLevel}`
+				? ` · Thinking level: ${resolved.spec.thinkingLevel}`
 				: "";
 			return {
 				text: `Following host "${slotName}" slot: ${resolved.spec.provider}/${resolved.spec.id}${thinking}`,
@@ -543,17 +557,22 @@ export function mountSettingsView(
 		if (signal.aborted) return;
 		const seq = ++routingFetchSeq;
 		routingAttempted = true;
+		routingRefreshing = true;
+		if (routingState !== null) {
+			renderModelRoles();
+		}
 		void ctx
 			.call<ModelRoutingStateOutput>("get-model-routing")
 			.then((result) => {
 				if (signal.aborted || seq !== routingFetchSeq) return;
+				routingRefreshing = false;
 				routingState = result;
 				renderModelRoles();
 			})
 			.catch(() => {
 				if (signal.aborted || seq !== routingFetchSeq) return;
+				routingRefreshing = false;
 				routingState = null;
-				// Surface unavailable catalog as a non-alert note so Settings recovery alerts remain empty.
 				routingNote.textContent =
 					"Host model catalog is unavailable right now. Olympiad Studio roles follow host slots (strong, cheap, vision) by default.";
 				routingNote.hidden = false;
@@ -568,6 +587,7 @@ export function mountSettingsView(
 		if (signal.aborted) return;
 		if (loadError !== null || !state) {
 			currentState = null;
+			hadLoadError = true;
 			body.hidden = true;
 			errorEl.textContent = "";
 			recovery.show(loadError ?? "Unable to load Olympiad Studio settings.");
@@ -576,10 +596,10 @@ export function mountSettingsView(
 		currentState = state;
 		recovery.hide();
 		body.hidden = false;
-		errorEl.textContent = "";
-
-		// Mount role follow-toggle rows before general rows so general rows remain the last settings-rows handle.
-		ensureRoleToggleHandles(state.settings);
+		if (hadLoadError) {
+			hadLoadError = false;
+			errorEl.textContent = "";
+		}
 
 		const rows = buildSettingsRows(state.settings);
 		if (!rowsHandle) {
@@ -588,12 +608,15 @@ export function mountSettingsView(
 			rowsHandle.update({ rows });
 		}
 
-		if (routingState !== null) {
-			renderModelRoles();
-		}
-		if (!routingAttempted || (routingState !== null && state.revisions.settings !== lastSettingsRevForRouting)) {
+		ensureRoleToggleHandles(state.settings);
+
+		const needsRoutingRefresh =
+			!routingAttempted || state.revisions.settings !== lastSettingsRevForRouting;
+		if (needsRoutingRefresh) {
 			lastSettingsRevForRouting = state.revisions.settings;
 			refreshRouting();
+		} else if (routingState !== null) {
+			renderModelRoles();
 		}
 	}, signal);
 

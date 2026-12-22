@@ -158,7 +158,6 @@ describe("Olympiad Studio model-slot routing", () => {
 			});
 		}
 
-		// Coach still uses host strong slot when only parser is overridden.
 		const coachRes = resolveModelForRole("coach", settingsWithOverride, catalog);
 		assert.equal(coachRes.ok, true);
 		if (coachRes.ok) {
@@ -166,7 +165,6 @@ describe("Olympiad Studio model-slot routing", () => {
 			assert.equal(coachRes.spec.id, "claude-opus-4-6");
 		}
 
-		// Broken override MUST NOT fall back to the valid host slot!
 		const brokenOverrideSettings = {
 			modelOverrides: {
 				...defaultModelOverrides(),
@@ -244,7 +242,6 @@ describe("Olympiad Studio model-slot routing", () => {
 			assert.equal(badThinking.code, "thinking_level_unsupported");
 		}
 
-		// Text-only gpt-5-mini works for parser but MUST be rejected for vision.
 		const textOnlyVision = resolveModelForRole(
 			"vision",
 			{
@@ -271,6 +268,46 @@ describe("Olympiad Studio model-slot routing", () => {
 		if (!slotVisionFailure.ok) {
 			assert.equal(slotVisionFailure.code, "vision_not_supported");
 			assert.equal(slotVisionFailure.source, "host_slot");
+		}
+	});
+
+	test("reports provider_key_missing when real host catalog omits models for an unkeyed provider", () => {
+		const base = makeCatalog();
+		const realHostCatalog = makeCatalog({
+			models: base.models.filter((entry) => entry.provider !== "mistral"),
+			slots: {
+				...base.slots,
+				cheap: { model: { provider: "mistral", id: "mistral-large-latest" } },
+			},
+			providers: [
+				{ id: "anthropic", envVar: "ANTHROPIC_API_KEY", keyPresent: true },
+				{ id: "openai", envVar: "OPENAI_API_KEY", keyPresent: true },
+				{ id: "google", envVar: "GEMINI_API_KEY", keyPresent: true },
+				{ id: "mistral", envVar: "MISTRAL_API_KEY", keyPresent: false },
+			],
+		});
+
+		const slotRes = resolveModelForRole("parser", defaultSettings(), realHostCatalog);
+		assert.equal(slotRes.ok, false);
+		if (!slotRes.ok) {
+			assert.equal(slotRes.code, "provider_key_missing");
+			assert.equal(slotRes.source, "host_slot");
+		}
+
+		const overrideRes = resolveModelForRole(
+			"coach",
+			{
+				modelOverrides: {
+					...defaultModelOverrides(),
+					coach: { provider: "mistral", id: "mistral-large-latest" },
+				},
+			},
+			realHostCatalog,
+		);
+		assert.equal(overrideRes.ok, false);
+		if (!overrideRes.ok) {
+			assert.equal(overrideRes.code, "provider_key_missing");
+			assert.equal(overrideRes.source, "override");
 		}
 	});
 });

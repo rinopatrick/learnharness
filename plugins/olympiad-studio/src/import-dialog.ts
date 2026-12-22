@@ -54,19 +54,20 @@ export interface ImportDialogDeps {
 	observe: (observer: StateObserver, signal: AbortSignal) => void;
 	parentSignal: AbortSignal;
 	initialTrackId: TrackId;
+	resumeDraftId?: string;
 	onImported: (taskId: string, trackId: TrackId) => void;
 }
 
 type ImportStage = "source" | "parsing" | "confirm";
+type SpoilerFieldKind = "referenceSolution" | "markingScheme";
 
-interface ConcealedSpoilerState {
-	referenceSolution: string;
-	referenceSolutionConcealed: boolean;
-	referenceSolutionLabel: string | null;
-	markingScheme: string;
-	markingSchemeConcealed: boolean;
-	markingSchemeLabel: string | null;
+interface ConcealedSpoilerField {
+	text: string;
+	concealed: boolean;
+	label: string | null;
 }
+
+type ConcealedSpoilerState = Record<SpoilerFieldKind, ConcealedSpoilerField>;
 
 interface EditableSubpart {
 	id: string;
@@ -77,7 +78,7 @@ interface EditableSubpart {
 
 const IMPORT_SOURCE_KIND_OPTIONS: ReadonlyArray<{ value: TaskSourceKind; label: string }> = [
 	{ value: "curated_external", label: "Curated external olympiad archive" },
-	{ value: "general_textbook", label: "General / textbook problem (T1-T2 only)" },
+	{ value: "general_textbook", label: "General / textbook Task (T1-T2 only)" },
 ];
 
 const DIAGRAM_ACCEPT = ALLOWED_DIAGRAM_MIME_TYPES.join(",");
@@ -139,7 +140,16 @@ function flattenWithDepth(
 }
 
 export function openImportTaskDialog(deps: ImportDialogDeps): void {
-	const { ctx, getSnapshot, publish, observe, parentSignal, initialTrackId, onImported } = deps;
+	const {
+		ctx,
+		getSnapshot,
+		publish,
+		observe,
+		parentSignal,
+		initialTrackId,
+		resumeDraftId,
+		onImported,
+	} = deps;
 	if (parentSignal.aborted || ctx.signal.aborted) return;
 
 	openStudioDialog(
@@ -167,12 +177,8 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 
 			// Concealed spoiler text stays exclusively in closure memory outside Stage 2/3 DOM.
 			const concealedSpoiler: ConcealedSpoilerState = {
-				referenceSolution: "",
-				referenceSolutionConcealed: false,
-				referenceSolutionLabel: null,
-				markingScheme: "",
-				markingSchemeConcealed: false,
-				markingSchemeLabel: null,
+				referenceSolution: { text: "", concealed: false, label: null },
+				markingScheme: { text: "", concealed: false, label: null },
 			};
 
 			let activeDraftId: string | null = null;
@@ -191,23 +197,46 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 			const supportsDocuments = typeof ctx.documents?.toMarkdown === "function";
 
 			function nextDiagramId(): string {
-				diagramSeq += 1;
+				const used = new Set(diagrams.map((item) => item.id));
+				do {
+					diagramSeq += 1;
+				} while (used.has(`diag-${diagramSeq}`));
 				return `diag-${diagramSeq}`;
 			}
 
 			function nextSubpartId(): string {
-				subpartSeq += 1;
+				const used = new Set(confirmSubparts.map((part) => part.id));
+				do {
+					subpartSeq += 1;
+				} while (used.has(`part-${subpartSeq}`));
 				return `part-${subpartSeq}`;
 			}
 
 			function buildSpoilerVault(): TaskSpoilerVault | undefined {
-				const ref = concealedSpoiler.referenceSolution.trim();
-				const scheme = concealedSpoiler.markingScheme.trim();
+				const ref = concealedSpoiler.referenceSolution.text.trim();
+				const scheme = concealedSpoiler.markingScheme.text.trim();
 				if (!ref && !scheme) return undefined;
 				return {
 					...(ref ? { referenceSolution: ref } : {}),
 					...(scheme ? { markingScheme: scheme } : {}),
 				};
+			}
+
+			function concealPastedSpoilers(): void {
+				if (
+					concealedSpoiler.referenceSolution.text.trim().length > 0 &&
+					!concealedSpoiler.referenceSolution.concealed
+				) {
+					concealedSpoiler.referenceSolution.concealed = true;
+					concealedSpoiler.referenceSolution.label = "Pasted reference solution";
+				}
+				if (
+					concealedSpoiler.markingScheme.text.trim().length > 0 &&
+					!concealedSpoiler.markingScheme.concealed
+				) {
+					concealedSpoiler.markingScheme.concealed = true;
+					concealedSpoiler.markingScheme.label = "Pasted marking scheme";
+				}
 			}
 
 			function buildWorkspaceLinks(trackId: TrackId): TaskWorkspaceLinks | undefined {
@@ -225,11 +254,50 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 			function getSpoilerPresence(): { hasRef: boolean; hasScheme: boolean; hasAny: boolean } {
 				const hasRef = activeDraft
 					? activeDraft.hasReferenceSolution
-					: concealedSpoiler.referenceSolution.trim().length > 0;
+					: concealedSpoiler.referenceSolution.text.trim().length > 0;
 				const hasScheme = activeDraft
 					? activeDraft.hasMarkingScheme
-					: concealedSpoiler.markingScheme.trim().length > 0;
+					: concealedSpoiler.markingScheme.text.trim().length > 0;
 				return { hasRef, hasScheme, hasAny: hasRef || hasScheme };
+			}
+
+			async function discardActiveDraftBestEffort(): Promise<void> {
+				const draftIdToDiscard = activeDraftId;
+				if (!draftIdToDiscard) return;
+				const latest = getSnapshot();
+				if (!latest || !latest.drafts.some((entry) => entry.id === draftIdToDiscard)) return;
+				try {
+					const discarded = await ctx.call<StateMutationOutput>("discard-parser-draft", {
+						draftId: draftIdToDiscard,
+						expectedRevision: latest.revisions.drafts,
+					});
+					if (!dialogSignal.aborted) {
+						publish(discarded.state);
+					}
+				} catch {
+				}
+			}
+
+			function hydrateFromResumedDraft(draft: PublicParserDraftView): void {
+				activeDraftId = draft.id;
+				activeDraft = draft;
+				preferredTrackId = draft.preferredTrackId;
+				sourceKind = draft.sourceKind;
+				originFormat = draft.originFormat;
+				importedFileName = draft.importedFileName;
+				preferredTier = draft.preferredTier ?? "";
+				sourceCitation = draft.sourceCitation ?? "";
+				rawStatementMarkdown = draft.rawStatementMarkdown;
+				diagrams = draft.diagrams.map((d) => ({ ...d }));
+				ioiTestdataPath = draft.workspaceLinks?.ioiTestdataPath ?? "";
+				iaioWorkspacePath = draft.workspaceLinks?.iaioWorkspacePath ?? "";
+
+				if (draft.status === "ready") {
+					populateConfirmFromDraft(draft);
+					stage = "confirm";
+				} else {
+					stage = "parsing";
+				}
 			}
 
 			function populateConfirmFromDraft(draft: PublicParserDraftView): void {
@@ -470,9 +538,10 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					expectedRevision: latest.revisions.drafts,
 				});
 				if (dialogSignal.aborted) return;
-				publish(result.state);
+				concealPastedSpoilers();
 				activeDraftId = result.draft.id;
 				activeDraft = result.draft;
+				publish(result.state);
 
 				if (result.draft.status === "ready" && result.draft.proposal) {
 					populateConfirmFromDraft(result.draft);
@@ -571,6 +640,14 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					"input",
 					() => {
 						rawStatementMarkdown = statementTextarea.value;
+						if (rawStatementMarkdown.trim().length === 0) {
+							originFormat = "markdown";
+							importedFileName = undefined;
+							if (conversionNotices.length > 0) {
+								conversionNotices = [];
+								renderNotices();
+							}
+						}
 					},
 					{ signal },
 				);
@@ -637,11 +714,13 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					),
 				);
 
-				let refTextareaRef: HTMLTextAreaElement | null = null;
-				let schemeTextareaRef: HTMLTextAreaElement | null = null;
+				const textareaRefs: Record<SpoilerFieldKind, HTMLTextAreaElement | null> = {
+					referenceSolution: null,
+					markingScheme: null,
+				};
 
 				const mountConcealedField = (
-					kind: "referenceSolution" | "markingScheme",
+					kind: SpoilerFieldKind,
 					labelText: string,
 					uploadLabel: string,
 					clearLabel: string,
@@ -657,24 +736,16 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 						const fieldSignal = fieldScope.signal;
 						fieldWrap.replaceChildren();
 
-						const isConcealed =
-							kind === "referenceSolution"
-								? concealedSpoiler.referenceSolutionConcealed
-								: concealedSpoiler.markingSchemeConcealed;
-						const concealedLabel =
-							kind === "referenceSolution"
-								? concealedSpoiler.referenceSolutionLabel
-								: concealedSpoiler.markingSchemeLabel;
+						const entry = concealedSpoiler[kind];
 
-						if (isConcealed) {
-							if (kind === "referenceSolution") refTextareaRef = null;
-							else schemeTextareaRef = null;
+						if (entry.concealed) {
+							textareaRefs[kind] = null;
 							const chip = el("div", "os-spoiler-concealed-chip");
 							chip.append(
 								el(
 									"span",
 									undefined,
-									`Attached: ${concealedLabel || labelText} (concealed behind Spoiler Lock)`,
+									`Attached: ${entry.label || labelText} (concealed behind Spoiler Lock)`,
 								),
 							);
 							mountButton(
@@ -682,15 +753,9 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 								chip,
 								clearLabel,
 								() => {
-									if (kind === "referenceSolution") {
-										concealedSpoiler.referenceSolution = "";
-										concealedSpoiler.referenceSolutionConcealed = false;
-										concealedSpoiler.referenceSolutionLabel = null;
-									} else {
-										concealedSpoiler.markingScheme = "";
-										concealedSpoiler.markingSchemeConcealed = false;
-										concealedSpoiler.markingSchemeLabel = null;
-									}
+									entry.text = "";
+									entry.concealed = false;
+									entry.label = null;
 									renderField();
 								},
 								fieldSignal,
@@ -710,24 +775,16 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 						const textarea = el("textarea", "os-input");
 						textarea.name = textareaName;
 						textarea.placeholder = `Paste ${labelText.toLowerCase()} or upload PDF / Markdown...`;
-						textarea.value =
-							kind === "referenceSolution"
-								? concealedSpoiler.referenceSolution
-								: concealedSpoiler.markingScheme;
+						textarea.value = entry.text;
 						textarea.addEventListener(
 							"input",
 							() => {
-								if (kind === "referenceSolution") {
-									concealedSpoiler.referenceSolution = textarea.value;
-								} else {
-									concealedSpoiler.markingScheme = textarea.value;
-								}
+								entry.text = textarea.value;
 							},
 							{ signal: fieldSignal },
 						);
 
-						if (kind === "referenceSolution") refTextareaRef = textarea;
-						else schemeTextareaRef = textarea;
+						textareaRefs[kind] = textarea;
 
 						mountButton(
 							ctx.ui,
@@ -760,15 +817,9 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 										if (converted.markdown.trim().length === 0) {
 											throw new Error(`${labelText} file did not contain any text.`);
 										}
-										if (kind === "referenceSolution") {
-											concealedSpoiler.referenceSolution = converted.markdown;
-											concealedSpoiler.referenceSolutionConcealed = true;
-											concealedSpoiler.referenceSolutionLabel = converted.name || file.name;
-										} else {
-											concealedSpoiler.markingScheme = converted.markdown;
-											concealedSpoiler.markingSchemeConcealed = true;
-											concealedSpoiler.markingSchemeLabel = converted.name || file.name;
-										}
+										entry.text = converted.markdown;
+										entry.concealed = true;
+										entry.label = converted.name || file.name;
 										textarea.value = "";
 										if (converted.notices.length > 0) {
 											conversionNotices = [...conversionNotices, ...converted.notices];
@@ -816,22 +867,11 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				const captureStage1Values = (): void => {
 					rawStatementMarkdown = statementTextarea.value;
 					sourceCitation = citationInput.value;
-					if (refTextareaRef) {
-						concealedSpoiler.referenceSolution = refTextareaRef.value;
+					if (textareaRefs.referenceSolution) {
+						concealedSpoiler.referenceSolution.text = textareaRefs.referenceSolution.value;
 					}
-					if (schemeTextareaRef) {
-						concealedSpoiler.markingScheme = schemeTextareaRef.value;
-					}
-				};
-
-				const concealPastedSpoilers = (): void => {
-					if (refTextareaRef && concealedSpoiler.referenceSolution.trim().length > 0) {
-						concealedSpoiler.referenceSolutionConcealed = true;
-						concealedSpoiler.referenceSolutionLabel = "Pasted reference solution";
-					}
-					if (schemeTextareaRef && concealedSpoiler.markingScheme.trim().length > 0) {
-						concealedSpoiler.markingSchemeConcealed = true;
-						concealedSpoiler.markingSchemeLabel = "Pasted marking scheme";
+					if (textareaRefs.markingScheme) {
+						concealedSpoiler.markingScheme.text = textareaRefs.markingScheme.value;
 					}
 				};
 
@@ -842,7 +882,6 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					run(async () => {
 						captureStage1Values();
 						await launchParserDraft();
-						concealPastedSpoilers();
 					}),
 					signal,
 					{ variant: "default" },
@@ -935,7 +974,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 								: "AI Parser Draft failed.";
 					statusEl.textContent = `AI Parser Draft status: ${draft.status}.`;
 					noteEl.textContent =
-						"You can retry parsing, edit the imported task manually while keeping any concealed spoilers, or return to the source step.";
+						"You can retry parsing, edit the imported task manually while keeping any concealed spoilers, or return to the input step.";
 					setError(draft.error || fallbackMessage);
 
 					if (mode !== "terminal") {
@@ -951,6 +990,10 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 							"Retry parsing",
 							run(async () => {
 								setError("");
+								await discardActiveDraftBestEffort();
+								if (dialogSignal.aborted) return;
+								activeDraftId = null;
+								activeDraft = null;
 								await launchParserDraft();
 							}),
 							btnSignal,
@@ -975,14 +1018,16 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 						mountButton(
 							ctx.ui,
 							actions,
-							"Back to source",
-							() => {
+							"Back to input",
+							run(async () => {
 								setError("");
+								await discardActiveDraftBestEffort();
+								if (dialogSignal.aborted) return;
 								activeDraftId = null;
 								activeDraft = null;
 								stage = "source";
 								renderStage();
-							},
+							}),
 							btnSignal,
 							{ variant: "outline" },
 						);
@@ -1415,14 +1460,16 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 				mountButton(
 					ctx.ui,
 					actions,
-					"Back to source",
-					() => {
+					"Back to input",
+					run(async () => {
 						setError("");
+						await discardActiveDraftBestEffort();
+						if (dialogSignal.aborted) return;
 						activeDraftId = null;
 						activeDraft = null;
 						stage = "source";
 						renderStage();
-					},
+					}),
 					signal,
 					{ variant: "outline" },
 				);
@@ -1444,6 +1491,13 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 					renderStage2(stageSignal);
 				} else {
 					renderStage3(stageSignal);
+				}
+			}
+
+			if (resumeDraftId) {
+				const resumed = getSnapshot()?.drafts.find((entry) => entry.id === resumeDraftId);
+				if (resumed) {
+					hydrateFromResumedDraft(resumed);
 				}
 			}
 

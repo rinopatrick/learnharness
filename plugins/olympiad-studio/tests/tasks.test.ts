@@ -533,16 +533,20 @@ describe("spoiler lock, public projection, attempt ledger, and status derivation
 		});
 		assert.equal(deriveTaskStatus(task, [a1Partial, a2WithHints, a3BlindSolo]), "blind_solo_solved");
 
-		// Unlocking after an already-completed blind solo solve preserves blind_solo_solved status.
 		const unlockedAfterSolve = unlockTaskSpoiler(task, T3);
 		assert.equal(deriveTaskStatus(unlockedAfterSolve, [a3BlindSolo]), "blind_solo_solved");
 
-		// Starting an attempt while in_progress takes precedence over previous completed attempts.
+		const unlockedAtExactSolve = unlockTaskSpoiler(task, T2);
+		assert.equal(deriveTaskStatus(unlockedAtExactSolve, [a3BlindSolo]), "blind_solo_solved");
+		assert.equal(deriveTaskStatus(unlockedAtExactSolve, [a2WithHints]), "solved_with_hints");
+
+		const unlockedBeforeHints = unlockTaskSpoiler(task, T1);
+		assert.equal(deriveTaskStatus(unlockedBeforeHints, [a2WithHints]), "needs_re_attempt");
+
 		const a4PostUnlock = createAttemptRecord(unlockedAfterSolve, { id: "att-4", createdAt: T3 });
 		assert.equal(a4PostUnlock.provenance, "re_attempt_after_solution");
 		assert.equal(deriveTaskStatus(unlockedAfterSolve, [a3BlindSolo, a4PostUnlock]), "in_progress");
 
-		// Unlocking mid-attempt downgrades completion provenance to re_attempt_after_solution.
 		const freshTask = createTaskRecord({
 			id: "task-mid-unlock",
 			trackId: "IMO",

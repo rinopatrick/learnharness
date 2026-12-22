@@ -146,6 +146,10 @@ export interface ParserRequestHashInput {
 	readonly importedFileName?: string;
 	readonly preferredTier?: TierId;
 	readonly rawStatementMarkdown: string;
+	readonly diagrams?: readonly TaskDiagramAttachment[];
+	readonly workspaceLinks?: TaskWorkspaceLinks;
+	readonly sourceCitation?: string;
+	readonly spoilerVault?: TaskSpoilerVault;
 	readonly model: {
 		readonly provider: string;
 		readonly id: string;
@@ -246,7 +250,7 @@ export const PARSER_WORKER_INSTRUCTIONS = [
 	"You are Olympiad Studio's task parser worker.",
 	"Convert raw imported competition or textbook Markdown into a clean structured task proposal and finish by calling submit_result.",
 	"Preserve mathematical notation, physical quantities, and algorithmic constraints accurately.",
-	"Extract multi-part tasks (such as IPhO A.1, A.2 or numbered sub-problems) into structured subparts with clean stable IDs, labels, prompts, and optional maxPoints.",
+	"Extract multi-part tasks (such as IPhO A.1, A.2 or numbered sub-parts) into structured subparts with clean stable IDs, labels, prompts, and optional maxPoints.",
 	"Select suggestedTrackId, suggestedTier, and syllabusNodeIds strictly from the supplied syllabus catalog.",
 	"Never invent, solve, hint at, or include reference solutions or marking schemes.",
 ].join("\n");
@@ -545,6 +549,27 @@ export function createParserWorkerDefinition(): PluginWorkerDefinition {
 }
 
 export function computeParserRequestHash(input: ParserRequestHashInput): string {
+	const diagramsDigest = (input.diagrams ?? []).map((diagram) => ({
+		id: diagram.id,
+		mimeType: diagram.mimeType,
+		caption: diagram.caption,
+		srcSha256: createHash("sha256").update(diagram.src, "utf8").digest("hex"),
+	}));
+	const hasSpoiler =
+		input.spoilerVault !== undefined &&
+		(input.spoilerVault.referenceSolution !== undefined ||
+			input.spoilerVault.markingScheme !== undefined);
+	const spoilerVaultSha256 = hasSpoiler
+		? createHash("sha256")
+				.update(
+					JSON.stringify({
+						referenceSolution: input.spoilerVault?.referenceSolution ?? null,
+						markingScheme: input.spoilerVault?.markingScheme ?? null,
+					}),
+					"utf8",
+				)
+				.digest("hex")
+		: null;
 	const canonical = JSON.stringify({
 		preferredTrackId: input.preferredTrackId,
 		sourceKind: input.sourceKind,
@@ -552,6 +577,13 @@ export function computeParserRequestHash(input: ParserRequestHashInput): string 
 		importedFileName: input.importedFileName ?? null,
 		preferredTier: input.preferredTier ?? null,
 		rawStatementMarkdown: input.rawStatementMarkdown,
+		diagrams: diagramsDigest,
+		workspaceLinks: {
+			ioiTestdataPath: input.workspaceLinks?.ioiTestdataPath ?? null,
+			iaioWorkspacePath: input.workspaceLinks?.iaioWorkspacePath ?? null,
+		},
+		sourceCitation: input.sourceCitation ?? null,
+		spoilerVaultSha256,
 		model: {
 			provider: input.model.provider,
 			id: input.model.id,

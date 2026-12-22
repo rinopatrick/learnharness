@@ -113,6 +113,19 @@ export function resolveModelForRole(
 	}
 
 	const sourceLabel = source === "override" ? "plugin override" : `host "${hostSlot}" slot`;
+	const providerRow = catalog.providers.find((provider) => provider.id === requested.provider);
+	if (!providerRow || providerRow.keyPresent !== true) {
+		return {
+			ok: false,
+			role,
+			hostSlot,
+			source,
+			code: "provider_key_missing",
+			message: `Provider "${requested.provider}" for Olympiad Studio "${role}" (${requested.provider}/${requested.id}, ${sourceLabel}) does not have an active credential/connection.`,
+			requested,
+		};
+	}
+
 	const entry = catalog.models.find(
 		(candidate) => candidate.provider === requested.provider && candidate.id === requested.id,
 	);
@@ -124,19 +137,6 @@ export function resolveModelForRole(
 			source,
 			code: "model_not_in_catalog",
 			message: `Configured model "${requested.provider}/${requested.id}" for Olympiad Studio "${role}" (${sourceLabel}) is not present in the host model catalog.`,
-			requested,
-		};
-	}
-
-	const providerRow = catalog.providers.find((provider) => provider.id === requested.provider);
-	if (!providerRow || providerRow.keyPresent !== true) {
-		return {
-			ok: false,
-			role,
-			hostSlot,
-			source,
-			code: "provider_key_missing",
-			message: `Provider "${requested.provider}" for Olympiad Studio "${role}" (${requested.provider}/${requested.id}, ${sourceLabel}) does not have an active credential/connection.`,
 			requested,
 		};
 	}

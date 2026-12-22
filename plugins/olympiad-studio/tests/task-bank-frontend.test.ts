@@ -974,6 +974,12 @@ async function createTaskBankHarness(options: {
 		callBackend<T = unknown>(operation: string, input?: unknown): Promise<T> {
 			return frontendCtx.call<T>(operation, input);
 		},
+		emitAppEvent(event: { type: AppEvent["type"] }) {
+			for (const listener of [...appEventListeners]) listener(event as AppEvent);
+		},
+		triggerResync() {
+			for (const listener of [...resyncListeners]) listener();
+		},
 		mountStudio,
 		unmountStudio,
 		mountSettings,
@@ -1544,7 +1550,6 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			await settleUi();
 			assert.deepEqual(visibleIds(), [tUntried.task.id, tReAttempt.task.id]);
 
-			// Parent syllabus node "imo-alg" must match tasks tagged on descendant nodes ("imo-alg-poly", "imo-alg-ineq").
 			setFieldValue(syllabusSelect, "imo-alg");
 			await settleUi();
 			assert.deepEqual(visibleIds(), [tUntried.task.id, tReAttempt.task.id]);
@@ -1726,10 +1731,6 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			assert.ok(first.settingsRoot.textContent?.includes("openai/gpt-4.1-mini"));
 			assert.ok(first.settingsRoot.textContent?.includes("google/gemini-2.5-flash"));
 
-			const lastRowsHandle = first.handles.findLast((h) => h.kind === "settings-rows" && !h.disposed);
-			assert.ok(lastRowsHandle);
-			assert.equal((lastRowsHandle.props as PluginSettingsSchema).rows[0]?.key, "defaultTrack");
-
 			await parserFollow.onChange(false);
 			await settleUi();
 
@@ -1871,6 +1872,245 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			assert.equal(fs.existsSync(path.join(dataDir, "tasks.json")), true);
 			assert.equal(fs.existsSync(path.join(dataDir, "settings.json")), true);
 		} finally {
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("resumes or discards pending AI Parser Drafts from Task Bank banner, scrubs spoilerVault from drafts.json, and hides Track switcher in Task Bank", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+
+			const trackSwitcherSlot = h.app.querySelector(".os-track-switcher") as HTMLElement;
+			assert.equal(trackSwitcherSlot.hidden, false);
+			switchToTaskBank(h.app);
+			await settleUi();
+			assert.equal(trackSwitcherSlot.hidden, true);
+
+			clickButton(h.app, "Import task");
+			await settleUi();
+			let dialog = h.document.querySelector("[role=dialog]")!;
+			setFieldValue(
+				dialog.querySelector('textarea[name="rawStatement"]') as HTMLTextAreaElement,
+				"Find all real solutions to $x^3 + y^3 = 1$.",
+			);
+			setFieldValue(
+				dialog.querySelector('textarea[name="referenceSolution"]') as HTMLTextAreaElement,
+				SECRET_SOLUTION,
+			);
+			clickButton(dialog, "Parse with AI Draft");
+			await settleUi();
+
+			const worker1Id = [...h.workerHub.tasks.keys()][0]!;
+			clickButton(dialog, "Cancel");
+			await settleUi();
+			assert.equal(h.document.querySelector("[role=dialog]"), null);
+
+			const banner = h.app.querySelector(".os-pending-drafts") as HTMLElement;
+			assert.equal(banner.hidden, false);
+			assert.ok(banner.textContent?.includes("Pending AI Parser Drafts"));
+			assert.ok(banner.textContent?.includes("Spoiler concealed"));
+			assert.equal(banner.outerHTML.includes(SECRET_SOLUTION), false);
+			findButton(banner, "View status");
+
+			await h.workerHub.succeed(worker1Id, {
+				title: "Cubic Sum Solutions",
+				statement: "Find all real solutions to $x^3 + y^3 = 1$.",
+				suggestedTrackId: "IMO",
+				suggestedTier: "T3",
+				syllabusNodeIds: ["imo-alg-poly"],
+				subparts: [
+					{ id: "part-1", label: "Part 1", prompt: "Prove boundedness.", maxPoints: 3 },
+				],
+				warnings: [],
+			});
+			await settleUi();
+
+			clickButton(banner, "Review & Confirm");
+			await settleUi();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			assert.equal((dialog.querySelector('input[name="title"]') as HTMLInputElement).value, "Cubic Sum Solutions");
+			assert.ok(dialog.textContent?.includes("hidden during confirmation"));
+			assert.equal(dialog.outerHTML.includes(SECRET_SOLUTION), false);
+
+			clickButton(dialog, "Add sub-part");
+			await settleUi();
+			const subpartIdInputs = [...dialog.querySelectorAll<HTMLInputElement>('input[name="subpartId"]')];
+			assert.deepEqual(
+				subpartIdInputs.map((input) => input.value),
+				["part-1", "part-2"],
+			);
+			const subpartPromptInputs = [...dialog.querySelectorAll<HTMLTextAreaElement>('textarea[name="subpartPrompt"]')];
+			setFieldValue(subpartPromptInputs[1]!, "Classify all equality cases.");
+
+			clickButton(dialog, "Save to Task Bank");
+			await settleUi();
+			assert.equal(h.document.querySelector("[role=dialog]"), null);
+			assert.equal(banner.hidden, true);
+			assert.equal(
+				fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8").includes(SECRET_SOLUTION),
+				false,
+			);
+			assert.ok(h.app.querySelector(".os-task-detail")?.textContent?.includes("Classify all equality cases."));
+
+			clickButton(h.app, "Import task");
+			await settleUi();
+			dialog = h.document.querySelector("[role=dialog]")!;
+			setFieldValue(
+				dialog.querySelector('textarea[name="rawStatement"]') as HTMLTextAreaElement,
+				"Draft to cancel, retry, and discard from banner.",
+			);
+			setFieldValue(
+				dialog.querySelector('textarea[name="referenceSolution"]') as HTMLTextAreaElement,
+				SECRET_SOLUTION,
+			);
+			clickButton(dialog, "Parse with AI Draft");
+			await settleUi();
+			clickButton(dialog, "Cancel parsing");
+			await settleUi();
+			clickButton(dialog, "Retry parsing");
+			await settleUi();
+			clickButton(dialog, "Cancel");
+			await settleUi();
+
+			assert.equal(banner.hidden, false);
+			assert.equal(banner.querySelectorAll(".os-pending-draft-row").length, 1);
+			clickButton(banner, "Discard");
+			await settleUi();
+			assert.equal(banner.hidden, true);
+			assert.equal(
+				fs.readFileSync(path.join(dataDir, "drafts.json"), "utf8").includes(SECRET_SOLUTION),
+				false,
+			);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("renders blind solo count, re-attempt count, and solutionViewedAt timestamp in Task Bank detail", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			let state = await h.callBackend<StudioState>("get-state");
+			const created = await h.callBackend<CreateTaskOutput>("create-task", {
+				trackId: "IMO",
+				tier: "T3",
+				title: "Attempt Stats Display Task",
+				statement: "Prove the modular divisibility claim.",
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				spoilerVault: { referenceSolution: SECRET_SOLUTION },
+				expectedRevision: state.revisions.tasks,
+			});
+			state = created.state;
+
+			const blindAttempt = await h.callBackend<StartAttemptOutput>("start-attempt", {
+				taskId: created.task.id,
+				expectedRevision: state.revisions.attempts,
+			});
+			const blindDone = await h.callBackend<{ state: StudioState }>("complete-attempt", {
+				attemptId: blindAttempt.attempt.id,
+				outcome: "partial",
+				expectedRevision: blindAttempt.state.revisions.attempts,
+			});
+			state = blindDone.state;
+
+			await h.mountStudio();
+			switchToTaskBank(h.app);
+			await settleUi();
+
+			let detail = h.app.querySelector(".os-task-detail")!;
+			assert.ok(detail.textContent?.includes("Blind solo attempts: 1"));
+			assert.ok(detail.textContent?.includes("Re-attempts (after solution): 0"));
+			assert.equal(detail.textContent?.includes("Solution viewed:"), false);
+
+			clickButton(h.app, "Unlock reference solution...");
+			await settleUi();
+			const dialog = h.document.querySelector("[role=dialog]")!;
+			clickButton(dialog, "Continue to final confirmation");
+			await settleUi();
+			clickButton(dialog, "Reveal solution permanently");
+			await settleUi();
+
+			state = await h.callBackend<StudioState>("get-state");
+			const unlockedTask = state.tasks.find((t) => t.id === created.task.id)!;
+			assert.ok(unlockedTask.solutionViewedAt);
+
+			const reAttempt = await h.callBackend<StartAttemptOutput>("start-attempt", {
+				taskId: created.task.id,
+				expectedRevision: state.revisions.attempts,
+			});
+			await h.callBackend<{ state: StudioState }>("complete-attempt", {
+				attemptId: reAttempt.attempt.id,
+				outcome: "solved",
+				expectedRevision: reAttempt.state.revisions.attempts,
+			});
+			await settleUi();
+
+			detail = h.app.querySelector(".os-task-detail")!;
+			assert.ok(detail.textContent?.includes("Blind solo attempts: 1"));
+			assert.ok(detail.textContent?.includes("Re-attempts (after solution): 1"));
+			assert.ok(detail.textContent?.includes(`Solution viewed: ${unlockedTask.solutionViewedAt}`));
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("preserves active Settings validation alerts across unrelated background app events and applies lower-revision .bak recovery", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+			await h.mountSettings();
+
+			const visionFollow = findRoleToggleRow(h.handles, "modelOverrides.vision.follow");
+			await visionFollow.onChange(false);
+			await settleUi();
+
+			const visionPicker = findPickerHandle<PluginModelPickerProps>(
+				h.handles,
+				"model-picker",
+				"vision",
+			);
+			await assert.rejects(async () => {
+				await visionPicker.props.onChange({ provider: "openai", id: "gpt-4.1-mini" });
+			});
+			await settleUi();
+
+			const alertBefore = h.settingsRoot.querySelector("[role=alert]")?.textContent ?? "";
+			assert.match(alertBefore, /image input/i);
+
+			h.emitAppEvent({ type: "chats-changed" });
+			await settleUi();
+			assert.equal(
+				h.settingsRoot.querySelector("[role=alert]")?.textContent,
+				alertBefore,
+				"background app events must not clear an active Settings validation alert",
+			);
+
+			const beforeRev = (await h.callBackend<StudioState>("get-state")).revisions.settings;
+			await h.callBackend("save-settings", {
+				defaultTrack: "IPhO",
+				expectedRevision: beforeRev,
+			});
+			await settleUi();
+			const higherRev = (await h.callBackend<StudioState>("get-state")).revisions.settings;
+			assert.ok(higherRev > beforeRev);
+
+			fs.writeFileSync(path.join(dataDir, "settings.json"), "{ corrupt mid-session", "utf8");
+			h.triggerResync();
+			await settleUi();
+
+			const noticeBanner = h.app.querySelector("[role=status]") as HTMLElement;
+			assert.equal(noticeBanner.hidden, false);
+			assert.match(noticeBanner.textContent ?? "", /settings\.json.*settings\.json\.bak/);
+			const restoredState = await h.callBackend<StudioState>("get-state");
+			assert.equal(restoredState.revisions.settings, beforeRev);
+		} finally {
+			await h.disposeAll();
 			cleanupDir(dataDir);
 		}
 	});

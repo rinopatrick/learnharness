@@ -320,4 +320,75 @@ describe("parser worker schema, prompt, and result validation", () => {
 			false,
 		);
 	});
+
+	test("computeParserRequestHash reflects diagrams, workspaceLinks, sourceCitation, and spoilerVault digest without embedding raw spoiler text", () => {
+		const baseInput = {
+			preferredTrackId: "IOI" as const,
+			sourceKind: "curated_external" as const,
+			originFormat: "markdown" as const,
+			rawStatementMarkdown: "Minimize ferry cost.",
+			model: { provider: "openai", id: "gpt-5-mini", thinkingLevel: "low" as const },
+		};
+		const baseHash = computeParserRequestHash(baseInput);
+		assert.equal(
+			computeParserRequestHash({ ...baseInput, diagrams: [], workspaceLinks: {} }),
+			baseHash,
+		);
+
+		const withDiagram = computeParserRequestHash({
+			...baseInput,
+			diagrams: [
+				{
+					id: "d-1",
+					src: TINY_PNG_DATA_URI,
+					mimeType: "image/png",
+					caption: "Figure 1",
+				},
+			],
+		});
+		const withDifferentCaption = computeParserRequestHash({
+			...baseInput,
+			diagrams: [
+				{
+					id: "d-1",
+					src: TINY_PNG_DATA_URI,
+					mimeType: "image/png",
+					caption: "Figure 2",
+				},
+			],
+		});
+		const withWorkspace = computeParserRequestHash({
+			...baseInput,
+			workspaceLinks: { ioiTestdataPath: "/work/ioi/nile/testdata" },
+		});
+		const withCitation = computeParserRequestHash({
+			...baseInput,
+			sourceCitation: "IOI 2024 Day 1",
+		});
+		const secretA = "SPOILER_SECRET_ALPHA_HASH_TEST";
+		const secretB = "SPOILER_SECRET_BETA_HASH_TEST";
+		const withSpoilerA = computeParserRequestHash({
+			...baseInput,
+			spoilerVault: { referenceSolution: secretA },
+		});
+		const withSpoilerB = computeParserRequestHash({
+			...baseInput,
+			spoilerVault: { referenceSolution: secretB },
+		});
+		const withMarkingScheme = computeParserRequestHash({
+			...baseInput,
+			spoilerVault: { referenceSolution: secretA, markingScheme: "Subtask 1: 20 pts" },
+		});
+
+		assert.notEqual(withDiagram, baseHash);
+		assert.notEqual(withDifferentCaption, withDiagram);
+		assert.notEqual(withWorkspace, baseHash);
+		assert.notEqual(withCitation, baseHash);
+		assert.notEqual(withSpoilerA, baseHash);
+		assert.notEqual(withSpoilerB, withSpoilerA);
+		assert.notEqual(withMarkingScheme, withSpoilerA);
+		assert.equal(withSpoilerA.includes(secretA), false);
+		assert.equal(withSpoilerB.includes(secretB), false);
+		assert.match(withSpoilerA, /^[a-f0-9]{64}$/);
+	});
 });

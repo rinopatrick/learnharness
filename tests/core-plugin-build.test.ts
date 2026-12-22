@@ -172,7 +172,7 @@ test("Core Olympiad Studio builds, stages, boots disabled, isolates data, enforc
 					complete() { throw new Error("model inference forbidden"); },
 				},
 				agents: { dispose() {} },
-				workers: { dispose() {} },
+				workers: { register: () => () => {}, list: () => [], dispose() {} },
 				createBackgroundTool() { throw new Error("background tools forbidden"); },
 			} as unknown as ReturnType<PluginHostDependencies["createServices"]>;
 		},
