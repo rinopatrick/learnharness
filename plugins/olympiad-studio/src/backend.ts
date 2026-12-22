@@ -86,6 +86,7 @@ import {
 	TASK_SOURCE_KINDS,
 	TASK_STATUSES,
 	completeAttemptRecord,
+	computeTimerSnapshot,
 	createAttemptRecord,
 	createTaskRecord,
 	filterPublicTasks,
@@ -449,6 +450,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 				drafts: drafts.revision,
 			},
 			recoveryNotices,
+			serverNow: new Date().toISOString(),
 		};
 	}
 
@@ -1490,10 +1492,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 				throw new Error(`Task "${taskId}" not found.`);
 			}
 
+			const nowIso = new Date().toISOString();
 			const attempt = createAttemptRecord(task, {
 				id: `attempt_${randomUUID()}`,
 				...(record.notes !== undefined ? { notes: record.notes } : {}),
-				createdAt: new Date().toISOString(),
+				createdAt: nowIso,
 			});
 			const nextAttempts = [...current.attempts.value, attempt];
 			stores.attempts.write(expectedRevision, nextAttempts);
@@ -1503,6 +1506,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 				state,
 				attempt,
 				task: toPublicTaskView(task, nextAttempts),
+				timerSnapshot: computeTimerSnapshot(attempt.timer, Date.parse(nowIso)),
+				serverNow: nowIso,
 			};
 		}),
 	);
@@ -1540,11 +1545,12 @@ export function activate(ctx: PluginBackendContext): () => void {
 				throw new Error(`Task "${existingAttempt.taskId}" not found for attempt "${attemptId}".`);
 			}
 
+			const nowIso = new Date().toISOString();
 			const completed = completeAttemptRecord(task, existingAttempt, {
 				outcome,
 				...(record.hintsUsed !== undefined ? { hintsUsed: record.hintsUsed } : {}),
 				...(record.notes !== undefined ? { notes: record.notes } : {}),
-				completedAt: new Date().toISOString(),
+				completedAt: nowIso,
 			});
 			const nextAttempts = current.attempts.value.map((entry) =>
 				entry.id === attemptId ? completed : entry,
@@ -1556,6 +1562,8 @@ export function activate(ctx: PluginBackendContext): () => void {
 				state,
 				attempt: completed,
 				task: toPublicTaskView(task, nextAttempts),
+				timerSnapshot: computeTimerSnapshot(completed.timer, Date.parse(nowIso)),
+				serverNow: nowIso,
 			};
 		}),
 	);

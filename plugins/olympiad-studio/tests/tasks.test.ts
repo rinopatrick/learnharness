@@ -725,7 +725,7 @@ describe("task bank filtering and disk validators", () => {
 		assert.equal(isValidAttemptList([validAttempt]), true);
 		assert.equal(isValidAttemptList([validAttempt, validAttempt]), false);
 
-		const badAttempt: AttemptRecord = {
+		const badAttempt: unknown = {
 			...validAttempt,
 			status: "completed",
 			outcome: "in_progress",

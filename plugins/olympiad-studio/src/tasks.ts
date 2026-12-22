@@ -14,6 +14,109 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
+import {
+	ALLOWED_DIAGRAM_MIME_TYPES,
+	MAX_DIAGRAM_BYTES,
+	MAX_DIAGRAM_CAPTION_LENGTH,
+	MAX_WORKSPACE_PATH_LENGTH,
+	estimateDataUriBytes,
+	hasExactKeys,
+	isDiagramMimeType,
+	isValidCspImageSrc,
+	isValidIsoTimestamp,
+	type DiagramMimeType,
+} from "./media.ts";
+import type { AttemptProvenance, AttemptRecord } from "./attempts.ts";
+
+export {
+	ALLOWED_DIAGRAM_MIME_TYPES,
+	MAX_DIAGRAM_BYTES,
+	MAX_DIAGRAM_CAPTION_LENGTH,
+	MAX_WORKSPACE_PATH_LENGTH,
+	estimateDataUriBytes,
+	isDiagramMimeType,
+	isValidCspImageSrc,
+	isValidIsoTimestamp,
+	type DiagramMimeType,
+};
+
+export {
+	ATTEMPT_ACTIVE_STAGES,
+	ATTEMPT_ATTACHMENT_KINDS,
+	ATTEMPT_OUTCOMES,
+	ATTEMPT_PROVENANCES,
+	ATTEMPT_STAGES,
+	ATTEMPT_STATUSES,
+	MAX_ATTEMPT_ATTACHMENTS,
+	MAX_ATTEMPT_HINTS,
+	MAX_ATTEMPT_NOTES_LENGTH,
+	MAX_ATTEMPT_OBSERVATIONS,
+	MAX_ATTEMPT_SCRATCHPAD_LENGTH,
+	MAX_ATTEMPT_TOTAL_ATTACHMENT_BYTES,
+	MAX_OBSERVATION_TEXT_LENGTH,
+	MAX_SUBPART_DERIVATION_LENGTH,
+	MAX_SUBPART_FINAL_ANSWER_LENGTH,
+	MAX_SUBPART_UNITS_LENGTH,
+	OBSERVATION_KINDS,
+	OBSERVATION_KIND_LABELS,
+	addAttemptAttachment,
+	addAttemptObservation,
+	completeAttemptRecord,
+	computeTimerSnapshot,
+	createAttemptRecord,
+	isAttemptActiveStage,
+	isAttemptAttachmentKind,
+	isAttemptOutcome,
+	isAttemptProvenance,
+	isAttemptStage,
+	isAttemptStatus,
+	isObservationKind,
+	isValidAttemptAttachment,
+	isValidAttemptList,
+	isValidAttemptObservation,
+	isValidAttemptRecord,
+	isValidAttemptTimer,
+	isValidLegacyAttemptRecordV55,
+	isValidStoredAttemptList,
+	isValidSubpartAnswerEntry,
+	normalizeStoredAttemptList,
+	normalizeStoredAttemptRecord,
+	pauseAttemptRecord,
+	removeAttemptAttachment,
+	removeAttemptObservation,
+	resumeAttemptRecord,
+	saveAttemptDraft,
+	type AbandonedAttemptRecord,
+	type ActiveAttemptRecord,
+	type ActiveAttemptTimer,
+	type AddAttemptAttachmentInput,
+	type AddAttemptObservationInput,
+	type AttemptActiveStage,
+	type AttemptAttachment,
+	type AttemptAttachmentKind,
+	type AttemptObservation,
+	type AttemptOutcome,
+	type AttemptProvenance,
+	type AttemptRecord,
+	type AttemptRecordBase,
+	type AttemptStage,
+	type AttemptStatus,
+	type AttemptTimer,
+	type AttemptTimerSnapshot,
+	type CompleteAttemptRecordInput,
+	type CompletedAttemptRecord,
+	type CreateAttemptRecordInput,
+	type FlexiblePausedTimer,
+	type FlexibleRunningTimer,
+	type LegacyAttemptRecordV55,
+	type ObservationKind,
+	type SaveAttemptDraftInput,
+	type StoppedAttemptTimer,
+	type StoredAttemptRecord,
+	type StrictRunningTimer,
+	type SubpartAnswerEntry,
+	type SubpartAnswerPatch,
+} from "./attempts.ts";
 
 export const TASK_SOURCE_KINDS = ["curated_external", "general_textbook", "ai_generated"] as const;
 export type TaskSourceKind = (typeof TASK_SOURCE_KINDS)[number];
@@ -47,18 +150,6 @@ export const TASK_STATUS_LABELS: Readonly<Record<TaskStatus, string>> = Object.f
 	needs_re_attempt: "Needs Re-attempt",
 });
 
-export const ATTEMPT_PROVENANCES = ["blind_solo", "re_attempt_after_solution"] as const;
-export type AttemptProvenance = (typeof ATTEMPT_PROVENANCES)[number];
-
-export const ATTEMPT_STATUSES = ["in_progress", "completed", "abandoned"] as const;
-export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];
-
-export const ATTEMPT_OUTCOMES = ["in_progress", "solved", "partial", "abandoned"] as const;
-export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
-
-export const ALLOWED_DIAGRAM_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
-export type DiagramMimeType = (typeof ALLOWED_DIAGRAM_MIME_TYPES)[number];
-
 export const CURATED_ONLY_TIERS: ReadonlySet<TierId> = new Set(["T3", "T4", "T5"]);
 
 export const MAX_TASK_TITLE_LENGTH = 240;
@@ -70,13 +161,8 @@ export const MAX_SUBPART_LABEL_LENGTH = 40;
 export const MAX_SUBPART_PROMPT_LENGTH = 16_000;
 export const MAX_SUBPART_POINTS = 1000;
 export const MAX_TASK_DIAGRAMS = 8;
-export const MAX_DIAGRAM_CAPTION_LENGTH = 300;
-export const MAX_DIAGRAM_BYTES = 2 * 1024 * 1024;
-export const MAX_WORKSPACE_PATH_LENGTH = 1024;
 export const MAX_REFERENCE_SOLUTION_LENGTH = 60_000;
 export const MAX_MARKING_SCHEME_LENGTH = 40_000;
-export const MAX_ATTEMPT_NOTES_LENGTH = 20_000;
-export const MAX_ATTEMPT_HINTS = 1000;
 export const MAX_TASK_SYLLABUS_LINKS = 32;
 
 export interface TaskSubpart {
@@ -173,20 +259,6 @@ export interface PublicTaskView {
 	readonly updatedAt: string;
 }
 
-export interface AttemptRecord {
-	id: string;
-	taskId: string;
-	trackId: TrackId;
-	provenance: AttemptProvenance;
-	status: AttemptStatus;
-	outcome: AttemptOutcome;
-	hintsUsed: number;
-	notes: string;
-	createdAt: string;
-	updatedAt: string;
-	completedAt: string | null;
-}
-
 export interface TaskFilterCriteria {
 	query?: string;
 	trackId?: TrackId;
@@ -235,38 +307,14 @@ export interface UpdateTaskRecordInput {
 	syllabi?: SyllabiByTrack;
 }
 
-export interface CreateAttemptRecordInput {
-	id: string;
-	notes?: string;
-	createdAt: string;
-}
-
-export interface CompleteAttemptRecordInput {
-	outcome: "solved" | "partial" | "abandoned";
-	hintsUsed?: number;
-	notes?: string;
-	completedAt: string;
-}
-
 const SOURCE_KIND_SET: ReadonlySet<string> = new Set(TASK_SOURCE_KINDS);
 const PROVENANCE_SET: ReadonlySet<string> = new Set(TASK_PROVENANCES);
 const ORIGIN_FORMAT_SET: ReadonlySet<string> = new Set(TASK_ORIGIN_FORMATS);
 const TASK_STATUS_SET: ReadonlySet<string> = new Set(TASK_STATUSES);
-const ATTEMPT_PROVENANCE_SET: ReadonlySet<string> = new Set(ATTEMPT_PROVENANCES);
-const ATTEMPT_STATUS_SET: ReadonlySet<string> = new Set(ATTEMPT_STATUSES);
-const ATTEMPT_OUTCOME_SET: ReadonlySet<string> = new Set(ATTEMPT_OUTCOMES);
-const DIAGRAM_MIME_SET: ReadonlySet<string> = new Set(ALLOWED_DIAGRAM_MIME_TYPES);
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
-const WHITESPACE_PATTERN = /\s/;
 const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const FORBIDDEN_URI_SCHEME_PATTERN = /^(?:javascript|data|blob|file|vbscript):/i;
-const ISO_TIMESTAMP_PATTERN =
-	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const DATA_IMAGE_URI_PATTERN =
-	/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/;
-const SELF_IMAGE_PATH_PATTERN =
-	/^\/(?!\/)(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.(png|jpe?g|webp|gif)$/i;
 
 const SUBPART_ALLOWED_KEYS: ReadonlySet<string> = new Set(["id", "label", "prompt", "maxPoints"]);
 const DIAGRAM_KEYS = ["id", "src", "mimeType", "caption"] as const;
@@ -302,37 +350,6 @@ const STORED_TASK_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	"importedFileName",
 	"spoilerVault",
 ]);
-const ATTEMPT_KEYS = [
-	"id",
-	"taskId",
-	"trackId",
-	"provenance",
-	"status",
-	"outcome",
-	"hintsUsed",
-	"notes",
-	"createdAt",
-	"updatedAt",
-	"completedAt",
-] as const;
-
-function hasExactKeys(record: Record<string, unknown>, keys: readonly string[]): boolean {
-	const actual = Object.keys(record);
-	if (actual.length !== keys.length) return false;
-	for (const key of keys) {
-		if (!Object.hasOwn(record, key)) return false;
-	}
-	return true;
-}
-
-export function isValidIsoTimestamp(value: unknown): value is string {
-	return (
-		typeof value === "string" &&
-		value.length <= 64 &&
-		ISO_TIMESTAMP_PATTERN.test(value) &&
-		Number.isFinite(Date.parse(value))
-	);
-}
 
 export function isTaskSourceKind(value: unknown): value is TaskSourceKind {
 	return typeof value === "string" && SOURCE_KIND_SET.has(value);
@@ -348,22 +365,6 @@ export function isTaskOriginFormat(value: unknown): value is TaskOriginFormat {
 
 export function isTaskStatus(value: unknown): value is TaskStatus {
 	return typeof value === "string" && TASK_STATUS_SET.has(value);
-}
-
-export function isAttemptProvenance(value: unknown): value is AttemptProvenance {
-	return typeof value === "string" && ATTEMPT_PROVENANCE_SET.has(value);
-}
-
-export function isAttemptStatus(value: unknown): value is AttemptStatus {
-	return typeof value === "string" && ATTEMPT_STATUS_SET.has(value);
-}
-
-export function isAttemptOutcome(value: unknown): value is AttemptOutcome {
-	return typeof value === "string" && ATTEMPT_OUTCOME_SET.has(value);
-}
-
-export function isDiagramMimeType(value: unknown): value is DiagramMimeType {
-	return typeof value === "string" && DIAGRAM_MIME_SET.has(value);
 }
 
 export function isSourceKindAllowedForTier(tier: TierId, sourceKind: TaskSourceKind): boolean {
@@ -427,56 +428,6 @@ export function assertTaskProvenanceAllowed(input: {
 		throw new Error(result.error);
 	}
 	return result.provenance;
-}
-
-function extensionToMimeType(ext: string): DiagramMimeType | undefined {
-	switch (ext.toLowerCase()) {
-		case "png":
-			return "image/png";
-		case "jpg":
-		case "jpeg":
-			return "image/jpeg";
-		case "webp":
-			return "image/webp";
-		case "gif":
-			return "image/gif";
-		default:
-			return undefined;
-	}
-}
-
-export function isValidCspImageSrc(src: unknown, mimeType?: DiagramMimeType): src is string {
-	if (typeof src !== "string" || src.length === 0) return false;
-	if (CONTROL_CHAR_PATTERN.test(src) || WHITESPACE_PATTERN.test(src) || src.includes("\\")) {
-		return false;
-	}
-
-	const dataMatch = DATA_IMAGE_URI_PATTERN.exec(src);
-	if (dataMatch) {
-		const detectedMime = dataMatch[1] as DiagramMimeType;
-		const payload = dataMatch[2];
-		if (!payload || payload.length % 4 !== 0) return false;
-		const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-		const decodedBytes = (payload.length / 4) * 3 - padding;
-		if (decodedBytes <= 0 || decodedBytes > MAX_DIAGRAM_BYTES) return false;
-		if (mimeType !== undefined && detectedMime !== mimeType) return false;
-		return true;
-	}
-
-	if (src.length > MAX_WORKSPACE_PATH_LENGTH) return false;
-	const pathMatch = SELF_IMAGE_PATH_PATTERN.exec(src);
-	if (!pathMatch) return false;
-
-	const segments = src.slice(1).split("/");
-	if (segments.some((segment) => segment === "." || segment === "..")) {
-		return false;
-	}
-
-	const ext = pathMatch[1];
-	const detectedMime = ext ? extensionToMimeType(ext) : undefined;
-	if (!detectedMime) return false;
-	if (mimeType !== undefined && detectedMime !== mimeType) return false;
-	return true;
 }
 
 export function isValidDiagramAttachment(value: unknown): value is TaskDiagramAttachment {
@@ -1204,81 +1155,6 @@ export function unlockTaskSpoiler(task: StoredTaskRecord, viewedAt: string): Sto
 	return next;
 }
 
-export function createAttemptRecord(
-	task: StoredTaskRecord,
-	input: CreateAttemptRecordInput,
-): AttemptRecord {
-	if (!isValidNodeId(input.id)) {
-		throw new Error("Invalid attempt ID.");
-	}
-	if (!isValidIsoTimestamp(input.createdAt)) {
-		throw new Error("Attempt createdAt must be a valid ISO-8601 timestamp.");
-	}
-	const notes = input.notes ?? "";
-	if (typeof notes !== "string" || notes.length > MAX_ATTEMPT_NOTES_LENGTH) {
-		throw new Error(`Attempt notes must be a string of at most ${MAX_ATTEMPT_NOTES_LENGTH} characters.`);
-	}
-	return {
-		id: input.id,
-		taskId: task.id,
-		trackId: task.trackId,
-		provenance: task.solutionViewedAt !== null ? "re_attempt_after_solution" : "blind_solo",
-		status: "in_progress",
-		outcome: "in_progress",
-		hintsUsed: 0,
-		notes,
-		createdAt: input.createdAt,
-		updatedAt: input.createdAt,
-		completedAt: null,
-	};
-}
-
-export function completeAttemptRecord(
-	task: StoredTaskRecord,
-	attempt: AttemptRecord,
-	input: CompleteAttemptRecordInput,
-): AttemptRecord {
-	if (attempt.taskId !== task.id) {
-		throw new Error(`Attempt "${attempt.id}" does not belong to task "${task.id}".`);
-	}
-	if (attempt.status !== "in_progress") {
-		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status}.`);
-	}
-	if (input.outcome !== "solved" && input.outcome !== "partial" && input.outcome !== "abandoned") {
-		throw new Error(`Invalid completion outcome "${String(input.outcome)}".`);
-	}
-	if (!isValidIsoTimestamp(input.completedAt)) {
-		throw new Error("Attempt completedAt must be a valid ISO-8601 timestamp.");
-	}
-	const hintsUsed = input.hintsUsed ?? attempt.hintsUsed;
-	if (
-		typeof hintsUsed !== "number" ||
-		!Number.isSafeInteger(hintsUsed) ||
-		hintsUsed < 0 ||
-		hintsUsed > MAX_ATTEMPT_HINTS
-	) {
-		throw new Error(`hintsUsed must be a whole number between 0 and ${MAX_ATTEMPT_HINTS}.`);
-	}
-	const notes = input.notes !== undefined ? input.notes : attempt.notes;
-	if (typeof notes !== "string" || notes.length > MAX_ATTEMPT_NOTES_LENGTH) {
-		throw new Error(`Attempt notes must be a string of at most ${MAX_ATTEMPT_NOTES_LENGTH} characters.`);
-	}
-
-	return {
-		id: attempt.id,
-		taskId: attempt.taskId,
-		trackId: attempt.trackId,
-		provenance: task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance,
-		status: input.outcome === "abandoned" ? "abandoned" : "completed",
-		outcome: input.outcome,
-		hintsUsed,
-		notes,
-		createdAt: attempt.createdAt,
-		updatedAt: input.completedAt,
-		completedAt: input.completedAt,
-	};
-}
-
 export function filterPublicTasks(
 	tasks: readonly PublicTaskView[],
 	filter: TaskFilterCriteria,
@@ -1451,62 +1327,6 @@ export function isValidStoredTaskList(value: unknown): value is StoredTaskRecord
 	const seen = new Set<string>();
 	for (const item of value) {
 		if (!isValidStoredTaskRecord(item) || seen.has(item.id)) return false;
-		seen.add(item.id);
-	}
-	return true;
-}
-
-export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
-	if (!isPlainObject(value) || !hasExactKeys(value, ATTEMPT_KEYS)) return false;
-	const {
-		id,
-		taskId,
-		trackId,
-		provenance,
-		status,
-		outcome,
-		hintsUsed,
-		notes,
-		createdAt,
-		updatedAt,
-		completedAt,
-	} = value;
-
-	if (!isValidNodeId(id) || !isValidNodeId(taskId) || !isTrackId(trackId)) return false;
-	if (!isAttemptProvenance(provenance) || !isAttemptStatus(status) || !isAttemptOutcome(outcome)) {
-		return false;
-	}
-	if (
-		typeof hintsUsed !== "number" ||
-		!Number.isSafeInteger(hintsUsed) ||
-		hintsUsed < 0 ||
-		hintsUsed > MAX_ATTEMPT_HINTS
-	) {
-		return false;
-	}
-	if (typeof notes !== "string" || notes.length > MAX_ATTEMPT_NOTES_LENGTH) return false;
-	if (!isValidIsoTimestamp(createdAt) || !isValidIsoTimestamp(updatedAt)) return false;
-
-	if (status === "in_progress") {
-		if (outcome !== "in_progress" || completedAt !== null) return false;
-	} else if (status === "completed") {
-		if ((outcome !== "solved" && outcome !== "partial") || !isValidIsoTimestamp(completedAt)) {
-			return false;
-		}
-	} else {
-		if (outcome !== "abandoned" || !isValidIsoTimestamp(completedAt)) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
-export function isValidAttemptList(value: unknown): value is AttemptRecord[] {
-	if (!Array.isArray(value)) return false;
-	const seen = new Set<string>();
-	for (const item of value) {
-		if (!isValidAttemptRecord(item) || seen.has(item.id)) return false;
 		seen.add(item.id);
 	}
 	return true;

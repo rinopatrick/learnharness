@@ -13,7 +13,16 @@ import type {
 import type { HostModelSlotName, ModelResolutionResult } from "./model-routing.ts";
 import type { PublicParserDraftView } from "./parser-worker.ts";
 import type {
+	AttemptAttachment,
+	AttemptAttachmentKind,
+	AttemptObservation,
 	AttemptRecord,
+	AttemptTimerSnapshot,
+	ObservationKind,
+	SubpartAnswerPatch,
+} from "./attempts.ts";
+import type { DiagramMimeType } from "./media.ts";
+import type {
 	PublicTaskView,
 	RevealedSpoilerPayload,
 	TaskDiagramAttachment,
@@ -46,6 +55,7 @@ export interface StudioState {
 		drafts: number;
 	};
 	recoveryNotices: string[];
+	serverNow: string;
 }
 
 export interface AddNodeInput {
@@ -239,6 +249,8 @@ export interface ReadTaskSpoilerOutput {
 export interface StartAttemptInput {
 	taskId: string;
 	notes?: string;
+	strictTimed?: boolean;
+	budgetMinutes?: number;
 	expectedRevision: number;
 }
 
@@ -246,13 +258,17 @@ export interface StartAttemptOutput {
 	state: StudioState;
 	attempt: AttemptRecord;
 	task: PublicTaskView;
+	timerSnapshot: AttemptTimerSnapshot;
+	serverNow: string;
 }
 
 export interface CompleteAttemptInput {
 	attemptId: string;
 	outcome: "solved" | "partial" | "abandoned";
 	hintsUsed?: number;
+	scratchpad?: string;
 	notes?: string;
+	subpartAnswers?: SubpartAnswerPatch[];
 	expectedRevision: number;
 }
 
@@ -260,6 +276,84 @@ export interface CompleteAttemptOutput {
 	state: StudioState;
 	attempt: AttemptRecord;
 	task: PublicTaskView;
+	timerSnapshot: AttemptTimerSnapshot;
+	serverNow: string;
+}
+
+export interface GetAttemptInput {
+	attemptId: string;
+}
+
+export interface GetAttemptOutput {
+	attempt: AttemptRecord;
+	task: PublicTaskView;
+	timerSnapshot: AttemptTimerSnapshot;
+	serverNow: string;
+	attemptsRevision: number;
+}
+
+export interface PauseAttemptInput {
+	attemptId: string;
+	expectedRevision: number;
+}
+
+export interface ResumeAttemptInput {
+	attemptId: string;
+	expectedRevision: number;
+}
+
+export interface AttemptMutationOutput {
+	state: StudioState;
+	attempt: AttemptRecord;
+	task: PublicTaskView;
+	timerSnapshot: AttemptTimerSnapshot;
+	serverNow: string;
+}
+
+export interface SaveAttemptDraftInput {
+	attemptId: string;
+	scratchpad?: string;
+	notes?: string;
+	subpartAnswers?: SubpartAnswerPatch[];
+	expectedRevision: number;
+}
+
+export interface AddAttemptObservationInput {
+	attemptId: string;
+	kind: ObservationKind;
+	text: string;
+	subpartId?: string;
+	expectedRevision: number;
+}
+
+export interface AddAttemptObservationOutput extends AttemptMutationOutput {
+	observation: AttemptObservation;
+}
+
+export interface RemoveAttemptObservationInput {
+	attemptId: string;
+	observationId: string;
+	expectedRevision: number;
+}
+
+export interface AddAttemptAttachmentInput {
+	attemptId: string;
+	kind: AttemptAttachmentKind;
+	src: string;
+	mimeType: DiagramMimeType;
+	caption?: string;
+	subpartId?: string;
+	expectedRevision: number;
+}
+
+export interface AddAttemptAttachmentOutput extends AttemptMutationOutput {
+	attachment: AttemptAttachment;
+}
+
+export interface RemoveAttemptAttachmentInput {
+	attemptId: string;
+	attachmentId: string;
+	expectedRevision: number;
 }
 
 export interface CarrySpoilerFlags {
@@ -336,5 +430,6 @@ export interface StudioChangedNotification {
 	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts";
 	trackId?: TrackId;
 	taskId?: string;
+	attemptId?: string;
 	draftId?: string;
 }

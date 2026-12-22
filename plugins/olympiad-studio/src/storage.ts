@@ -13,13 +13,15 @@ import {
 	isValidStoredParserDraftList,
 	type StoredParserDraftRecord,
 } from "./parser-worker.ts";
-import { createSeedSyllabi } from "./seed-syllabus.ts";
 import {
 	isValidAttemptList,
-	isValidStoredTaskList,
+	isValidStoredAttemptList,
+	normalizeStoredAttemptList,
 	type AttemptRecord,
-	type StoredTaskRecord,
-} from "./tasks.ts";
+	type StoredAttemptRecord,
+} from "./attempts.ts";
+import { createSeedSyllabi } from "./seed-syllabus.ts";
+import { isValidStoredTaskList, type StoredTaskRecord } from "./tasks.ts";
 
 export const STORE_VERSION = 1 as const;
 
@@ -69,11 +71,11 @@ export class VersionConflictError extends Error {
 	}
 }
 
-export interface VersionedStore<T> {
+export interface VersionedStore<TRead, TWrite extends TRead = TRead> {
 	readonly fileName: string;
 	readonly filePath: string;
-	read(): VersionedEnvelope<T> | undefined;
-	write(expectedRevision: number, value: T): VersionedEnvelope<T>;
+	read(): VersionedEnvelope<TRead> | undefined;
+	write(expectedRevision: number, value: TWrite): VersionedEnvelope<TWrite>;
 }
 
 export interface LoadedOlympiadStores {
@@ -89,7 +91,7 @@ export interface OlympiadStores {
 	readonly syllabus: VersionedStore<SyllabiByTrack>;
 	readonly settings: VersionedStore<OlympiadSettings>;
 	readonly tasks: VersionedStore<StoredTaskRecord[]>;
-	readonly attempts: VersionedStore<AttemptRecord[]>;
+	readonly attempts: VersionedStore<StoredAttemptRecord[], AttemptRecord[]>;
 	readonly drafts: VersionedStore<StoredParserDraftRecord[]>;
 	seedMissingStoresSafely(): void;
 	loadAll(): LoadedOlympiadStores;
@@ -479,12 +481,23 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidSettings, storeOptions);
 	const syllabus = createVersionedStore<SyllabiByTrack>(dir, "syllabus", isValidSyllabiByTrack, storeOptions);
 	const tasks = createVersionedStore<StoredTaskRecord[]>(dir, "tasks", isValidStoredTaskList, storeOptions);
-	const attempts = createVersionedStore<AttemptRecord[]>(
+	const rawAttempts = createVersionedStore<StoredAttemptRecord[]>(
 		dir,
 		"attempts",
-		isValidAttemptList,
+		isValidStoredAttemptList,
 		storeOptions,
 	);
+	const attempts: VersionedStore<StoredAttemptRecord[], AttemptRecord[]> = {
+		fileName: rawAttempts.fileName,
+		filePath: rawAttempts.filePath,
+		read: () => rawAttempts.read(),
+		write: (expectedRevision: number, value: AttemptRecord[]): VersionedEnvelope<AttemptRecord[]> => {
+			if (!isValidAttemptList(value)) {
+				throw new Error(`Refusing to write invalid data to ${rawAttempts.fileName}.`);
+			}
+			return rawAttempts.write(expectedRevision, value) as VersionedEnvelope<AttemptRecord[]>;
+		},
+	};
 	const drafts = createVersionedStore<StoredParserDraftRecord[]>(
 		dir,
 		"drafts",
@@ -505,7 +518,12 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		const resolvedSyllabus =
 			existingSyllabus ?? syllabus.write(0, createSeedSyllabi(resolvedSettings.value.tierSoloMinutes));
 		const resolvedTasks = existingTasks ?? tasks.write(0, []);
-		const resolvedAttempts = existingAttempts ?? attempts.write(0, []);
+		const resolvedRawAttempts = existingAttempts ?? attempts.write(0, []);
+		const resolvedAttempts: VersionedEnvelope<AttemptRecord[]> = {
+			version: resolvedRawAttempts.version,
+			revision: resolvedRawAttempts.revision,
+			value: normalizeStoredAttemptList(resolvedRawAttempts.value, resolvedTasks.value),
+		};
 		// Keep drafts.json lazy on fresh boot so only the 4 base stores exist before any parser draft is saved.
 		const resolvedDrafts: VersionedEnvelope<StoredParserDraftRecord[]> = existingDrafts ?? {
 			version: STORE_VERSION,
