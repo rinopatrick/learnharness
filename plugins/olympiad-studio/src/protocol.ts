@@ -1,12 +1,29 @@
 import type { GraphCoverageByTrack } from "./coverage.ts";
 import type {
+	OlympiadModelOverrides,
+	OlympiadModelRole,
 	OlympiadSettings,
+	OlympiadThinkingLevel,
 	SyllabiByTrack,
 	TierDefinition,
 	TierId,
 	TrackId,
 	TrackProfile,
 } from "./domain.ts";
+import type { HostModelSlotName, ModelResolutionResult } from "./model-routing.ts";
+import type { PublicParserDraftView } from "./parser-worker.ts";
+import type {
+	AttemptRecord,
+	PublicTaskView,
+	RevealedSpoilerPayload,
+	TaskDiagramAttachment,
+	TaskFilterCriteria,
+	TaskOriginFormat,
+	TaskSourceKind,
+	TaskSpoilerVault,
+	TaskSubpart,
+	TaskWorkspaceLinks,
+} from "./tasks.ts";
 
 export interface StudioState {
 	tracks: readonly TrackProfile[];
@@ -14,6 +31,9 @@ export interface StudioState {
 	settings: OlympiadSettings;
 	syllabi: SyllabiByTrack;
 	coverage: GraphCoverageByTrack;
+	tasks: PublicTaskView[];
+	attempts: AttemptRecord[];
+	drafts: PublicParserDraftView[];
 	ledgers: {
 		tasksCount: number;
 		attemptsCount: number;
@@ -21,6 +41,9 @@ export interface StudioState {
 	revisions: {
 		syllabus: number;
 		settings: number;
+		tasks: number;
+		attempts: number;
+		drafts: number;
 	};
 	recoveryNotices: string[];
 }
@@ -68,6 +91,7 @@ export interface AnnotateNodeInput {
 export interface SaveSettingsInput {
 	defaultTrack?: TrackId;
 	tierSoloMinutes?: Partial<Record<TierId, number>>;
+	modelOverrides?: Partial<OlympiadModelOverrides>;
 	expectedRevision: number;
 }
 
@@ -75,7 +99,242 @@ export interface StateMutationOutput {
 	state: StudioState;
 }
 
-export interface StudioChangedNotification {
-	kind: "syllabus" | "settings";
+export interface ModelRoutingCatalogModel {
+	readonly id: string;
+	readonly name: string;
+	readonly provider: string;
+	readonly reasoning: boolean;
+	readonly input: readonly ("text" | "image")[];
+	readonly supportedLevels: readonly OlympiadThinkingLevel[];
+}
+
+export interface ModelRoutingProviderStatus {
+	readonly id: string;
+	readonly envVar: string;
+	readonly keyPresent: boolean;
+}
+
+export interface ModelRoutingSlotSummary {
+	readonly provider: string;
+	readonly id: string;
+	readonly thinkingLevel?: OlympiadThinkingLevel;
+}
+
+export interface ModelRoutingStateOutput {
+	readonly slots: Record<HostModelSlotName, ModelRoutingSlotSummary | null>;
+	readonly overrides: OlympiadModelOverrides;
+	readonly resolved: Record<OlympiadModelRole, ModelResolutionResult>;
+	readonly models: readonly ModelRoutingCatalogModel[];
+	readonly providers: readonly ModelRoutingProviderStatus[];
+}
+
+export interface CreateTaskInput {
+	trackId: TrackId;
+	tier: TierId;
+	title: string;
+	statement: string;
+	subparts?: TaskSubpart[];
+	syllabusNodeIds?: string[];
+	diagrams?: TaskDiagramAttachment[];
+	workspaceLinks?: TaskWorkspaceLinks;
+	sourceKind: TaskSourceKind;
+	originFormat: TaskOriginFormat;
+	sourceCitation?: string;
+	importedFileName?: string;
+	soloMinutes?: number;
+	spoilerVault?: TaskSpoilerVault;
+	expectedRevision: number;
+}
+
+export interface CreateTaskOutput {
+	state: StudioState;
+	task: PublicTaskView;
+}
+
+export interface UpdateTaskInput {
+	taskId: string;
 	trackId?: TrackId;
+	tier?: TierId;
+	title?: string;
+	statement?: string;
+	subparts?: TaskSubpart[];
+	syllabusNodeIds?: string[];
+	diagrams?: TaskDiagramAttachment[];
+	workspaceLinks?: TaskWorkspaceLinks | null;
+	sourceKind?: TaskSourceKind;
+	originFormat?: TaskOriginFormat;
+	sourceCitation?: string | null;
+	importedFileName?: string | null;
+	soloMinutes?: number;
+	spoilerVault?: TaskSpoilerVault | null;
+	expectedRevision: number;
+}
+
+export interface UpdateTaskOutput {
+	state: StudioState;
+	task: PublicTaskView;
+}
+
+export interface DeleteTaskInput {
+	taskId: string;
+	expectedTasksRevision: number;
+	expectedAttemptsRevision?: number;
+}
+
+export interface ListTasksInput {
+	filter?: TaskFilterCriteria;
+}
+
+export interface ListTasksOutput {
+	tasks: PublicTaskView[];
+}
+
+export interface GetTaskInput {
+	taskId: string;
+}
+
+export interface GetTaskOutput {
+	task: PublicTaskView;
+	attempts: AttemptRecord[];
+	tasksRevision: number;
+	attemptsRevision: number;
+}
+
+export interface RequestTaskSpoilerUnlockInput {
+	taskId: string;
+	expectedRevision: number;
+}
+
+export interface RequestTaskSpoilerUnlockOutput {
+	taskId: string;
+	unlockToken: string;
+	expiresAt: string;
+	expectedRevision: number;
+	warning: string;
+	hasReferenceSolution: boolean;
+	hasMarkingScheme: boolean;
+}
+
+export interface ConfirmTaskSpoilerUnlockInput {
+	taskId: string;
+	unlockToken: string;
+	acknowledged: true;
+	expectedRevision: number;
+}
+
+export interface ConfirmTaskSpoilerUnlockOutput {
+	state: StudioState;
+	task: PublicTaskView;
+	solutionViewedAt: string;
+}
+
+export interface ReadTaskSpoilerInput {
+	taskId: string;
+}
+
+export interface ReadTaskSpoilerOutput {
+	spoiler: RevealedSpoilerPayload;
+}
+
+export interface StartAttemptInput {
+	taskId: string;
+	notes?: string;
+	expectedRevision: number;
+}
+
+export interface StartAttemptOutput {
+	state: StudioState;
+	attempt: AttemptRecord;
+	task: PublicTaskView;
+}
+
+export interface CompleteAttemptInput {
+	attemptId: string;
+	outcome: "solved" | "partial" | "abandoned";
+	hintsUsed?: number;
+	notes?: string;
+	expectedRevision: number;
+}
+
+export interface CompleteAttemptOutput {
+	state: StudioState;
+	attempt: AttemptRecord;
+	task: PublicTaskView;
+}
+
+export interface CarrySpoilerFlags {
+	referenceSolution?: boolean;
+	markingScheme?: boolean;
+}
+
+export interface StartParserDraftInput {
+	preferredTrackId: TrackId;
+	sourceKind: TaskSourceKind;
+	originFormat: TaskOriginFormat;
+	importedFileName?: string;
+	preferredTier?: TierId;
+	rawStatementMarkdown: string;
+	diagrams?: TaskDiagramAttachment[];
+	workspaceLinks?: TaskWorkspaceLinks;
+	sourceCitation?: string;
+	spoilerVault?: TaskSpoilerVault;
+	sourceDraftId?: string;
+	carrySpoiler?: CarrySpoilerFlags;
+	requestId?: string;
+	expectedRevision: number;
+}
+
+export interface StartParserDraftOutput {
+	state: StudioState;
+	draft: PublicParserDraftView;
+}
+
+export interface GetParserDraftInput {
+	draftId: string;
+}
+
+export interface GetParserDraftOutput {
+	draft: PublicParserDraftView;
+}
+
+export interface CancelParserDraftInput {
+	draftId: string;
+	expectedRevision: number;
+}
+
+export interface DiscardParserDraftInput {
+	draftId: string;
+	expectedRevision: number;
+}
+
+export interface CommitParserDraftInput {
+	draftId: string;
+	trackId: TrackId;
+	tier: TierId;
+	title: string;
+	statement: string;
+	subparts?: TaskSubpart[];
+	syllabusNodeIds?: string[];
+	diagrams?: TaskDiagramAttachment[];
+	workspaceLinks?: TaskWorkspaceLinks | null;
+	sourceKind?: TaskSourceKind;
+	sourceCitation?: string | null;
+	soloMinutes?: number;
+	spoilerVault?: TaskSpoilerVault | null;
+	carrySpoiler?: CarrySpoilerFlags;
+	expectedDraftsRevision: number;
+	expectedTasksRevision: number;
+}
+
+export interface CommitParserDraftOutput {
+	state: StudioState;
+	task: PublicTaskView;
+	draft: PublicParserDraftView;
+}
+
+export interface StudioChangedNotification {
+	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts";
+	trackId?: TrackId;
+	taskId?: string;
+	draftId?: string;
 }

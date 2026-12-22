@@ -122,6 +122,29 @@ export type SyllabiByTrack = Record<TrackId, SyllabusNode[]>;
 export interface OlympiadSettings {
 	defaultTrack: TrackId;
 	tierSoloMinutes: Record<TierId, number>;
+	modelOverrides?: OlympiadModelOverrides;
+}
+
+export const OLYMPIAD_MODEL_ROLES = ["coach", "parser", "vision"] as const;
+export type OlympiadModelRole = (typeof OLYMPIAD_MODEL_ROLES)[number];
+
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type OlympiadThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+export interface ModelOverridePin {
+	readonly provider: string;
+	readonly id: string;
+	readonly thinkingLevel?: OlympiadThinkingLevel;
+}
+
+export type OlympiadModelOverrides = Record<OlympiadModelRole, ModelOverridePin | null>;
+
+export function defaultModelOverrides(): OlympiadModelOverrides {
+	return {
+		coach: null,
+		parser: null,
+		vision: null,
+	};
 }
 
 export interface ReservedTaskRecord {
@@ -147,11 +170,16 @@ export const MAX_KEYWORD_LENGTH = 80;
 export const MIN_NODE_SOLO_MINUTES = 5;
 export const MAX_NODE_SOLO_MINUTES = 600;
 
-const NODE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+export const NODE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const TRACK_ID_SET: ReadonlySet<string> = new Set(TRACK_IDS);
 const TIER_ID_SET: ReadonlySet<string> = new Set(TIER_IDS);
+const MODEL_ROLE_SET: ReadonlySet<string> = new Set(OLYMPIAD_MODEL_ROLES);
+const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS);
 const SYLLABUS_NODE_KEYS = ["id", "title", "tier", "soloMinutes", "notes", "keywords", "seed", "children"] as const;
-const SETTINGS_KEYS = ["defaultTrack", "tierSoloMinutes"] as const;
+const SETTINGS_REQUIRED_KEYS = ["defaultTrack", "tierSoloMinutes"] as const;
+const SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set(["defaultTrack", "tierSoloMinutes", "modelOverrides"]);
+const MODEL_PIN_ALLOWED_KEYS: ReadonlySet<string> = new Set(["provider", "id", "thinkingLevel"]);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -170,8 +198,100 @@ function isNonBlankBoundedString(value: unknown, maxLength: number): value is st
 	return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
 }
 
-function isValidNodeId(value: unknown): value is string {
+export function isValidNodeId(value: unknown): value is string {
 	return typeof value === "string" && NODE_ID_PATTERN.test(value);
+}
+
+export function isOlympiadModelRole(value: unknown): value is OlympiadModelRole {
+	return typeof value === "string" && MODEL_ROLE_SET.has(value);
+}
+
+export function isOlympiadThinkingLevel(value: unknown): value is OlympiadThinkingLevel {
+	return typeof value === "string" && THINKING_LEVEL_SET.has(value);
+}
+
+export function isValidModelOverridePin(value: unknown): value is ModelOverridePin {
+	if (!isPlainObject(value)) return false;
+	for (const key of Object.keys(value)) {
+		if (!MODEL_PIN_ALLOWED_KEYS.has(key)) return false;
+	}
+	const { provider, id, thinkingLevel } = value;
+	if (
+		typeof provider !== "string" ||
+		provider.trim().length === 0 ||
+		provider !== provider.trim() ||
+		provider.length > 120 ||
+		CONTROL_CHAR_PATTERN.test(provider)
+	) {
+		return false;
+	}
+	if (
+		typeof id !== "string" ||
+		id.trim().length === 0 ||
+		id !== id.trim() ||
+		id.length > 240 ||
+		CONTROL_CHAR_PATTERN.test(id)
+	) {
+		return false;
+	}
+	if (thinkingLevel !== undefined && !isOlympiadThinkingLevel(thinkingLevel)) {
+		return false;
+	}
+	return true;
+}
+
+export function isValidModelOverrides(value: unknown): value is OlympiadModelOverrides {
+	if (!isPlainObject(value) || !hasExactKeys(value, OLYMPIAD_MODEL_ROLES)) return false;
+	for (const role of OLYMPIAD_MODEL_ROLES) {
+		const pin = value[role];
+		if (pin !== null && !isValidModelOverridePin(pin)) return false;
+	}
+	return true;
+}
+
+export function normalizeModelOverrides(
+	overrides?: Partial<OlympiadModelOverrides>,
+): OlympiadModelOverrides {
+	const result = defaultModelOverrides();
+	if (overrides === undefined) return result;
+	if (!isPlainObject(overrides)) {
+		throw new Error("modelOverrides must be an object.");
+	}
+	for (const key of Object.keys(overrides)) {
+		if (!isOlympiadModelRole(key)) {
+			throw new Error(
+				`Invalid Olympiad model role "${key}". Expected one of: ${OLYMPIAD_MODEL_ROLES.join(", ")}.`,
+			);
+		}
+	}
+	for (const role of OLYMPIAD_MODEL_ROLES) {
+		const raw = overrides[role];
+		if (raw === undefined || raw === null) {
+			result[role] = null;
+			continue;
+		}
+		if (!isPlainObject(raw)) {
+			throw new Error(`Model override for "${role}" must be null or an object.`);
+		}
+		for (const key of Object.keys(raw)) {
+			if (!MODEL_PIN_ALLOWED_KEYS.has(key)) {
+				throw new Error(`Unexpected field "${key}" in model override for "${role}".`);
+			}
+		}
+		if (typeof raw.provider !== "string" || typeof raw.id !== "string") {
+			throw new Error(`Model override for "${role}" requires non-empty provider and id strings.`);
+		}
+		const normalized: ModelOverridePin = {
+			provider: raw.provider.trim(),
+			id: raw.id.trim(),
+			...(raw.thinkingLevel !== undefined ? { thinkingLevel: raw.thinkingLevel as OlympiadThinkingLevel } : {}),
+		};
+		if (!isValidModelOverridePin(normalized)) {
+			throw new Error(`Invalid model override pin for "${role}".`);
+		}
+		result[role] = normalized;
+	}
+	return result;
 }
 
 function isValidKeywordList(value: unknown): value is string[] {
@@ -229,6 +349,7 @@ export function defaultSettings(): OlympiadSettings {
 			T4: TIER_DEFINITIONS.T4.defaultSoloMinutes,
 			T5: TIER_DEFINITIONS.T5.defaultSoloMinutes,
 		},
+		modelOverrides: defaultModelOverrides(),
 	};
 }
 
@@ -296,12 +417,21 @@ export function isValidSyllabiByTrack(value: unknown): value is SyllabiByTrack {
 }
 
 export function isValidSettings(value: unknown): value is OlympiadSettings {
-	if (!isPlainObject(value) || !hasExactKeys(value, SETTINGS_KEYS)) return false;
-	const { defaultTrack, tierSoloMinutes } = value;
+	if (!isPlainObject(value)) return false;
+	for (const key of Object.keys(value)) {
+		if (!SETTINGS_ALLOWED_KEYS.has(key)) return false;
+	}
+	for (const required of SETTINGS_REQUIRED_KEYS) {
+		if (!Object.hasOwn(value, required)) return false;
+	}
+	const { defaultTrack, tierSoloMinutes, modelOverrides } = value;
 	if (!isTrackId(defaultTrack)) return false;
 	if (!isPlainObject(tierSoloMinutes) || !hasExactKeys(tierSoloMinutes, TIER_IDS)) return false;
 	for (const tier of TIER_IDS) {
 		if (!isValidSoloMinutesForTier(tier, tierSoloMinutes[tier])) return false;
+	}
+	if (modelOverrides !== undefined && !isValidModelOverrides(modelOverrides)) {
+		return false;
 	}
 	return true;
 }
@@ -403,6 +533,32 @@ export function findSyllabusNode(nodes: readonly SyllabusNode[], nodeId: string)
 		if (found) return found;
 	}
 	return undefined;
+}
+
+export function collectSyllabusNodeIds(nodes: readonly SyllabusNode[]): Set<string> {
+	const ids = new Set<string>();
+	function walk(list: readonly SyllabusNode[]): void {
+		for (const node of list) {
+			ids.add(node.id);
+			walk(node.children);
+		}
+	}
+	walk(nodes);
+	return ids;
+}
+
+export function flattenSyllabusNodes(
+	nodes: readonly SyllabusNode[],
+): Array<{ readonly id: string; readonly title: string; readonly tier: TierId }> {
+	const flat: Array<{ readonly id: string; readonly title: string; readonly tier: TierId }> = [];
+	function walk(list: readonly SyllabusNode[]): void {
+		for (const node of list) {
+			flat.push({ id: node.id, title: node.title, tier: node.tier });
+			walk(node.children);
+		}
+	}
+	walk(nodes);
+	return flat;
 }
 
 export function addSyllabusNode(

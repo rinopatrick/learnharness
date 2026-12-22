@@ -10,6 +10,7 @@ import {
 	renameSyllabusNode,
 	reorderSyllabusNode,
 } from "../src/domain.ts";
+import { computeParserRequestHash, type StoredParserDraftRecord } from "../src/parser-worker.ts";
 import {
 	STORE_VERSION,
 	StoreCorruptError,
@@ -17,6 +18,7 @@ import {
 	createOlympiadStores,
 	createVersionedStore,
 } from "../src/storage.ts";
+import { createAttemptRecord, createTaskRecord } from "../src/tasks.ts";
 
 function makeTempDir(prefix = "olympiad-studio-test-"): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -44,6 +46,9 @@ describe("atomic versioned storage", () => {
 			assert.equal(initial.attempts.version, STORE_VERSION);
 			assert.equal(initial.attempts.revision, 1);
 			assert.deepEqual(initial.attempts.value, []);
+			assert.equal(initial.drafts.version, STORE_VERSION);
+			assert.equal(initial.drafts.revision, 0);
+			assert.deepEqual(initial.drafts.value, []);
 			assert.deepEqual(initial.recoveryNotices, []);
 
 			assert.deepEqual(
@@ -95,25 +100,26 @@ describe("atomic versioned storage", () => {
 			const savedSettings = stores.settings.write(initial.settings.revision, updatedSettings);
 			assert.equal(savedSettings.revision, 2);
 
-			const savedTasks = stores.tasks.write(initial.tasks.revision, [
-				{
-					id: "task-1",
-					trackId: "IMO",
-					tier: "T3",
-					title: "Functional Equation Warmup",
-					createdAt: "2026-12-22T00:00:00.000Z",
-				},
-			]);
+			const sampleTask = createTaskRecord({
+				id: "task-1",
+				trackId: "IMO",
+				tier: "T3",
+				title: "Functional Equation Warmup",
+				statement: "Find all functions f: R -> R satisfying f(x + y) = f(x) + f(y) on rationals.",
+				sourceKind: "curated_external",
+				originFormat: "manual",
+				soloMinutes: 60,
+				spoilerVault: { referenceSolution: "Use induction on integers then rationals." },
+				createdAt: "2026-12-22T00:00:00.000Z",
+			});
+			const savedTasks = stores.tasks.write(initial.tasks.revision, [sampleTask]);
 			assert.equal(savedTasks.revision, 2);
 
-			const savedAttempts = stores.attempts.write(initial.attempts.revision, [
-				{
-					id: "attempt-1",
-					taskId: "task-1",
-					trackId: "IMO",
-					createdAt: "2026-12-22T01:00:00.000Z",
-				},
-			]);
+			const sampleAttempt = createAttemptRecord(sampleTask, {
+				id: "attempt-1",
+				createdAt: "2026-12-22T01:00:00.000Z",
+			});
+			const savedAttempts = stores.attempts.write(initial.attempts.revision, [sampleAttempt]);
 			assert.equal(savedAttempts.revision, 2);
 
 			const entries = fs.readdirSync(dataDir);
@@ -516,6 +522,101 @@ describe("atomic versioned storage", () => {
 		} finally {
 			cleanupDir(dataDir);
 			cleanupDir(externalDir);
+		}
+	});
+
+	test("keeps drafts.json lazy on fresh boot, persists drafts across restarts, recovers corrupt drafts from .bak, and fails closed without .bak", () => {
+		const dataDir = makeTempDir();
+		try {
+			const stores = createOlympiadStores(dataDir);
+			const initial = stores.loadAll();
+			assert.equal(initial.drafts.revision, 0);
+			assert.equal(fs.existsSync(path.join(dataDir, "drafts.json")), false);
+
+			const requestHash = computeParserRequestHash({
+				preferredTrackId: "IPhO",
+				sourceKind: "curated_external",
+				originFormat: "pdf",
+				rawStatementMarkdown: "Part A.1: Derive the equilibrium angle.",
+				model: { provider: "openai", id: "gpt-5-mini" },
+			});
+			const draft1: StoredParserDraftRecord = {
+				id: "draft-1",
+				targetTaskId: "task-draft-1",
+				requestId: "req-draft-1",
+				requestHash,
+				status: "queued",
+				preferredTrackId: "IPhO",
+				sourceKind: "curated_external",
+				originFormat: "pdf",
+				rawStatementMarkdown: "Part A.1: Derive the equilibrium angle.",
+				diagrams: [],
+				spoilerVault: { referenceSolution: "Balance torques around the pivot." },
+				createdAt: "2026-12-22T10:00:00.000Z",
+				updatedAt: "2026-12-22T10:00:00.000Z",
+			};
+
+			const saved1 = stores.drafts.write(0, [draft1]);
+			assert.equal(saved1.revision, 1);
+			assert.equal(fs.existsSync(path.join(dataDir, "drafts.json")), true);
+
+			const saved2 = stores.drafts.write(1, [{ ...draft1, status: "running", updatedAt: "2026-12-22T10:01:00.000Z" }]);
+			assert.equal(saved2.revision, 2);
+			assert.equal(fs.existsSync(path.join(dataDir, "drafts.json.bak")), true);
+
+			const reloaded = createOlympiadStores(dataDir).loadAll();
+			assert.equal(reloaded.drafts.revision, 2);
+			assert.equal(reloaded.drafts.value[0]?.status, "running");
+			assert.equal(reloaded.drafts.value[0]?.spoilerVault?.referenceSolution, "Balance torques around the pivot.");
+
+			fs.writeFileSync(path.join(dataDir, "drafts.json"), "{ broken drafts json", "utf8");
+			const recovered = createOlympiadStores(dataDir).loadAll();
+			assert.equal(recovered.drafts.revision, 1);
+			assert.equal(recovered.drafts.value[0]?.status, "queued");
+			assert.equal(recovered.recoveryNotices.length, 1);
+			assert.match(recovered.recoveryNotices[0]!, /drafts\.json.*drafts\.json\.bak/);
+		} finally {
+			cleanupDir(dataDir);
+		}
+
+		const failClosedDir = makeTempDir();
+		try {
+			fs.writeFileSync(path.join(failClosedDir, "drafts.json"), "{ corrupt drafts", "utf8");
+			const stores = createOlympiadStores(failClosedDir);
+			assert.throws(
+				() => stores.loadAll(),
+				(error: unknown) =>
+					error instanceof StoreCorruptError &&
+					error.code === "CORRUPT_STORE" &&
+					error.fileName === "drafts.json",
+			);
+			assert.equal(fs.existsSync(path.join(failClosedDir, "settings.json")), false);
+			assert.equal(fs.existsSync(path.join(failClosedDir, "tasks.json")), false);
+		} finally {
+			cleanupDir(failClosedDir);
+		}
+	});
+
+	test("loads legacy settings.json without modelOverrides cleanly", () => {
+		const dataDir = makeTempDir();
+		try {
+			const legacyPayload = {
+				version: 1,
+				revision: 4,
+				value: {
+					defaultTrack: "IOI",
+					tierSoloMinutes: { T1: 20, T2: 35, T3: 60, T4: 150, T5: 240 },
+				},
+			};
+			fs.writeFileSync(path.join(dataDir, "settings.json"), `${JSON.stringify(legacyPayload, null, 2)}\n`, "utf8");
+
+			const loaded = createOlympiadStores(dataDir).loadAll();
+			assert.equal(loaded.settings.revision, 4);
+			assert.equal(loaded.settings.value.defaultTrack, "IOI");
+			assert.equal(loaded.settings.value.modelOverrides, undefined);
+			assert.deepEqual(loaded.recoveryNotices, []);
+		} finally {
+			cleanupDir(dataDir);
 		}
 	});
 });

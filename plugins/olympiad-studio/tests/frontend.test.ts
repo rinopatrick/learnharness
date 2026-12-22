@@ -230,7 +230,30 @@ async function createEndToEndHarness(options: {
 		},
 		inference: poisonService("ctx.inference"),
 		agents: poisonService("ctx.agents"),
-		workers: poisonService("ctx.workers"),
+		workers: {
+			register() {
+				return () => {};
+			},
+			list() {
+				return [];
+			},
+			start() {
+				throw new Error("Forbidden service access: ctx.workers.start");
+			},
+			get() {
+				throw new Error("Forbidden service access: ctx.workers.get");
+			},
+			subscribe() {
+				throw new Error("Forbidden service access: ctx.workers.subscribe");
+			},
+			wait() {
+				throw new Error("Forbidden service access: ctx.workers.wait");
+			},
+			cancel() {
+				throw new Error("Forbidden service access: ctx.workers.cancel");
+			},
+			async dispose() {},
+		},
 		createBackgroundTool() {
 			throw new Error("Forbidden backend service access: createBackgroundTool");
 		},
@@ -811,9 +834,9 @@ function getTreeRows(handles: TrackedHandle[]): PluginTreeRow[] {
 }
 
 function getSettingsRows(handles: TrackedHandle[]): PluginSettingsRow[] {
-	const rowsHandle = handles.findLast((h) => h.kind === "settings-rows" && !h.disposed);
-	assert.ok(rowsHandle, "Expected an active mounted settings-rows handle");
-	return (rowsHandle.props as PluginSettingsSchema).rows;
+	const active = handles.filter((h) => h.kind === "settings-rows" && !h.disposed);
+	assert.ok(active.length > 0, "Expected at least one active mounted settings-rows handle");
+	return active.flatMap((h) => (h.props as PluginSettingsSchema).rows);
 }
 
 describe("Olympiad Studio frontend DOM fixture", () => {

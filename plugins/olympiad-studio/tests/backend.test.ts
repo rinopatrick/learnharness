@@ -109,6 +109,7 @@ function makeGraphSnapshot(): GraphSnapshot {
 function createBackendHarness(dataDirectory: string, graph: GraphSnapshot = makeGraphSnapshot()) {
 	const controller = new AbortController();
 	const handlers = new Map<string, (input: unknown) => unknown | Promise<unknown>>();
+	const registeredWorkers = new Set<string>();
 	const emitted: Array<{ topic: string; data: unknown }> = [];
 	const cleanups: PluginCleanup[] = [];
 	let graphReadCount = 0;
@@ -148,7 +149,36 @@ function createBackendHarness(dataDirectory: string, graph: GraphSnapshot = make
 		},
 		inference: poisonService("ctx.inference"),
 		agents: poisonService("ctx.agents"),
-		workers: poisonService("ctx.workers"),
+		workers: {
+			register(definition) {
+				if (registeredWorkers.has(definition.id)) {
+					throw new Error(`Duplicate worker registered: ${definition.id}`);
+				}
+				registeredWorkers.add(definition.id);
+				return () => {
+					registeredWorkers.delete(definition.id);
+				};
+			},
+			list() {
+				return [];
+			},
+			start() {
+				throw new Error("Forbidden backend service access: ctx.workers.start");
+			},
+			get() {
+				throw new Error("Forbidden backend service access: ctx.workers.get");
+			},
+			subscribe() {
+				throw new Error("Forbidden backend service access: ctx.workers.subscribe");
+			},
+			wait() {
+				throw new Error("Forbidden backend service access: ctx.workers.wait");
+			},
+			cancel() {
+				throw new Error("Forbidden backend service access: ctx.workers.cancel");
+			},
+			async dispose() {},
+		},
 		createBackgroundTool() {
 			throw new Error("Forbidden backend service access: createBackgroundTool");
 		},
@@ -203,6 +233,7 @@ function createBackendHarness(dataDirectory: string, graph: GraphSnapshot = make
 	return {
 		ctx,
 		handlers,
+		registeredWorkers,
 		emitted,
 		dispose,
 		call,
@@ -219,6 +250,7 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 		const dataDir = path.join(outer, "plugin-data");
 		const harness = createBackendHarness(dataDir);
 		try {
+			assert.equal(harness.registeredWorkers.has("olympiad-task-parser-v1"), true);
 			assert.deepEqual(fs.readdirSync(outer), ["plugin-data"]);
 			assert.deepEqual(
 				fs.readdirSync(dataDir).sort(),
@@ -237,7 +269,7 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 			assert.equal(state.settings.defaultTrack, "IMO");
 			assert.equal(state.ledgers.tasksCount, 0);
 			assert.equal(state.ledgers.attemptsCount, 0);
-			assert.deepEqual(state.revisions, { syllabus: 1, settings: 1 });
+			assert.deepEqual(state.revisions, { syllabus: 1, settings: 1, tasks: 1, attempts: 1, drafts: 0 });
 			assert.deepEqual(state.recoveryNotices, []);
 			assert.equal(harness.graphReadCount, 1);
 
@@ -338,6 +370,7 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 
 			await first.deactivate();
 			assert.equal(first.handlers.size, 0, "deactivation must unregister every handler");
+			assert.equal(first.registeredWorkers.size, 0, "deactivation must unregister parser worker");
 			first.dispose();
 			assert.equal(fs.existsSync(path.join(dataDir, "syllabus.json")), true, "deactivation must preserve saved data");
 

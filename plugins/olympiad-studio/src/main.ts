@@ -21,9 +21,11 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
-import { actionsIcon, olympiadStudioIcon, plusIcon } from "./icon.ts";
+import { actionsIcon, olympiadStudioIcon, plusIcon, uploadIcon } from "./icon.ts";
+import { openImportTaskDialog } from "./import-dialog.ts";
 import type { AddNodeOutput, StateMutationOutput, StudioState } from "./protocol.ts";
 import { mountSettingsView } from "./settings-view.ts";
+import { mountTaskBankView } from "./task-bank-view.ts";
 import {
 	createTierSelect,
 	el,
@@ -35,6 +37,7 @@ import {
 	lifetime,
 	mountButton,
 	mountRecoveryCard,
+	openStudioDialog,
 	parseKeywordsField,
 	parseSoloMinutesInput,
 	rowKey,
@@ -85,20 +88,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
 	let lastError: string | null = null;
 	let refreshing: Promise<void> | null = null;
 	let refreshAgain = false;
+	let stateSequence = 0;
 
 	const observers = new Set<StateObserver>();
 	const registrations: Array<() => void> = [];
 
-	const publish = (next: StudioState): void => {
-		if (disposed || ctx.signal.aborted) return;
-		if (
-			snapshot &&
-			lastError === null &&
-			(next.revisions.syllabus < snapshot.revisions.syllabus ||
-				next.revisions.settings < snapshot.revisions.settings)
-		) {
-			return;
-		}
+	const applyState = (next: StudioState): void => {
 		snapshot = next;
 		lastError = null;
 		for (const observer of [...observers]) {
@@ -106,8 +101,15 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		}
 	};
 
+	const publish = (next: StudioState): void => {
+		if (disposed || ctx.signal.aborted) return;
+		stateSequence += 1;
+		applyState(next);
+	};
+
 	const report = (cause: unknown): void => {
 		if (disposed || ctx.signal.aborted) return;
+		stateSequence += 1;
 		snapshot = null;
 		lastError = errorMessage(cause);
 		for (const observer of [...observers]) {
@@ -126,13 +128,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		refreshing = (async () => {
 			do {
 				refreshAgain = false;
+				const seq = stateSequence;
 				try {
 					const state = await ctx.call<StudioState>("get-state");
 					if (observers.size > 0 && !disposed && !ctx.signal.aborted) {
-						publish(state);
+						if (seq !== stateSequence) {
+							continue;
+						}
+						applyState(state);
 					}
 				} catch (cause) {
 					if (observers.size > 0 && !disposed && !ctx.signal.aborted) {
+						if (seq !== stateSequence) {
+							continue;
+						}
 						report(cause);
 					}
 				}
@@ -161,69 +170,6 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		void refresh();
 	};
 
-	function openStudioDialog(
-		title: string,
-		parentSignal: AbortSignal,
-		build: (helpers: {
-			body: HTMLElement;
-			actions: HTMLElement;
-			signal: AbortSignal;
-			run: (action: () => Promise<void>) => () => Promise<void>;
-			close: () => void;
-		}) => void,
-	): void {
-		let dialogHandle: PluginWidgetHandle<unknown> | undefined;
-		dialogHandle = widget(
-			ctx.ui.openDialog(
-				{
-					title,
-					content: (container, hostSignal) => {
-						const scope = lifetime(parentSignal, hostSignal, ctx.signal);
-						const root = el("div", "os-root os-dialog");
-						const heading = el("h2", "os-dialog-heading", title);
-						const body = el("div", "os-dialog");
-						const errorEl = el("p", "os-error");
-						errorEl.setAttribute("role", "alert");
-						const actions = el("div", "os-actions");
-						const close = (): void => {
-							dialogHandle?.dispose();
-						};
-						const run =
-							(action: () => Promise<void>) =>
-							async (): Promise<void> => {
-								if (scope.signal.aborted) return;
-								errorEl.textContent = "";
-								try {
-									await action();
-								} catch (cause) {
-									if (!scope.signal.aborted) {
-										errorEl.textContent = errorMessage(cause);
-									}
-								}
-							};
-
-						root.append(heading, body, errorEl, actions);
-						container.append(root);
-						build({ body, actions, signal: scope.signal, run, close });
-						mountButton(ctx.ui, actions, "Cancel", close, scope.signal, { variant: "ghost" });
-
-						const initialFocus = body.querySelector<HTMLElement>("input, textarea, select");
-						if (initialFocus) {
-							initialFocus.focus?.();
-						}
-
-						return () => {
-							scope.abort();
-							root.remove();
-						};
-					},
-				},
-				{ signal: parentSignal },
-			),
-			parentSignal,
-		);
-	}
-
 	function mountStudio(container: HTMLElement, hostSignal: AbortSignal): () => void {
 		const view = lifetime(hostSignal, ctx.signal);
 		const signal = view.signal;
@@ -241,13 +187,19 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 		const topbar = el("div", "os-topbar");
 		const switcherSlot = el("div", "os-track-switcher");
-		topbar.append(switcherSlot);
+		const topbarActions = el("div", "os-topbar-actions");
+		const sectionSwitcherSlot = el("div", "os-section-switcher");
+		const importButtonSlot = el("div", "os-import-trigger");
+		topbarActions.append(sectionSwitcherSlot, importButtonSlot);
+		topbar.append(switcherSlot, topbarActions);
 
 		const noticeBanner = el("section", "os-notice");
 		noticeBanner.setAttribute("role", "status");
 		noticeBanner.hidden = true;
 
 		const actionError = el("p", "os-error");
+
+		const syllabusSection = el("div", "os-section-syllabus");
 
 		const header = el("section", "os-header");
 		const headerTop = el("div", "os-header-top");
@@ -277,12 +229,18 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		inspector.setAttribute("aria-label", "Topic inspector");
 
 		mainGrid.append(treePanel, inspector);
-		workspace.append(topbar, noticeBanner, actionError, header, mainGrid);
+		syllabusSection.append(header, mainGrid);
+
+		const tasksSection = el("div", "os-section-tasks");
+		tasksSection.hidden = true;
+
+		workspace.append(topbar, noticeBanner, actionError, syllabusSection, tasksSection);
 		root.append(recovery.element, workspace);
 		container.append(root);
 
 		let currentState: StudioState | null = null;
 		let activeTrack: TrackId | null = null;
+		let activeSection: "syllabus" | "tasks" = "syllabus";
 		let userSelectedTrack = false;
 		let renderedBadgesTrack: TrackId | null = null;
 		let headerBadgesScope = lifetime(signal);
@@ -306,6 +264,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			}
 		};
 
+		const applySectionVisibility = (): void => {
+			syllabusSection.hidden = activeSection !== "syllabus";
+			tasksSection.hidden = activeSection !== "tasks";
+			switcherSlot.hidden = activeSection !== "syllabus";
+			sectionSwitcher.update({ value: activeSection });
+		};
+
 		const switcher: PluginFocusableWidgetHandle<PluginSelectProps> = widget(
 			ctx.ui.mountSegmentedControl(
 				switcherSlot,
@@ -325,6 +290,62 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			),
 			signal,
 		);
+
+		const sectionSwitcher: PluginFocusableWidgetHandle<PluginSelectProps> = widget(
+			ctx.ui.mountSegmentedControl(
+				sectionSwitcherSlot,
+				{
+					label: "Workspace section",
+					value: "syllabus",
+					options: [
+						{ value: "syllabus", label: "Syllabus" },
+						{ value: "tasks", label: "Task Bank" },
+					],
+					onChange: (value) => {
+						if (signal.aborted) return;
+						if (value !== "syllabus" && value !== "tasks") return;
+						activeSection = value;
+						setActionError("");
+						applySectionVisibility();
+					},
+				},
+				{ signal },
+			),
+			signal,
+		);
+
+		const openImport = (resumeDraftId?: string): void => {
+			if (!currentState || signal.aborted) return;
+			openImportTaskDialog({
+				ctx,
+				getSnapshot: () => snapshot,
+				publish,
+				observe,
+				parentSignal: signal,
+				initialTrackId: activeTrack ?? currentState.settings.defaultTrack,
+				...(resumeDraftId ? { resumeDraftId } : {}),
+				onImported: (taskId) => {
+					activeSection = "tasks";
+					applySectionVisibility();
+					taskBank.selectTask(taskId, { resetFiltersIfHidden: true });
+				},
+			});
+		};
+
+		mountButton(ctx.ui, importButtonSlot, "Import task", () => openImport(), signal, {
+			variant: "default",
+			icon: uploadIcon,
+		});
+
+		const taskBank = mountTaskBankView({
+			ctx,
+			getSnapshot: () => snapshot,
+			publish,
+			signal,
+			onOpenImport: () => openImport(),
+			onResumeDraft: (draftId) => openImport(draftId),
+		});
+		tasksSection.append(taskBank.element);
 
 		mountButton(
 			ctx.ui,
@@ -414,6 +435,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			const initialTier: TierId = parentNode ? parentNode.tier : "T1";
 			const initialBudget = currentState.settings.tierSoloMinutes[initialTier];
 			openStudioDialog(
+				ctx.ui,
+				ctx.signal,
 				parentNode ? "Add subtopic" : "Add topic",
 				signal,
 				({ body, actions, signal: dialogSignal, run, close }) => {
@@ -473,7 +496,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 		function openRenameDialog(trackId: TrackId, node: SyllabusNode): void {
 			if (signal.aborted) return;
-			openStudioDialog("Rename topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
+			openStudioDialog(ctx.ui, ctx.signal, "Rename topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
 				const titleInput = el("input", "os-input");
 				titleInput.type = "text";
 				titleInput.name = "title";
@@ -506,7 +529,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 		function openAnnotateDialog(trackId: TrackId, node: SyllabusNode): void {
 			if (signal.aborted) return;
-			openStudioDialog("Annotate topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
+			openStudioDialog(ctx.ui, ctx.signal, "Annotate topic", signal, ({ body, actions, signal: dialogSignal, run, close }) => {
 				const notesInput = el("textarea", "os-input");
 				notesInput.name = "notes";
 				notesInput.value = node.notes;
@@ -967,6 +990,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 			renderTree(currentState, trackId);
 			renderInspector();
+			applySectionVisibility();
+			taskBank.update(currentState);
 		}
 
 		observe((state, loadError) => {

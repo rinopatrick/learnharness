@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+	OLYMPIAD_MODEL_ROLES,
+	THINKING_LEVELS,
 	TIER_DEFINITIONS,
 	TIER_IDS,
 	TRACK_IDS,
 	TRACK_PROFILES,
 	addSyllabusNode,
 	annotateSyllabusNode,
+	collectSyllabusNodeIds,
+	defaultModelOverrides,
 	defaultSettings,
 	findSyllabusNode,
+	flattenSyllabusNodes,
 	formatNodeSoloMinutesError,
 	formatSoloMinutes,
 	formatTierSoloBudgetError,
@@ -17,11 +22,14 @@ import {
 	isReservedTaskRecord,
 	isTierId,
 	isTrackId,
+	isValidModelOverridePin,
+	isValidModelOverrides,
 	isValidNodeSoloMinutes,
 	isValidSettings,
 	isValidSoloMinutesForTier,
 	isValidSyllabiByTrack,
 	isValidSyllabusNodeList,
+	normalizeModelOverrides,
 	renameSyllabusNode,
 	reorderSyllabusNode,
 	type SyllabusNode,
@@ -427,5 +435,55 @@ describe("boundary validators", () => {
 			}),
 			false,
 		);
+	});
+
+	test("validates model override pins, legacy settings compatibility, and syllabus tree helpers", () => {
+		assert.deepEqual(OLYMPIAD_MODEL_ROLES, ["coach", "parser", "vision"]);
+		assert.deepEqual(THINKING_LEVELS, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+		assert.deepEqual(defaultModelOverrides(), { coach: null, parser: null, vision: null });
+
+		assert.equal(isValidModelOverridePin({ provider: "openai", id: "gpt-5-mini" }), true);
+		assert.equal(
+			isValidModelOverridePin({ provider: "anthropic", id: "claude-opus-4-6", thinkingLevel: "high" }),
+			true,
+		);
+		assert.equal(isValidModelOverridePin({ provider: " openai ", id: "gpt-5-mini" }), false);
+		assert.equal(
+			isValidModelOverridePin({ provider: "openai", id: "gpt-5-mini", thinkingLevel: "ultra" }),
+			false,
+		);
+		assert.equal(
+			isValidModelOverridePin({ provider: "openai", id: "gpt-5-mini", extra: true }),
+			false,
+		);
+
+		assert.equal(isValidModelOverrides(defaultModelOverrides()), true);
+		assert.equal(isValidModelOverrides({ coach: null, parser: null }), false);
+
+		const normalized = normalizeModelOverrides({
+			parser: { provider: " openai ", id: " gpt-5-mini ", thinkingLevel: "low" },
+		});
+		assert.deepEqual(normalized, {
+			coach: null,
+			parser: { provider: "openai", id: "gpt-5-mini", thinkingLevel: "low" },
+			vision: null,
+		});
+
+		const legacySettings = {
+			defaultTrack: "IMO",
+			tierSoloMinutes: defaultSettings().tierSoloMinutes,
+		};
+		assert.equal(isValidSettings(legacySettings), true);
+		assert.equal(isValidSettings({ ...legacySettings, modelOverrides: normalized }), true);
+		assert.equal(isValidSettings({ ...legacySettings, modelOverrides: { coach: "bad" } }), false);
+
+		const syllabi = createSeedSyllabi();
+		const imoIds = collectSyllabusNodeIds(syllabi.IMO);
+		const imoFlat = flattenSyllabusNodes(syllabi.IMO);
+		assert.equal(imoIds.size, imoFlat.length);
+		assert.equal(imoIds.has("imo-alg"), true);
+		assert.equal(imoIds.has("imo-alg-poly"), true);
+		assert.equal(imoFlat[0]?.id, "imo-alg");
+		assert.equal(imoFlat[1]?.id, "imo-alg-poly");
 	});
 });
