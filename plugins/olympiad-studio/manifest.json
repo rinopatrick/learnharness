@@ -1,0 +1,12 @@
+{
+	"apiVersion": 1,
+	"id": "olympiad-studio",
+	"name": "Olympiad Studio",
+	"icon": "trophy",
+	"version": "0.1.0",
+	"minAppVersion": "0.9.0",
+	"description": "Multi-track STEM olympiad search-training workspace for IMO, IPhO, IOI, and IAIO with editable seed syllabus trees and read-only Knowledge graph coverage signals.",
+	"main": "main.js",
+	"backend": "backend.cjs",
+	"styles": "styles.css"
+}
