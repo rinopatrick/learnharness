@@ -1441,6 +1441,62 @@ describe("Olympiad Studio async AI Parser Draft worker lifecycle and restart rec
 			});
 			assert.equal(revealed.spoiler.referenceSolution, SECRET_SOLUTION);
 			assert.equal(revealed.spoiler.markingScheme, undefined);
+
+			const sAfter = await harness.call<StudioState>("get-state");
+			const d3 = await harness.call<StartParserDraftOutput>("start-parser-draft", {
+				preferredTrackId: "IMO",
+				sourceKind: "curated_external",
+				originFormat: "markdown",
+				rawStatementMarkdown: "Selective commit carrySpoiler statement.",
+				spoilerVault: {
+					referenceSolution: SECRET_SOLUTION,
+					markingScheme: SECRET_SCHEME,
+				},
+				expectedRevision: sAfter.revisions.drafts,
+			});
+			await workerHub.succeed(d3.draft.workerTaskId!, {
+				title: "Selective Commit Spoiler Task",
+				statement: "Selective commit carrySpoiler statement.",
+				suggestedTrackId: "IMO",
+				suggestedTier: "T3",
+				syllabusNodeIds: ["imo-alg-poly"],
+				subparts: [],
+				warnings: [],
+			});
+			await flush();
+
+			const sReady3 = await harness.call<StudioState>("get-state");
+			const committed3 = await harness.call<CommitParserDraftOutput>("commit-parser-draft", {
+				draftId: d3.draft.id,
+				trackId: "IMO",
+				tier: "T3",
+				title: "Selective Commit Spoiler Task",
+				statement: "Selective commit carrySpoiler statement.",
+				syllabusNodeIds: ["imo-alg-poly"],
+				carrySpoiler: { referenceSolution: false, markingScheme: true },
+				expectedDraftsRevision: sReady3.revisions.drafts,
+				expectedTasksRevision: sReady3.revisions.tasks,
+			});
+			assert.deepEqual(committed3.task.spoilerLock, {
+				state: "locked",
+				hasReferenceSolution: false,
+				hasMarkingScheme: true,
+			});
+			const req3 = await harness.call<RequestTaskSpoilerUnlockOutput>("request-task-spoiler-unlock", {
+				taskId: committed3.task.id,
+				expectedRevision: committed3.state.revisions.tasks,
+			});
+			await harness.call<ConfirmTaskSpoilerUnlockOutput>("confirm-task-spoiler-unlock", {
+				taskId: committed3.task.id,
+				unlockToken: req3.unlockToken,
+				acknowledged: true,
+				expectedRevision: committed3.state.revisions.tasks,
+			});
+			const revealed3 = await harness.call<ReadTaskSpoilerOutput>("read-task-spoiler", {
+				taskId: committed3.task.id,
+			});
+			assert.equal(revealed3.spoiler.referenceSolution, undefined);
+			assert.equal(revealed3.spoiler.markingScheme, SECRET_SCHEME);
 		} finally {
 			await harness.deactivate();
 			cleanupDir(dataDir);

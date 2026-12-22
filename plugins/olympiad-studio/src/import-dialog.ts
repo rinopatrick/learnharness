@@ -257,16 +257,18 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 			}
 
 			function getSpoilerPresence(): { hasRef: boolean; hasScheme: boolean; hasAny: boolean } {
+				const usesCarriedFlags =
+					carriedDraftId !== null && (activeDraft === null || activeDraft.id === carriedDraftId);
 				const hasRef =
 					concealedSpoiler.referenceSolution.text.trim().length > 0 ||
-					(activeDraft
-						? activeDraft.hasReferenceSolution
-						: carriedDraftId !== null && carriedFromDisk.referenceSolution);
+					(usesCarriedFlags
+						? carriedFromDisk.referenceSolution
+						: Boolean(activeDraft?.hasReferenceSolution));
 				const hasScheme =
 					concealedSpoiler.markingScheme.text.trim().length > 0 ||
-					(activeDraft
-						? activeDraft.hasMarkingScheme
-						: carriedDraftId !== null && carriedFromDisk.markingScheme);
+					(usesCarriedFlags
+						? carriedFromDisk.markingScheme
+						: Boolean(activeDraft?.hasMarkingScheme));
 				return { hasRef, hasScheme, hasAny: hasRef || hasScheme };
 			}
 
@@ -296,7 +298,14 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 
 			async function returnToInputFromDraft(): Promise<void> {
 				setError("");
-				if (activeDraft && hasDiskOnlyCarriedSpoiler(activeDraft)) {
+				const isTrackedCarriedDraft = activeDraft !== null && carriedDraftId === activeDraft.id;
+				if (isTrackedCarriedDraft) {
+					if (!carriedFromDisk.referenceSolution && !carriedFromDisk.markingScheme) {
+						await discardActiveDraftBestEffort();
+						if (dialogSignal.aborted) return;
+						carriedDraftId = null;
+					}
+				} else if (activeDraft && hasDiskOnlyCarriedSpoiler(activeDraft)) {
 					rememberDiskCarriedSpoiler(activeDraft);
 				} else {
 					await discardActiveDraftBestEffort();

@@ -2235,4 +2235,96 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			cleanupDir(dataDir);
 		}
 	});
+
+	test("keeps a selectively cleared disk-carried spoiler cleared across Review manually and Back to input", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+			switchToTaskBank(h.app);
+			await settleUi();
+
+			const initialState = await h.callBackend<StudioState>("get-state");
+			const started = await h.callBackend<{ state: StudioState; draft: { id: string; workerTaskId?: string } }>(
+				"start-parser-draft",
+				{
+					preferredTrackId: "IMO",
+					sourceKind: "curated_external",
+					originFormat: "markdown",
+					rawStatementMarkdown: "# Selective Clear Task\n\nProve that $n^2 + 1$ has no prime divisor $3 \\pmod 4$.",
+					spoilerVault: {
+						referenceSolution: SECRET_SOLUTION,
+						markingScheme: SECRET_SCHEME,
+					},
+					expectedRevision: initialState.revisions.drafts,
+				},
+			);
+			h.workerHub.fail(started.draft.workerTaskId!, "Parser timeout");
+			await settleUi();
+
+			const banner = h.app.querySelector(".os-pending-drafts")!;
+			assert.ok(banner && !banner.hasAttribute("hidden"));
+			clickButton(banner, "View status");
+			await settleUi();
+
+			const dialog = h.document.querySelector("[role=dialog]")!;
+			clickButton(dialog, "Back to input");
+			await settleUi();
+
+			const spoilerFields = [...dialog.querySelectorAll(".os-import-spoiler-field")];
+			assert.equal(spoilerFields.length, 2);
+			assert.ok(spoilerFields[0]!.textContent?.includes("Saved reference solution"));
+			assert.ok(spoilerFields[1]!.textContent?.includes("Saved marking scheme"));
+
+			clickButton(spoilerFields[1]!, "Clear");
+			await settleUi();
+			assert.equal(spoilerFields[1]!.textContent?.includes("Saved marking scheme"), false);
+
+			clickButton(dialog, "Review manually");
+			await settleUi();
+			const stage3Notice = dialog.querySelector(".os-spoiler-concealed-notice")?.textContent ?? "";
+			assert.ok(stage3Notice.includes("Reference solution"));
+			assert.equal(stage3Notice.includes("Marking scheme"), false);
+
+			clickButton(dialog, "Back to input");
+			await settleUi();
+			const fieldsAfterReturn = [...dialog.querySelectorAll(".os-import-spoiler-field")];
+			assert.ok(fieldsAfterReturn[0]!.textContent?.includes("Saved reference solution"));
+			assert.equal(
+				fieldsAfterReturn[1]!.textContent?.includes("Saved marking scheme"),
+				false,
+				"cleared marking scheme must not resurrect after returning from Stage 3",
+			);
+
+			clickButton(dialog, "Review manually");
+			await settleUi();
+			clickButton(dialog, "Save to Task Bank");
+			await settleUi();
+
+			const savedState = await h.callBackend<StudioState>("get-state");
+			const saved = savedState.tasks.find((t) => t.title === "Selective Clear Task");
+			assert.ok(saved);
+			assert.equal(saved.provenance, "official");
+			assert.deepEqual(saved.spoilerLock, {
+				state: "locked",
+				hasReferenceSolution: true,
+				hasMarkingScheme: false,
+			});
+
+			clickButton(h.app, "Unlock reference solution...");
+			await settleUi();
+			const unlockDialog = h.document.querySelector("[role=dialog]")!;
+			clickButton(unlockDialog, "Continue to final confirmation");
+			await settleUi();
+			clickButton(unlockDialog, "Reveal solution permanently");
+			await settleUi();
+
+			const detail = h.app.querySelector(".os-task-detail")!;
+			assert.ok(detail.textContent?.includes(SECRET_SOLUTION));
+			assert.equal(detail.textContent?.includes(SECRET_SCHEME), false);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
 });
