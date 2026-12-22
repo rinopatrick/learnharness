@@ -20,6 +20,7 @@ import {
 	type AttemptRecord,
 	type StoredAttemptRecord,
 } from "./attempts.ts";
+import { isValidStoredPresolveList, type StoredPresolveRecord } from "./hints.ts";
 import { createSeedSyllabi } from "./seed-syllabus.ts";
 import { isValidStoredTaskList, type StoredTaskRecord } from "./tasks.ts";
 
@@ -84,6 +85,7 @@ export interface LoadedOlympiadStores {
 	tasks: VersionedEnvelope<StoredTaskRecord[]>;
 	attempts: VersionedEnvelope<AttemptRecord[]>;
 	drafts: VersionedEnvelope<StoredParserDraftRecord[]>;
+	presolves: VersionedEnvelope<StoredPresolveRecord[]>;
 	recoveryNotices: string[];
 }
 
@@ -93,6 +95,7 @@ export interface OlympiadStores {
 	readonly tasks: VersionedStore<StoredTaskRecord[]>;
 	readonly attempts: VersionedStore<StoredAttemptRecord[], AttemptRecord[]>;
 	readonly drafts: VersionedStore<StoredParserDraftRecord[]>;
+	readonly presolves: VersionedStore<StoredPresolveRecord[]>;
 	seedMissingStoresSafely(): void;
 	loadAll(): LoadedOlympiadStores;
 }
@@ -504,6 +507,12 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		isValidStoredParserDraftList,
 		storeOptions,
 	);
+	const presolves = createVersionedStore<StoredPresolveRecord[]>(
+		dir,
+		"presolves",
+		isValidStoredPresolveList,
+		storeOptions,
+	);
 
 	function loadAll(): LoadedOlympiadStores {
 		assertSafeDirectory(dir, settings.fileName);
@@ -513,6 +522,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		const existingTasks = tasks.read();
 		const existingAttempts = attempts.read();
 		const existingDrafts = drafts.read();
+		const existingPresolves = presolves.read();
 
 		const resolvedSettings = existingSettings ?? settings.write(0, defaultSettings());
 		const resolvedSyllabus =
@@ -524,8 +534,13 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			revision: resolvedRawAttempts.revision,
 			value: normalizeStoredAttemptList(resolvedRawAttempts.value, resolvedTasks.value),
 		};
-		// Keep drafts.json lazy on fresh boot so only the 4 base stores exist before any parser draft is saved.
+		// Keep drafts.json and presolves.json lazy on fresh boot so only the 4 base stores exist until written.
 		const resolvedDrafts: VersionedEnvelope<StoredParserDraftRecord[]> = existingDrafts ?? {
+			version: STORE_VERSION,
+			revision: 0,
+			value: [],
+		};
+		const resolvedPresolves: VersionedEnvelope<StoredPresolveRecord[]> = existingPresolves ?? {
 			version: STORE_VERSION,
 			revision: 0,
 			value: [],
@@ -537,6 +552,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			tasks: resolvedTasks,
 			attempts: resolvedAttempts,
 			drafts: resolvedDrafts,
+			presolves: resolvedPresolves,
 			recoveryNotices: [...sessionRecoveryNotices],
 		};
 	}
@@ -551,6 +567,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		tasks,
 		attempts,
 		drafts,
+		presolves,
 		seedMissingStoresSafely,
 		loadAll,
 	};
