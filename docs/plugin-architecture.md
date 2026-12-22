@@ -74,8 +74,8 @@ Code/data locations are explicit:
 | Automatic update opt-ins | `automaticUpdates` in `<learning data>/plugins-state.json` (plugin ID and attested repository only) |
 | Terminal community-update result, host-owned | `<learning data>/plugin-updates/<id>.failed` (installed attestation and failed version/SHA only) |
 
-`core-plugins.json` selects Flashcards, Coding Questions, Drawing Pad, Rich Code Blocks, Session Notes
-and Interactive Learning. Interactive Learning uses
+`core-plugins.json` selects Flashcards, Coding Questions, Drawing Pad, Rich Code Blocks, Session Notes,
+Interactive Learning, and Olympiad Studio. Interactive Learning uses
 the Electron-only Modules launcher and a shared experiment view.
 `plugins:build-core` builds/stages those packages, assets and licenses before supported
 web/desktop dev and production builds. UI Showcase stays a developer example. Staging

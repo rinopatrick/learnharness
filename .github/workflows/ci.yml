@@ -36,6 +36,8 @@ jobs:
       - run: npm run typecheck
       - run: npm --prefix plugins/interactive-learning run typecheck
       - run: npm --prefix plugins/interactive-learning test
+      - run: npm --prefix plugins/olympiad-studio run typecheck
+      - run: npm --prefix plugins/olympiad-studio test
       - run: npm test
       - name: Run Python skill tests (Linux)
         if: runner.os == 'Linux'
