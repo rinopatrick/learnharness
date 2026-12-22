@@ -189,6 +189,17 @@ export interface ListTasksOutput {
 	tasks: PublicTaskView[];
 }
 
+export interface GetTaskInput {
+	taskId: string;
+}
+
+export interface GetTaskOutput {
+	task: PublicTaskView;
+	attempts: AttemptRecord[];
+	tasksRevision: number;
+	attemptsRevision: number;
+}
+
 export interface RequestTaskSpoilerUnlockInput {
 	taskId: string;
 	expectedRevision: number;

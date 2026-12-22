@@ -230,7 +230,30 @@ async function createEndToEndHarness(options: {
 		},
 		inference: poisonService("ctx.inference"),
 		agents: poisonService("ctx.agents"),
-		workers: poisonService("ctx.workers"),
+		workers: {
+			register() {
+				return () => {};
+			},
+			list() {
+				return [];
+			},
+			start() {
+				throw new Error("Forbidden service access: ctx.workers.start");
+			},
+			get() {
+				throw new Error("Forbidden service access: ctx.workers.get");
+			},
+			subscribe() {
+				throw new Error("Forbidden service access: ctx.workers.subscribe");
+			},
+			wait() {
+				throw new Error("Forbidden service access: ctx.workers.wait");
+			},
+			cancel() {
+				throw new Error("Forbidden service access: ctx.workers.cancel");
+			},
+			async dispose() {},
+		},
 		createBackgroundTool() {
 			throw new Error("Forbidden backend service access: createBackgroundTool");
 		},

@@ -1,7 +1,12 @@
-import { randomUUID } from "node:crypto";
-import type { PluginBackendContext } from "learnharness-plugin-api";
+import { randomBytes, randomUUID } from "node:crypto";
+import type {
+	PluginBackendContext,
+	PluginTaskOutcome,
+	PluginTaskSnapshot,
+} from "learnharness-plugin-api";
 import { computeGraphCoverageByTrack } from "./coverage.ts";
 import {
+	OLYMPIAD_MODEL_ROLES,
 	TIER_DEFINITIONS,
 	TIER_IDS,
 	TRACK_IDS,
@@ -10,28 +15,115 @@ import {
 	annotateSyllabusNode,
 	formatNodeSoloMinutesError,
 	formatTierSoloBudgetError,
+	isOlympiadModelRole,
 	isPlainObject,
 	isTierId,
 	isTrackId,
+	isValidNodeId,
 	isValidNodeSoloMinutes,
 	isValidSettings,
 	isValidSoloMinutesForTier,
+	normalizeModelOverrides,
 	renameSyllabusNode,
 	reorderSyllabusNode,
+	type OlympiadModelOverrides,
+	type OlympiadModelRole,
 	type OlympiadSettings,
+	type OlympiadThinkingLevel,
 	type SyllabiByTrack,
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
-import { toPublicParserDraftView } from "./parser-worker.ts";
+import {
+	requireResolvedModelForRole,
+	resolveAllModelRoles,
+	type HostModelSlotName,
+} from "./model-routing.ts";
+import {
+	MAX_PARSER_ERROR_LENGTH,
+	MAX_PARSER_RAW_MARKDOWN_LENGTH,
+	PARSER_WORKER_ID,
+	buildParserWorkerInput,
+	buildParserWorkerPrompt,
+	computeParserRequestHash,
+	createParserWorkerDefinition,
+	normalizeParsedProposal,
+	toPublicParserDraftView,
+	type StoredParserDraftRecord,
+} from "./parser-worker.ts";
 import type {
 	AddNodeOutput,
+	CommitParserDraftOutput,
+	CompleteAttemptOutput,
+	ConfirmTaskSpoilerUnlockOutput,
+	CreateTaskOutput,
+	GetParserDraftOutput,
+	GetTaskOutput,
+	ListTasksOutput,
+	ModelRoutingCatalogModel,
+	ModelRoutingProviderStatus,
+	ModelRoutingSlotSummary,
+	ModelRoutingStateOutput,
+	ReadTaskSpoilerOutput,
+	RequestTaskSpoilerUnlockOutput,
+	StartAttemptOutput,
+	StartParserDraftOutput,
 	StateMutationOutput,
 	StudioChangedNotification,
 	StudioState,
+	UpdateTaskOutput,
 } from "./protocol.ts";
-import { createOlympiadStores, type LoadedOlympiadStores } from "./storage.ts";
-import { toPublicTaskView } from "./tasks.ts";
+import {
+	VersionConflictError,
+	createOlympiadStores,
+	type LoadedOlympiadStores,
+} from "./storage.ts";
+import {
+	MAX_IMPORTED_FILE_NAME_LENGTH,
+	MAX_TASK_CITATION_LENGTH,
+	TASK_ORIGIN_FORMATS,
+	TASK_PROVENANCES,
+	TASK_SOURCE_KINDS,
+	TASK_STATUSES,
+	completeAttemptRecord,
+	createAttemptRecord,
+	createTaskRecord,
+	filterPublicTasks,
+	getRevealedSpoiler,
+	isSourceKindAllowedForTier,
+	isTaskOriginFormat,
+	isTaskProvenance,
+	isTaskSourceKind,
+	isTaskStatus,
+	normalizeDiagramAttachments,
+	normalizeSpoilerVault,
+	normalizeWorkspaceLinks,
+	toPublicTaskView,
+	unlockTaskSpoiler,
+	updateTaskRecord,
+	type TaskDiagramAttachment,
+	type TaskFilterCriteria,
+	type TaskOriginFormat,
+	type TaskSourceKind,
+	type TaskSpoilerVault,
+	type TaskSubpart,
+	type TaskWorkspaceLinks,
+} from "./tasks.ts";
+
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const SPOILER_UNLOCK_TOKEN_TTL_MS = 5 * 60 * 1000;
+const SPOILER_UNLOCK_WARNING =
+	"Unlocking reveals the hidden reference solution and marking scheme and permanently marks this Task as solution-viewed. All future Attempts will record as re-attempt (after solution) rather than blind solo.";
+const PARSER_MAX_TURNS = 4;
+const PARSER_TIMEOUT_MS = 120_000;
+const MAX_FILTER_QUERY_LENGTH = 500;
+const MAX_REQUEST_ID_LENGTH = 120;
+
+interface PendingSpoilerUnlockToken {
+	readonly taskId: string;
+	readonly expectedRevision: number;
+	readonly expiresAtMs: number;
+}
 
 function requireInputObject(
 	input: unknown,
@@ -50,35 +142,65 @@ function requireInputObject(
 	return input;
 }
 
-function requireExpectedRevision(record: Record<string, unknown>, operation: string): number {
-	const value = record.expectedRevision;
+function requireRevisionField(
+	record: Record<string, unknown>,
+	fieldName: string,
+	operation: string,
+): number {
+	const value = record[fieldName];
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-		throw new Error(`Invalid input for "${operation}": expectedRevision must be a non-negative integer.`);
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must be a non-negative integer.`);
 	}
 	return value;
 }
 
-function requireTrackId(value: unknown, operation: string): TrackId {
+function requireExpectedRevision(record: Record<string, unknown>, operation: string): number {
+	return requireRevisionField(record, "expectedRevision", operation);
+}
+
+function requireTrackId(value: unknown, operation: string, fieldName = "trackId"): TrackId {
 	if (!isTrackId(value)) {
 		throw new Error(
-			`Invalid input for "${operation}": trackId must be one of ${TRACK_IDS.join(", ")}.`,
+			`Invalid input for "${operation}": ${fieldName} must be one of ${TRACK_IDS.join(", ")}.`,
 		);
 	}
 	return value;
 }
 
-function requireTierId(value: unknown, operation: string): TierId {
+function requireTierId(value: unknown, operation: string, fieldName = "tier"): TierId {
 	if (!isTierId(value)) {
 		throw new Error(
-			`Invalid input for "${operation}": tier must be one of ${TIER_IDS.join(", ")}.`,
+			`Invalid input for "${operation}": ${fieldName} must be one of ${TIER_IDS.join(", ")}.`,
 		);
+	}
+	return value;
+}
+
+function requireNonEmptyId(value: unknown, fieldName: string, operation: string): string {
+	if (typeof value !== "string" || value.trim().length === 0) {
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must be a non-empty string.`);
 	}
 	return value;
 }
 
 function requireNodeId(value: unknown, operation: string): string {
-	if (typeof value !== "string" || value.trim().length === 0) {
-		throw new Error(`Invalid input for "${operation}": nodeId must be a non-empty string.`);
+	return requireNonEmptyId(value, "nodeId", operation);
+}
+
+function requireTaskSourceKind(value: unknown, operation: string): TaskSourceKind {
+	if (!isTaskSourceKind(value)) {
+		throw new Error(
+			`Invalid input for "${operation}": sourceKind must be one of ${TASK_SOURCE_KINDS.join(", ")}.`,
+		);
+	}
+	return value;
+}
+
+function requireTaskOriginFormat(value: unknown, operation: string): TaskOriginFormat {
+	if (!isTaskOriginFormat(value)) {
+		throw new Error(
+			`Invalid input for "${operation}": originFormat must be one of ${TASK_ORIGIN_FORMATS.join(", ")}.`,
+		);
 	}
 	return value;
 }
@@ -91,6 +213,112 @@ function parseOptionalKeywords(value: unknown, operation: string): string[] | un
 	return value;
 }
 
+function parseOptionalStringArray(
+	value: unknown,
+	fieldName: string,
+	operation: string,
+): string[] | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must be an array of strings.`);
+	}
+	return value;
+}
+
+function parseOptionalTrimmedBoundedString(
+	value: unknown,
+	fieldName: string,
+	maxLength: number,
+	operation: string,
+	rejectControlChars = false,
+): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string") {
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must be a string.`);
+	}
+	const trimmed = value.trim();
+	if (trimmed.length === 0 || trimmed.length > maxLength) {
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must be 1-${maxLength} characters.`);
+	}
+	if (rejectControlChars && CONTROL_CHAR_PATTERN.test(trimmed)) {
+		throw new Error(`Invalid input for "${operation}": ${fieldName} must not contain control characters.`);
+	}
+	return trimmed;
+}
+
+function normalizeParserError(message: string | undefined, fallback: string): string {
+	const trimmed = (message ?? "").trim();
+	const effective = trimmed.length > 0 ? trimmed : fallback;
+	return effective.length > MAX_PARSER_ERROR_LENGTH
+		? `${effective.slice(0, MAX_PARSER_ERROR_LENGTH - 3)}...`
+		: effective;
+}
+
+function defaultWorkerErrorMessage(status: "failed" | "cancelled" | "interrupted"): string {
+	switch (status) {
+		case "cancelled":
+			return "Parser worker run was cancelled.";
+		case "interrupted":
+			return "Parser worker was interrupted before completing.";
+		default:
+			return "Parser worker failed to parse the imported statement.";
+	}
+}
+
+function applyWorkerOutcomeToDraft(
+	draft: StoredParserDraftRecord,
+	outcome: PluginTaskOutcome,
+	syllabi: SyllabiByTrack,
+	nowIso: string,
+): StoredParserDraftRecord {
+	if (outcome.status === "succeeded") {
+		const workerInput = buildParserWorkerInput({
+			draftId: draft.id,
+			preferredTrackId: draft.preferredTrackId,
+			sourceKind: draft.sourceKind,
+			originFormat: draft.originFormat,
+			...(draft.importedFileName !== undefined ? { importedFileName: draft.importedFileName } : {}),
+			...(draft.preferredTier !== undefined ? { preferredTier: draft.preferredTier } : {}),
+			syllabi,
+			rawStatementMarkdown: draft.rawStatementMarkdown,
+		});
+		try {
+			const proposal = normalizeParsedProposal(outcome.result, workerInput);
+			const next: StoredParserDraftRecord = {
+				...draft,
+				workerTaskId: outcome.id,
+				status: "ready",
+				proposal,
+				updatedAt: nowIso,
+			};
+			delete next.error;
+			return next;
+		} catch (error) {
+			const next: StoredParserDraftRecord = {
+				...draft,
+				workerTaskId: outcome.id,
+				status: "failed",
+				error: normalizeParserError(
+					error instanceof Error ? error.message : String(error),
+					"Parser output failed proposal validation.",
+				),
+				updatedAt: nowIso,
+			};
+			delete next.proposal;
+			return next;
+		}
+	}
+
+	const next: StoredParserDraftRecord = {
+		...draft,
+		workerTaskId: outcome.id,
+		status: outcome.status,
+		error: normalizeParserError(outcome.error?.message, defaultWorkerErrorMessage(outcome.status)),
+		updatedAt: nowIso,
+	};
+	return next;
+}
+
 export function activate(ctx: PluginBackendContext): () => void {
 	const stores = createOlympiadStores(ctx.dataDirectory);
 	try {
@@ -100,6 +328,14 @@ export function activate(ctx: PluginBackendContext): () => void {
 	}
 
 	let disposed = false;
+	const unlockTokens = new Map<string, PendingSpoilerUnlockToken>();
+	const activeDraftWatchers = new Map<string, () => void>();
+	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
+	const unregisters: Array<() => void> = [];
+
+	// Host admission tests can supply a minimal workers stub without register/list.
+	const hasWorkers =
+		typeof ctx.workers?.register === "function" && typeof ctx.workers?.list === "function";
 
 	function assertActive(): void {
 		if (disposed || ctx.signal.aborted) {
@@ -110,6 +346,22 @@ export function activate(ctx: PluginBackendContext): () => void {
 	function emitChanged(notification: StudioChangedNotification): void {
 		if (!disposed && !ctx.signal.aborted) {
 			ctx.events.emit("changed", notification);
+		}
+	}
+
+	function pruneExpiredUnlockTokens(nowMs: number): void {
+		for (const [token, entry] of unlockTokens) {
+			if (entry.expiresAtMs <= nowMs) {
+				unlockTokens.delete(token);
+			}
+		}
+	}
+
+	function deleteUnlockTokensForTask(taskId: string): void {
+		for (const [token, entry] of unlockTokens) {
+			if (entry.taskId === taskId) {
+				unlockTokens.delete(token);
+			}
 		}
 	}
 
@@ -154,7 +406,228 @@ export function activate(ctx: PluginBackendContext): () => void {
 		return buildState();
 	}
 
-	const unregisters: Array<() => void> = [];
+	function mutateDraftInPlace(
+		draftId: string,
+		transform: (draft: StoredParserDraftRecord) => StoredParserDraftRecord | null,
+	): void {
+		if (disposed || ctx.signal.aborted) return;
+		try {
+			const envelope = stores.drafts.read();
+			if (!envelope) return;
+			const index = envelope.value.findIndex((entry) => entry.id === draftId);
+			if (index === -1) return;
+			const currentDraft = envelope.value[index];
+			if (!currentDraft) return;
+			const updated = transform(currentDraft);
+			if (!updated) return;
+			const nextList = envelope.value.map((entry, idx) => (idx === index ? updated : entry));
+			stores.drafts.write(envelope.revision, nextList);
+			emitChanged({ kind: "drafts", draftId });
+		} catch {
+			// Background watcher transitions must never trigger unhandled rejections.
+		}
+	}
+
+	function watchDraft(draftId: string, workerTaskId: string): void {
+		if (!hasWorkers || disposed || ctx.signal.aborted) return;
+		if (activeDraftWatchers.has(draftId)) return;
+
+		const watchController = new AbortController();
+		const onContextAbort = (): void => {
+			if (!watchController.signal.aborted) {
+				watchController.abort();
+			}
+		};
+		ctx.signal.addEventListener("abort", onContextAbort, { once: true });
+
+		let unsubscribe: (() => void) | undefined;
+		const cleanupWatcher = (): void => {
+			if (activeDraftWatchers.get(draftId) === cleanupWatcher) {
+				activeDraftWatchers.delete(draftId);
+			}
+			ctx.signal.removeEventListener("abort", onContextAbort);
+			if (!watchController.signal.aborted) {
+				watchController.abort();
+			}
+			if (unsubscribe) {
+				const fn = unsubscribe;
+				unsubscribe = undefined;
+				try {
+					fn();
+				} catch {
+					// Ignore unsubscribe errors during cleanup.
+				}
+			}
+		};
+		activeDraftWatchers.set(draftId, cleanupWatcher);
+
+		if (typeof ctx.workers.subscribe === "function") {
+			try {
+				unsubscribe = ctx.workers.subscribe(workerTaskId, (snapshot) => {
+					if (disposed || ctx.signal.aborted || watchController.signal.aborted) return;
+					if (snapshot.status === "queued" || snapshot.status === "running") {
+						const liveStatus = snapshot.status;
+						mutateDraftInPlace(draftId, (draft) => {
+							if (draft.status !== "queued" && draft.status !== "running") return null;
+							if (draft.status === liveStatus && draft.workerTaskId === snapshot.id) {
+								return null;
+							}
+							return {
+								...draft,
+								workerTaskId: snapshot.id,
+								status: liveStatus,
+								updatedAt: new Date().toISOString(),
+							};
+						});
+					}
+				});
+			} catch {
+				// Continue to wait() even if live subscription is unavailable.
+			}
+		}
+
+		if (typeof ctx.workers.wait === "function") {
+			try {
+				const waitPromise = ctx.workers.wait(workerTaskId, watchController.signal);
+				void waitPromise
+					.then((outcome) => {
+						if (disposed || ctx.signal.aborted || watchController.signal.aborted) return;
+						const nowIso = new Date().toISOString();
+						const syllabi = stores.syllabus.read()?.value ?? stores.loadAll().syllabus.value;
+						mutateDraftInPlace(draftId, (draft) => {
+							if (draft.status !== "queued" && draft.status !== "running") return null;
+							return applyWorkerOutcomeToDraft(draft, outcome, syllabi, nowIso);
+						});
+					})
+					.catch((error) => {
+						if (disposed || ctx.signal.aborted || watchController.signal.aborted) return;
+						const nowIso = new Date().toISOString();
+						mutateDraftInPlace(draftId, (draft) => {
+							if (draft.status !== "queued" && draft.status !== "running") return null;
+							return {
+								...draft,
+								status: "failed",
+								error: normalizeParserError(
+									error instanceof Error ? error.message : String(error),
+									"Parser worker failed unexpectedly.",
+								),
+								updatedAt: nowIso,
+							};
+						});
+					})
+					.finally(() => {
+						cleanupWatcher();
+					});
+			} catch {
+				cleanupWatcher();
+			}
+		} else {
+			cleanupWatcher();
+		}
+	}
+
+	function reconcileDrafts(): void {
+		if (!hasWorkers || disposed || ctx.signal.aborted) return;
+		try {
+			const envelope = stores.drafts.read();
+			// Avoid writing drafts.json when absent or when no drafts are unfinished.
+			if (!envelope || envelope.value.length === 0) return;
+
+			const hasUnfinished = envelope.value.some(
+				(draft) => draft.status === "queued" || draft.status === "running",
+			);
+			if (!hasUnfinished) return;
+
+			const workerTasks = ctx.workers
+				.list()
+				.filter((task) => task.definitionId === PARSER_WORKER_ID);
+			const byTaskId = new Map<string, PluginTaskSnapshot>();
+			const byRequestId = new Map<string, PluginTaskSnapshot>();
+			for (const task of workerTasks) {
+				byTaskId.set(task.id, task);
+				byRequestId.set(task.requestId, task);
+			}
+
+			let syllabi: SyllabiByTrack | undefined;
+			const getSyllabi = (): SyllabiByTrack => {
+				if (!syllabi) {
+					syllabi = stores.syllabus.read()?.value ?? stores.loadAll().syllabus.value;
+				}
+				return syllabi;
+			};
+
+			const nowIso = new Date().toISOString();
+			let changed = false;
+			const toWatch: Array<{ draftId: string; workerTaskId: string }> = [];
+
+			const reconciled = envelope.value.map((draft) => {
+				if (draft.status !== "queued" && draft.status !== "running") {
+					return draft;
+				}
+
+				const matched =
+					(draft.workerTaskId ? byTaskId.get(draft.workerTaskId) : undefined) ??
+					byRequestId.get(draft.requestId);
+
+				if (!matched) {
+					changed = true;
+					return {
+						...draft,
+						status: "interrupted" as const,
+						error: "Parser worker task was not found after restart. Review manually or start a new parser run.",
+						updatedAt: nowIso,
+					};
+				}
+
+				if (matched.status === "queued" || matched.status === "running") {
+					toWatch.push({ draftId: draft.id, workerTaskId: matched.id });
+					if (draft.status !== matched.status || draft.workerTaskId !== matched.id) {
+						changed = true;
+						return {
+							...draft,
+							workerTaskId: matched.id,
+							status: matched.status,
+							updatedAt: nowIso,
+						};
+					}
+					return draft;
+				}
+
+				changed = true;
+				const outcome: PluginTaskOutcome =
+					matched.status === "succeeded"
+						? { id: matched.id, status: "succeeded", result: matched.result }
+						: {
+								id: matched.id,
+								status: matched.status,
+								error: matched.error ?? {
+									code:
+										matched.status === "cancelled"
+											? "cancelled"
+											: matched.status === "interrupted"
+												? "interrupted"
+												: "run_error",
+									message: defaultWorkerErrorMessage(matched.status),
+								},
+						  };
+				return applyWorkerOutcomeToDraft(draft, outcome, getSyllabi(), nowIso);
+			});
+
+			if (changed) {
+				stores.drafts.write(envelope.revision, reconciled);
+			}
+			for (const entry of toWatch) {
+				watchDraft(entry.draftId, entry.workerTaskId);
+			}
+		} catch {
+			// Corrupt drafts.json or worker listing errors surface on RPC calls without crashing activation.
+		}
+	}
+
+	if (hasWorkers) {
+		unregisters.push(ctx.workers.register(createParserWorkerDefinition()));
+		reconcileDrafts();
+	}
 
 	unregisters.push(
 		ctx.handle("get-state", (input): StudioState => {
@@ -312,11 +785,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 	);
 
 	unregisters.push(
-		ctx.handle("save-settings", (input): StateMutationOutput => {
+		ctx.handle("save-settings", async (input): Promise<StateMutationOutput> => {
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["defaultTrack", "tierSoloMinutes", "expectedRevision"],
+				["defaultTrack", "tierSoloMinutes", "modelOverrides", "expectedRevision"],
 				"save-settings",
 			);
 			const expectedRevision = requireExpectedRevision(record, "save-settings");
@@ -352,31 +825,1260 @@ export function activate(ctx: PluginBackendContext): () => void {
 				}
 			}
 
-			if (defaultTrack === undefined && !hasBudgetUpdate) {
-				throw new Error('Invalid input for "save-settings": provide defaultTrack or tierSoloMinutes.');
+			const overridePatch: Partial<OlympiadModelOverrides> = {};
+			let hasModelOverrideUpdate = false;
+			const rolesRequiringCatalogValidation: OlympiadModelRole[] = [];
+			if (record.modelOverrides !== undefined) {
+				if (!isPlainObject(record.modelOverrides)) {
+					throw new Error('Invalid input for "save-settings": modelOverrides must be an object.');
+				}
+				for (const [key, rawPin] of Object.entries(record.modelOverrides)) {
+					if (!isOlympiadModelRole(key)) {
+						throw new Error(
+							`Invalid Olympiad model role "${key}" in modelOverrides. Expected one of: ${OLYMPIAD_MODEL_ROLES.join(", ")}.`,
+						);
+					}
+					if (rawPin === undefined) continue;
+					hasModelOverrideUpdate = true;
+					if (rawPin === null) {
+						overridePatch[key] = null;
+					} else {
+						const normalizedSingle = normalizeModelOverrides({
+							[key]: rawPin,
+						} as Partial<OlympiadModelOverrides>);
+						overridePatch[key] = normalizedSingle[key];
+						rolesRequiringCatalogValidation.push(key);
+					}
+				}
+			}
+
+			if (defaultTrack === undefined && !hasBudgetUpdate && !hasModelOverrideUpdate) {
+				throw new Error(
+					'Invalid input for "save-settings": provide defaultTrack, tierSoloMinutes, or modelOverrides.',
+				);
+			}
+
+			const buildCandidateSettings = (existing: OlympiadSettings): OlympiadSettings => {
+				const mergedOverrides: OlympiadModelOverrides = {
+					...normalizeModelOverrides(existing.modelOverrides),
+					...overridePatch,
+				};
+				const candidate: OlympiadSettings = {
+					defaultTrack: defaultTrack ?? existing.defaultTrack,
+					tierSoloMinutes: {
+						...existing.tierSoloMinutes,
+						...budgetPatch,
+					},
+					modelOverrides: mergedOverrides,
+				};
+				if (!isValidSettings(candidate)) {
+					throw new Error("Updated Olympiad Studio settings failed validation.");
+				}
+				return candidate;
+			};
+
+			if (rolesRequiringCatalogValidation.length > 0) {
+				const catalog = await ctx.inference.catalog();
+				assertActive();
+				const current = stores.loadAll();
+				const nextSettings = buildCandidateSettings(current.settings.value);
+				for (const role of rolesRequiringCatalogValidation) {
+					requireResolvedModelForRole(role, nextSettings, catalog);
+				}
+				stores.settings.write(expectedRevision, nextSettings);
+			} else {
+				const current = stores.loadAll();
+				const nextSettings = buildCandidateSettings(current.settings.value);
+				stores.settings.write(expectedRevision, nextSettings);
+			}
+
+			emitChanged({ kind: "settings" });
+			return { state: buildState() };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("get-model-routing", async (input): Promise<ModelRoutingStateOutput> => {
+			assertActive();
+			if (input !== undefined && input !== null) {
+				requireInputObject(input, [], "get-model-routing");
+			}
+			const catalog = await ctx.inference.catalog();
+			assertActive();
+			const current = stores.loadAll();
+			const overrides = normalizeModelOverrides(current.settings.value.modelOverrides);
+			const resolved = resolveAllModelRoles({ modelOverrides: overrides }, catalog);
+
+			const projectSlot = (slotName: HostModelSlotName): ModelRoutingSlotSummary | null => {
+				const slot = catalog.slots?.[slotName] ?? null;
+				if (!slot || !slot.model || !slot.model.provider || !slot.model.id) return null;
+				return {
+					provider: slot.model.provider,
+					id: slot.model.id,
+					...(slot.thinkingLevel !== undefined
+						? { thinkingLevel: slot.thinkingLevel as OlympiadThinkingLevel }
+						: {}),
+				};
+			};
+
+			const slots: Record<HostModelSlotName, ModelRoutingSlotSummary | null> = {
+				strong: projectSlot("strong"),
+				cheap: projectSlot("cheap"),
+				vision: projectSlot("vision"),
+			};
+			const models: ModelRoutingCatalogModel[] = (catalog.models ?? []).map((entry) => ({
+				id: entry.id,
+				name: entry.name,
+				provider: entry.provider,
+				reasoning: entry.reasoning,
+				input: [...entry.input],
+				supportedLevels: [...(entry.supportedLevels as readonly OlympiadThinkingLevel[])],
+			}));
+			const providers: ModelRoutingProviderStatus[] = (catalog.providers ?? []).map((provider) => ({
+				id: provider.id,
+				envVar: provider.envVar,
+				keyPresent: provider.keyPresent,
+			}));
+
+			return {
+				slots,
+				overrides,
+				resolved,
+				models,
+				providers,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("list-tasks", (input): ListTasksOutput => {
+			assertActive();
+			const filter: TaskFilterCriteria = {};
+			if (input !== undefined && input !== null) {
+				const record = requireInputObject(input, ["filter"], "list-tasks");
+				if (record.filter !== undefined) {
+					const rawFilter = requireInputObject(
+						record.filter,
+						["query", "trackId", "tier", "syllabusNodeId", "provenance", "status"],
+						"list-tasks.filter",
+					);
+					if (rawFilter.query !== undefined) {
+						if (typeof rawFilter.query !== "string" || rawFilter.query.length > MAX_FILTER_QUERY_LENGTH) {
+							throw new Error(
+								`Invalid input for "list-tasks": query must be a string of at most ${MAX_FILTER_QUERY_LENGTH} characters.`,
+							);
+						}
+						filter.query = rawFilter.query;
+					}
+					if (rawFilter.trackId !== undefined) {
+						filter.trackId = requireTrackId(rawFilter.trackId, "list-tasks");
+					}
+					if (rawFilter.tier !== undefined) {
+						filter.tier = requireTierId(rawFilter.tier, "list-tasks");
+					}
+					if (rawFilter.syllabusNodeId !== undefined) {
+						if (!isValidNodeId(rawFilter.syllabusNodeId)) {
+							throw new Error('Invalid input for "list-tasks": syllabusNodeId must be a valid node ID.');
+						}
+						filter.syllabusNodeId = rawFilter.syllabusNodeId;
+					}
+					if (rawFilter.provenance !== undefined) {
+						if (!isTaskProvenance(rawFilter.provenance)) {
+							throw new Error(
+								`Invalid input for "list-tasks": provenance must be one of ${TASK_PROVENANCES.join(", ")}.`,
+							);
+						}
+						filter.provenance = rawFilter.provenance;
+					}
+					if (rawFilter.status !== undefined) {
+						if (!isTaskStatus(rawFilter.status)) {
+							throw new Error(
+								`Invalid input for "list-tasks": status must be one of ${TASK_STATUSES.join(", ")}.`,
+							);
+						}
+						filter.status = rawFilter.status;
+					}
+				}
 			}
 
 			const current = stores.loadAll();
-			const nextSettings: OlympiadSettings = {
-				defaultTrack: defaultTrack ?? current.settings.value.defaultTrack,
-				tierSoloMinutes: {
-					...current.settings.value.tierSoloMinutes,
-					...budgetPatch,
-				},
+			const publicTasks = current.tasks.value.map((task) =>
+				toPublicTaskView(task, current.attempts.value),
+			);
+			return {
+				tasks: filterPublicTasks(publicTasks, filter, current.syllabus.value),
 			};
-			if (!isValidSettings(nextSettings)) {
-				throw new Error("Updated Olympiad Studio settings failed validation.");
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("get-task", (input): GetTaskOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["taskId"], "get-task");
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "get-task");
+			const current = stores.loadAll();
+			const stored = current.tasks.value.find((task) => task.id === taskId);
+			if (!stored) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+			const attempts = current.attempts.value.filter((attempt) => attempt.taskId === taskId);
+			return {
+				task: toPublicTaskView(stored, attempts),
+				attempts,
+				tasksRevision: current.tasks.revision,
+				attemptsRevision: current.attempts.revision,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("create-task", (input): CreateTaskOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				[
+					"trackId",
+					"tier",
+					"title",
+					"statement",
+					"subparts",
+					"syllabusNodeIds",
+					"diagrams",
+					"workspaceLinks",
+					"sourceKind",
+					"originFormat",
+					"sourceCitation",
+					"importedFileName",
+					"soloMinutes",
+					"spoilerVault",
+					"expectedRevision",
+				],
+				"create-task",
+			);
+			const trackId = requireTrackId(record.trackId, "create-task");
+			const tier = requireTierId(record.tier, "create-task");
+			if (typeof record.title !== "string") {
+				throw new Error('Invalid input for "create-task": title must be a string.');
+			}
+			if (typeof record.statement !== "string") {
+				throw new Error('Invalid input for "create-task": statement must be a string.');
+			}
+			const sourceKind = requireTaskSourceKind(record.sourceKind, "create-task");
+			const originFormat = requireTaskOriginFormat(record.originFormat, "create-task");
+			const syllabusNodeIds = parseOptionalStringArray(
+				record.syllabusNodeIds,
+				"syllabusNodeIds",
+				"create-task",
+			);
+			if (record.soloMinutes !== undefined && !isValidNodeSoloMinutes(record.soloMinutes)) {
+				throw new Error(`Invalid input for "create-task": ${formatNodeSoloMinutesError()}`);
+			}
+			const expectedRevision = requireExpectedRevision(record, "create-task");
+
+			const current = stores.loadAll();
+			const soloMinutes = record.soloMinutes ?? current.settings.value.tierSoloMinutes[tier];
+			const nowIso = new Date().toISOString();
+			const taskRecord = createTaskRecord({
+				id: `task_${randomUUID()}`,
+				trackId,
+				tier,
+				title: record.title,
+				statement: record.statement,
+				...(record.subparts !== undefined ? { subparts: record.subparts as readonly TaskSubpart[] } : {}),
+				...(syllabusNodeIds !== undefined ? { syllabusNodeIds } : {}),
+				...(record.diagrams !== undefined
+					? { diagrams: record.diagrams as readonly TaskDiagramAttachment[] }
+					: {}),
+				...(record.workspaceLinks !== undefined
+					? { workspaceLinks: record.workspaceLinks as TaskWorkspaceLinks }
+					: {}),
+				sourceKind,
+				originFormat,
+				...(record.sourceCitation !== undefined
+					? { sourceCitation: record.sourceCitation as string }
+					: {}),
+				...(record.importedFileName !== undefined
+					? { importedFileName: record.importedFileName as string }
+					: {}),
+				soloMinutes,
+				...(record.spoilerVault !== undefined
+					? { spoilerVault: record.spoilerVault as TaskSpoilerVault }
+					: {}),
+				createdAt: nowIso,
+				syllabi: current.syllabus.value,
+			});
+
+			stores.tasks.write(expectedRevision, [...current.tasks.value, taskRecord]);
+			emitChanged({ kind: "tasks", trackId: taskRecord.trackId, taskId: taskRecord.id });
+			const state = buildState();
+			return {
+				state,
+				task: toPublicTaskView(taskRecord, current.attempts.value),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("update-task", (input): UpdateTaskOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				[
+					"taskId",
+					"trackId",
+					"tier",
+					"title",
+					"statement",
+					"subparts",
+					"syllabusNodeIds",
+					"diagrams",
+					"workspaceLinks",
+					"sourceKind",
+					"originFormat",
+					"sourceCitation",
+					"importedFileName",
+					"soloMinutes",
+					"spoilerVault",
+					"expectedRevision",
+				],
+				"update-task",
+			);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "update-task");
+			const expectedRevision = requireExpectedRevision(record, "update-task");
+			const trackId =
+				record.trackId !== undefined ? requireTrackId(record.trackId, "update-task") : undefined;
+			const tier = record.tier !== undefined ? requireTierId(record.tier, "update-task") : undefined;
+			if (record.title !== undefined && typeof record.title !== "string") {
+				throw new Error('Invalid input for "update-task": title must be a string.');
+			}
+			if (record.statement !== undefined && typeof record.statement !== "string") {
+				throw new Error('Invalid input for "update-task": statement must be a string.');
+			}
+			const sourceKind =
+				record.sourceKind !== undefined
+					? requireTaskSourceKind(record.sourceKind, "update-task")
+					: undefined;
+			const originFormat =
+				record.originFormat !== undefined
+					? requireTaskOriginFormat(record.originFormat, "update-task")
+					: undefined;
+			const syllabusNodeIds = parseOptionalStringArray(
+				record.syllabusNodeIds,
+				"syllabusNodeIds",
+				"update-task",
+			);
+			if (record.soloMinutes !== undefined && !isValidNodeSoloMinutes(record.soloMinutes)) {
+				throw new Error(`Invalid input for "update-task": ${formatNodeSoloMinutesError()}`);
 			}
 
-			stores.settings.write(expectedRevision, nextSettings);
-			emitChanged({ kind: "settings" });
+			const current = stores.loadAll();
+			const existing = current.tasks.value.find((task) => task.id === taskId);
+			if (!existing) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+
+			const updated = updateTaskRecord(existing, {
+				...(trackId !== undefined ? { trackId } : {}),
+				...(tier !== undefined ? { tier } : {}),
+				...(record.title !== undefined ? { title: record.title } : {}),
+				...(record.statement !== undefined ? { statement: record.statement } : {}),
+				...(record.subparts !== undefined ? { subparts: record.subparts as readonly TaskSubpart[] } : {}),
+				...(syllabusNodeIds !== undefined ? { syllabusNodeIds } : {}),
+				...(record.diagrams !== undefined
+					? { diagrams: record.diagrams as readonly TaskDiagramAttachment[] }
+					: {}),
+				...(record.workspaceLinks !== undefined
+					? { workspaceLinks: record.workspaceLinks as TaskWorkspaceLinks | null }
+					: {}),
+				...(sourceKind !== undefined ? { sourceKind } : {}),
+				...(originFormat !== undefined ? { originFormat } : {}),
+				...(record.sourceCitation !== undefined
+					? { sourceCitation: record.sourceCitation as string | null }
+					: {}),
+				...(record.importedFileName !== undefined
+					? { importedFileName: record.importedFileName as string | null }
+					: {}),
+				...(record.soloMinutes !== undefined ? { soloMinutes: record.soloMinutes } : {}),
+				...(record.spoilerVault !== undefined
+					? { spoilerVault: record.spoilerVault as TaskSpoilerVault | null }
+					: {}),
+				updatedAt: new Date().toISOString(),
+				syllabi: current.syllabus.value,
+			});
+
+			stores.tasks.write(
+				expectedRevision,
+				current.tasks.value.map((task) => (task.id === taskId ? updated : task)),
+			);
+			emitChanged({ kind: "tasks", trackId: updated.trackId, taskId: updated.id });
+			const state = buildState();
+			return {
+				state,
+				task: toPublicTaskView(updated, current.attempts.value),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("delete-task", (input): StateMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["taskId", "expectedTasksRevision", "expectedAttemptsRevision"],
+				"delete-task",
+			);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "delete-task");
+			const expectedTasksRevision = requireRevisionField(
+				record,
+				"expectedTasksRevision",
+				"delete-task",
+			);
+			const expectedAttemptsRevision =
+				record.expectedAttemptsRevision !== undefined
+					? requireRevisionField(record, "expectedAttemptsRevision", "delete-task")
+					: undefined;
+
+			const current = stores.loadAll();
+			if (
+				expectedAttemptsRevision !== undefined &&
+				current.attempts.revision !== expectedAttemptsRevision
+			) {
+				throw new VersionConflictError(
+					"attempts.json",
+					expectedAttemptsRevision,
+					current.attempts.revision,
+				);
+			}
+
+			const existing = current.tasks.value.find((task) => task.id === taskId);
+			if (!existing) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+			if (current.attempts.value.some((attempt) => attempt.taskId === taskId)) {
+				throw new Error(
+					`Cannot delete task "${taskId}" because it has recorded attempts in attempts.json.`,
+				);
+			}
+
+			stores.tasks.write(
+				expectedTasksRevision,
+				current.tasks.value.filter((task) => task.id !== taskId),
+			);
+			deleteUnlockTokensForTask(taskId);
+			emitChanged({ kind: "tasks", trackId: existing.trackId, taskId: existing.id });
 			return { state: buildState() };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("request-task-spoiler-unlock", (input): RequestTaskSpoilerUnlockOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["taskId", "expectedRevision"],
+				"request-task-spoiler-unlock",
+			);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "request-task-spoiler-unlock");
+			const expectedRevision = requireExpectedRevision(record, "request-task-spoiler-unlock");
+
+			const current = stores.loadAll();
+			if (current.tasks.revision !== expectedRevision) {
+				throw new VersionConflictError("tasks.json", expectedRevision, current.tasks.revision);
+			}
+			const task = current.tasks.value.find((entry) => entry.id === taskId);
+			if (!task) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+			if (!task.spoilerVault) {
+				throw new Error(`Task "${taskId}" has no stored reference solution or marking scheme.`);
+			}
+			if (task.solutionViewedAt !== null) {
+				throw new Error(`Task "${taskId}" spoiler vault is already unlocked.`);
+			}
+
+			const nowMs = Date.now();
+			pruneExpiredUnlockTokens(nowMs);
+			const unlockToken = randomBytes(24).toString("base64url");
+			const expiresAtMs = nowMs + SPOILER_UNLOCK_TOKEN_TTL_MS;
+			unlockTokens.set(unlockToken, {
+				taskId,
+				expectedRevision,
+				expiresAtMs,
+			});
+
+			return {
+				taskId,
+				unlockToken,
+				expiresAt: new Date(expiresAtMs).toISOString(),
+				expectedRevision,
+				warning: SPOILER_UNLOCK_WARNING,
+				hasReferenceSolution: Boolean(task.spoilerVault.referenceSolution),
+				hasMarkingScheme: Boolean(task.spoilerVault.markingScheme),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("confirm-task-spoiler-unlock", (input): ConfirmTaskSpoilerUnlockOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["taskId", "unlockToken", "acknowledged", "expectedRevision"],
+				"confirm-task-spoiler-unlock",
+			);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "confirm-task-spoiler-unlock");
+			const expectedRevision = requireExpectedRevision(record, "confirm-task-spoiler-unlock");
+			if (record.acknowledged !== true) {
+				throw new Error(
+					'Invalid input for "confirm-task-spoiler-unlock": acknowledged must be strictly true.',
+				);
+			}
+			if (typeof record.unlockToken !== "string" || record.unlockToken.trim().length === 0) {
+				throw new Error(
+					'Invalid input for "confirm-task-spoiler-unlock": unlockToken must be a non-empty string.',
+				);
+			}
+
+			const nowMs = Date.now();
+			pruneExpiredUnlockTokens(nowMs);
+			const tokenEntry = unlockTokens.get(record.unlockToken);
+			if (!tokenEntry || tokenEntry.taskId !== taskId) {
+				throw new Error(
+					"Invalid, expired, or already-used spoiler unlock token. Request unlock again before confirming.",
+				);
+			}
+
+			const current = stores.loadAll();
+			if (current.tasks.revision !== expectedRevision) {
+				throw new VersionConflictError("tasks.json", expectedRevision, current.tasks.revision);
+			}
+			if (tokenEntry.expectedRevision !== expectedRevision) {
+				throw new Error(
+					"Spoiler unlock token does not match the current task revision. Request a fresh unlock confirmation.",
+				);
+			}
+
+			const task = current.tasks.value.find((entry) => entry.id === taskId);
+			if (!task) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+			if (!task.spoilerVault) {
+				throw new Error(`Task "${taskId}" has no stored reference solution or marking scheme.`);
+			}
+			if (task.solutionViewedAt !== null) {
+				throw new Error(`Task "${taskId}" spoiler vault is already unlocked.`);
+			}
+
+			const unlocked = unlockTaskSpoiler(task, new Date(nowMs).toISOString());
+			stores.tasks.write(
+				expectedRevision,
+				current.tasks.value.map((entry) => (entry.id === taskId ? unlocked : entry)),
+			);
+			deleteUnlockTokensForTask(taskId);
+			emitChanged({ kind: "tasks", trackId: unlocked.trackId, taskId: unlocked.id });
+			const state = buildState();
+			return {
+				state,
+				task: toPublicTaskView(unlocked, current.attempts.value),
+				solutionViewedAt: unlocked.solutionViewedAt!,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("read-task-spoiler", (input): ReadTaskSpoilerOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["taskId"], "read-task-spoiler");
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "read-task-spoiler");
+			const current = stores.loadAll();
+			const task = current.tasks.value.find((entry) => entry.id === taskId);
+			if (!task) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+			return {
+				spoiler: getRevealedSpoiler(task),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("start-attempt", (input): StartAttemptOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["taskId", "notes", "expectedRevision"],
+				"start-attempt",
+			);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", "start-attempt");
+			if (record.notes !== undefined && typeof record.notes !== "string") {
+				throw new Error('Invalid input for "start-attempt": notes must be a string.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "start-attempt");
+
+			const current = stores.loadAll();
+			const task = current.tasks.value.find((entry) => entry.id === taskId);
+			if (!task) {
+				throw new Error(`Task "${taskId}" not found.`);
+			}
+
+			const attempt = createAttemptRecord(task, {
+				id: `attempt_${randomUUID()}`,
+				...(record.notes !== undefined ? { notes: record.notes } : {}),
+				createdAt: new Date().toISOString(),
+			});
+			const nextAttempts = [...current.attempts.value, attempt];
+			stores.attempts.write(expectedRevision, nextAttempts);
+			emitChanged({ kind: "attempts", trackId: task.trackId, taskId: task.id });
+			const state = buildState();
+			return {
+				state,
+				attempt,
+				task: toPublicTaskView(task, nextAttempts),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("complete-attempt", (input): CompleteAttemptOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["attemptId", "outcome", "hintsUsed", "notes", "expectedRevision"],
+				"complete-attempt",
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "complete-attempt");
+			const outcome = record.outcome;
+			if (outcome !== "solved" && outcome !== "partial" && outcome !== "abandoned") {
+				throw new Error(
+					'Invalid input for "complete-attempt": outcome must be "solved", "partial", or "abandoned".',
+				);
+			}
+			if (record.hintsUsed !== undefined && typeof record.hintsUsed !== "number") {
+				throw new Error('Invalid input for "complete-attempt": hintsUsed must be a number.');
+			}
+			if (record.notes !== undefined && typeof record.notes !== "string") {
+				throw new Error('Invalid input for "complete-attempt": notes must be a string.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "complete-attempt");
+
+			const current = stores.loadAll();
+			const existingAttempt = current.attempts.value.find((entry) => entry.id === attemptId);
+			if (!existingAttempt) {
+				throw new Error(`Attempt "${attemptId}" not found.`);
+			}
+			const task = current.tasks.value.find((entry) => entry.id === existingAttempt.taskId);
+			if (!task) {
+				throw new Error(`Task "${existingAttempt.taskId}" not found for attempt "${attemptId}".`);
+			}
+
+			const completed = completeAttemptRecord(task, existingAttempt, {
+				outcome,
+				...(record.hintsUsed !== undefined ? { hintsUsed: record.hintsUsed } : {}),
+				...(record.notes !== undefined ? { notes: record.notes } : {}),
+				completedAt: new Date().toISOString(),
+			});
+			const nextAttempts = current.attempts.value.map((entry) =>
+				entry.id === attemptId ? completed : entry,
+			);
+			stores.attempts.write(expectedRevision, nextAttempts);
+			emitChanged({ kind: "attempts", trackId: task.trackId, taskId: task.id });
+			const state = buildState();
+			return {
+				state,
+				attempt: completed,
+				task: toPublicTaskView(task, nextAttempts),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("start-parser-draft", async (input): Promise<StartParserDraftOutput> => {
+			assertActive();
+			if (!hasWorkers || typeof ctx.workers.start !== "function") {
+				throw new Error("Olympiad Studio parser worker service is not available in this host.");
+			}
+
+			const record = requireInputObject(
+				input,
+				[
+					"preferredTrackId",
+					"sourceKind",
+					"originFormat",
+					"importedFileName",
+					"preferredTier",
+					"rawStatementMarkdown",
+					"diagrams",
+					"workspaceLinks",
+					"sourceCitation",
+					"spoilerVault",
+					"requestId",
+					"expectedRevision",
+				],
+				"start-parser-draft",
+			);
+			const preferredTrackId = requireTrackId(
+				record.preferredTrackId,
+				"start-parser-draft",
+				"preferredTrackId",
+			);
+			const sourceKind = requireTaskSourceKind(record.sourceKind, "start-parser-draft");
+			const originFormat = requireTaskOriginFormat(record.originFormat, "start-parser-draft");
+			const preferredTier =
+				record.preferredTier !== undefined
+					? requireTierId(record.preferredTier, "start-parser-draft", "preferredTier")
+					: undefined;
+			if (preferredTier !== undefined && !isSourceKindAllowedForTier(preferredTier, sourceKind)) {
+				throw new Error(
+					`Tier ${preferredTier} requires a curated external olympiad task ("curated_external"); "${sourceKind}" is only permitted for Tiers T1-T2.`,
+				);
+			}
+			if (
+				typeof record.rawStatementMarkdown !== "string" ||
+				record.rawStatementMarkdown.trim().length === 0 ||
+				record.rawStatementMarkdown.length > MAX_PARSER_RAW_MARKDOWN_LENGTH
+			) {
+				throw new Error(
+					`Invalid input for "start-parser-draft": rawStatementMarkdown must be a non-empty string of at most ${MAX_PARSER_RAW_MARKDOWN_LENGTH} characters.`,
+				);
+			}
+			const rawStatementMarkdown = record.rawStatementMarkdown;
+			const importedFileName = parseOptionalTrimmedBoundedString(
+				record.importedFileName,
+				"importedFileName",
+				MAX_IMPORTED_FILE_NAME_LENGTH,
+				"start-parser-draft",
+				true,
+			);
+			const sourceCitation = parseOptionalTrimmedBoundedString(
+				record.sourceCitation,
+				"sourceCitation",
+				MAX_TASK_CITATION_LENGTH,
+				"start-parser-draft",
+			);
+			const diagrams = normalizeDiagramAttachments(
+				record.diagrams as readonly TaskDiagramAttachment[] | undefined,
+			);
+			const workspaceLinks = normalizeWorkspaceLinks(
+				record.workspaceLinks as TaskWorkspaceLinks | undefined,
+				preferredTrackId,
+			);
+			const spoilerVault = normalizeSpoilerVault(
+				record.spoilerVault as TaskSpoilerVault | undefined,
+			);
+			const requestId =
+				parseOptionalTrimmedBoundedString(
+					record.requestId,
+					"requestId",
+					MAX_REQUEST_ID_LENGTH,
+					"start-parser-draft",
+					true,
+				) ?? randomUUID();
+			const expectedRevision = requireExpectedRevision(record, "start-parser-draft");
+
+			const priorStart = inFlightDraftStarts.get(requestId);
+			if (priorStart) {
+				await priorStart.catch(() => undefined);
+				assertActive();
+			}
+
+			const executeStart = async (): Promise<StartParserDraftOutput> => {
+				const catalog = await ctx.inference.catalog();
+				assertActive();
+
+				const current = stores.loadAll();
+				const resolved = requireResolvedModelForRole("parser", current.settings.value, catalog);
+				const requestHash = computeParserRequestHash({
+					preferredTrackId,
+					sourceKind,
+					originFormat,
+					...(importedFileName !== undefined ? { importedFileName } : {}),
+					...(preferredTier !== undefined ? { preferredTier } : {}),
+					rawStatementMarkdown,
+					model: {
+						provider: resolved.spec.provider,
+						id: resolved.spec.id,
+						...(resolved.spec.thinkingLevel !== undefined
+							? { thinkingLevel: resolved.spec.thinkingLevel as OlympiadThinkingLevel }
+							: {}),
+					},
+				});
+
+				const existingByRequest = current.drafts.value.find((draft) => draft.requestId === requestId);
+				if (existingByRequest) {
+					if (existingByRequest.requestHash !== requestHash) {
+						throw new Error(
+							`Conflicting parser draft requestId "${requestId}": an existing draft uses this requestId with a different payload or model.`,
+						);
+					}
+					return {
+						state: buildState(),
+						draft: toPublicParserDraftView(existingByRequest),
+					};
+				}
+
+				if (current.drafts.revision !== expectedRevision) {
+					throw new VersionConflictError("drafts.json", expectedRevision, current.drafts.revision);
+				}
+
+				const nowIso = new Date().toISOString();
+				const draftId = `draft_${randomUUID()}`;
+				const targetTaskId = `task_${randomUUID()}`;
+				const draftRecord: StoredParserDraftRecord = {
+					id: draftId,
+					targetTaskId,
+					requestId,
+					requestHash,
+					status: "queued",
+					preferredTrackId,
+					sourceKind,
+					originFormat,
+					...(importedFileName !== undefined ? { importedFileName } : {}),
+					...(preferredTier !== undefined ? { preferredTier } : {}),
+					rawStatementMarkdown,
+					diagrams,
+					...(workspaceLinks !== undefined ? { workspaceLinks } : {}),
+					...(sourceCitation !== undefined ? { sourceCitation } : {}),
+					...(spoilerVault !== undefined ? { spoilerVault } : {}),
+					createdAt: nowIso,
+					updatedAt: nowIso,
+				};
+
+				const afterCreate = stores.drafts.write(expectedRevision, [...current.drafts.value, draftRecord]);
+
+				const workerInput = buildParserWorkerInput({
+					draftId,
+					preferredTrackId,
+					sourceKind,
+					originFormat,
+					...(importedFileName !== undefined ? { importedFileName } : {}),
+					...(preferredTier !== undefined ? { preferredTier } : {}),
+					syllabi: current.syllabus.value,
+					rawStatementMarkdown,
+				});
+				const prompt = buildParserWorkerPrompt(workerInput);
+
+				let workerTask: PluginTaskSnapshot;
+				try {
+					workerTask = ctx.workers.start(PARSER_WORKER_ID, {
+						requestId,
+						input: workerInput,
+						prompt,
+						model: resolved.spec,
+						purpose: "user",
+						maxTurns: PARSER_MAX_TURNS,
+						timeoutMs: PARSER_TIMEOUT_MS,
+						options: { maxRetries: 0 },
+					});
+				} catch (startError) {
+					let accepted: PluginTaskSnapshot | undefined;
+					try {
+						accepted = ctx.workers
+							.list()
+							.find((task) => task.definitionId === PARSER_WORKER_ID && task.requestId === requestId);
+					} catch {
+						accepted = undefined;
+					}
+					if (!accepted) {
+						const failIso = new Date().toISOString();
+						const failedDraft: StoredParserDraftRecord = {
+							...draftRecord,
+							status: "failed",
+							error: normalizeParserError(
+								startError instanceof Error ? startError.message : String(startError),
+								"Failed to start parser worker.",
+							),
+							updatedAt: failIso,
+						};
+						try {
+							stores.drafts.write(
+								afterCreate.revision,
+								afterCreate.value.map((entry) => (entry.id === draftId ? failedDraft : entry)),
+							);
+							emitChanged({ kind: "drafts", draftId });
+						} catch {
+							// Preserve original worker start error.
+						}
+						throw startError;
+					}
+					workerTask = accepted;
+				}
+
+				const updateIso = new Date().toISOString();
+				let savedDraft: StoredParserDraftRecord;
+				let shouldWatch = false;
+				if (workerTask.status === "queued" || workerTask.status === "running") {
+					savedDraft = {
+						...draftRecord,
+						workerTaskId: workerTask.id,
+						status: workerTask.status,
+						updatedAt: updateIso,
+					};
+					shouldWatch = true;
+				} else {
+					const outcome: PluginTaskOutcome =
+						workerTask.status === "succeeded"
+							? { id: workerTask.id, status: "succeeded", result: workerTask.result }
+							: {
+									id: workerTask.id,
+									status: workerTask.status,
+									error: workerTask.error ?? {
+										code:
+											workerTask.status === "cancelled"
+												? "cancelled"
+												: workerTask.status === "interrupted"
+													? "interrupted"
+													: "run_error",
+										message: defaultWorkerErrorMessage(workerTask.status),
+									},
+							  };
+					savedDraft = applyWorkerOutcomeToDraft(draftRecord, outcome, current.syllabus.value, updateIso);
+				}
+
+				stores.drafts.write(
+					afterCreate.revision,
+					afterCreate.value.map((entry) => (entry.id === draftId ? savedDraft : entry)),
+				);
+				emitChanged({ kind: "drafts", draftId });
+
+				if (shouldWatch) {
+					watchDraft(draftId, workerTask.id);
+				}
+
+				const state = buildState();
+				const latestDraft = state.drafts.find((entry) => entry.id === draftId) ?? toPublicParserDraftView(savedDraft);
+				return {
+					state,
+					draft: latestDraft,
+				};
+			};
+
+			const pending = executeStart();
+			inFlightDraftStarts.set(requestId, pending);
+			try {
+				return await pending;
+			} finally {
+				if (inFlightDraftStarts.get(requestId) === pending) {
+					inFlightDraftStarts.delete(requestId);
+				}
+			}
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("get-parser-draft", (input): GetParserDraftOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["draftId"], "get-parser-draft");
+			const draftId = requireNonEmptyId(record.draftId, "draftId", "get-parser-draft");
+			const current = stores.loadAll();
+			const draft = current.drafts.value.find((entry) => entry.id === draftId);
+			if (!draft) {
+				throw new Error(`Parser draft "${draftId}" not found.`);
+			}
+			return {
+				draft: toPublicParserDraftView(draft),
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("cancel-parser-draft", (input): StateMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["draftId", "expectedRevision"],
+				"cancel-parser-draft",
+			);
+			const draftId = requireNonEmptyId(record.draftId, "draftId", "cancel-parser-draft");
+			const expectedRevision = requireExpectedRevision(record, "cancel-parser-draft");
+
+			const current = stores.loadAll();
+			if (current.drafts.revision !== expectedRevision) {
+				throw new VersionConflictError("drafts.json", expectedRevision, current.drafts.revision);
+			}
+			const draft = current.drafts.value.find((entry) => entry.id === draftId);
+			if (!draft) {
+				throw new Error(`Parser draft "${draftId}" not found.`);
+			}
+			if (draft.status !== "queued" && draft.status !== "running") {
+				throw new Error(
+					`Parser draft "${draftId}" is already ${draft.status} and cannot be cancelled.`,
+				);
+			}
+
+			activeDraftWatchers.get(draftId)?.();
+			if (hasWorkers && draft.workerTaskId && typeof ctx.workers.cancel === "function") {
+				try {
+					ctx.workers.cancel(draft.workerTaskId);
+				} catch {
+					// Ignore if the worker task already settled before cancel arrived.
+				}
+			}
+
+			const cancelled: StoredParserDraftRecord = {
+				...draft,
+				status: "cancelled",
+				updatedAt: new Date().toISOString(),
+			};
+			delete cancelled.error;
+			stores.drafts.write(
+				expectedRevision,
+				current.drafts.value.map((entry) => (entry.id === draftId ? cancelled : entry)),
+			);
+			emitChanged({ kind: "drafts", draftId });
+			return { state: buildState() };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("discard-parser-draft", (input): StateMutationOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["draftId", "expectedRevision"],
+				"discard-parser-draft",
+			);
+			const draftId = requireNonEmptyId(record.draftId, "draftId", "discard-parser-draft");
+			const expectedRevision = requireExpectedRevision(record, "discard-parser-draft");
+
+			const current = stores.loadAll();
+			if (current.drafts.revision !== expectedRevision) {
+				throw new VersionConflictError("drafts.json", expectedRevision, current.drafts.revision);
+			}
+			const draft = current.drafts.value.find((entry) => entry.id === draftId);
+			if (!draft) {
+				throw new Error(`Parser draft "${draftId}" not found.`);
+			}
+			if (draft.status === "committed" || draft.status === "discarded") {
+				throw new Error(
+					`Parser draft "${draftId}" is already ${draft.status} and cannot be discarded.`,
+				);
+			}
+
+			if (draft.status === "queued" || draft.status === "running") {
+				activeDraftWatchers.get(draftId)?.();
+				if (hasWorkers && draft.workerTaskId && typeof ctx.workers.cancel === "function") {
+					try {
+						ctx.workers.cancel(draft.workerTaskId);
+					} catch {
+						// Ignore if the worker task already settled before cancel arrived.
+					}
+				}
+			}
+
+			const discarded: StoredParserDraftRecord = {
+				...draft,
+				status: "discarded",
+				updatedAt: new Date().toISOString(),
+			};
+			delete discarded.spoilerVault;
+			stores.drafts.write(
+				expectedRevision,
+				current.drafts.value.map((entry) => (entry.id === draftId ? discarded : entry)),
+			);
+			emitChanged({ kind: "drafts", draftId });
+			return { state: buildState() };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("commit-parser-draft", (input): CommitParserDraftOutput => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				[
+					"draftId",
+					"trackId",
+					"tier",
+					"title",
+					"statement",
+					"subparts",
+					"syllabusNodeIds",
+					"diagrams",
+					"workspaceLinks",
+					"sourceKind",
+					"sourceCitation",
+					"soloMinutes",
+					"spoilerVault",
+					"expectedDraftsRevision",
+					"expectedTasksRevision",
+				],
+				"commit-parser-draft",
+			);
+			const draftId = requireNonEmptyId(record.draftId, "draftId", "commit-parser-draft");
+			const trackId = requireTrackId(record.trackId, "commit-parser-draft");
+			const tier = requireTierId(record.tier, "commit-parser-draft");
+			if (typeof record.title !== "string") {
+				throw new Error('Invalid input for "commit-parser-draft": title must be a string.');
+			}
+			if (typeof record.statement !== "string") {
+				throw new Error('Invalid input for "commit-parser-draft": statement must be a string.');
+			}
+			const sourceKindOverride =
+				record.sourceKind !== undefined
+					? requireTaskSourceKind(record.sourceKind, "commit-parser-draft")
+					: undefined;
+			const syllabusNodeIdsInput = parseOptionalStringArray(
+				record.syllabusNodeIds,
+				"syllabusNodeIds",
+				"commit-parser-draft",
+			);
+			if (record.soloMinutes !== undefined && !isValidNodeSoloMinutes(record.soloMinutes)) {
+				throw new Error(`Invalid input for "commit-parser-draft": ${formatNodeSoloMinutesError()}`);
+			}
+			const expectedDraftsRevision = requireRevisionField(
+				record,
+				"expectedDraftsRevision",
+				"commit-parser-draft",
+			);
+			const expectedTasksRevision = requireRevisionField(
+				record,
+				"expectedTasksRevision",
+				"commit-parser-draft",
+			);
+
+			const current = stores.loadAll();
+			const draft = current.drafts.value.find((entry) => entry.id === draftId);
+			if (!draft) {
+				throw new Error(`Parser draft "${draftId}" not found.`);
+			}
+
+			if (draft.status === "committed") {
+				const existingTaskId = draft.committedTaskId ?? draft.targetTaskId;
+				const existingTask = current.tasks.value.find((task) => task.id === existingTaskId);
+				if (!existingTask) {
+					throw new Error(
+						`Parser draft "${draftId}" was already committed, but task "${existingTaskId}" is no longer present.`,
+					);
+				}
+				return {
+					state: buildState(),
+					task: toPublicTaskView(existingTask, current.attempts.value),
+					draft: toPublicParserDraftView(draft),
+				};
+			}
+
+			if (
+				draft.status !== "ready" &&
+				draft.status !== "failed" &&
+				draft.status !== "cancelled" &&
+				draft.status !== "interrupted"
+			) {
+				throw new Error(
+					`Parser draft "${draftId}" cannot be committed while its status is "${draft.status}".`,
+				);
+			}
+
+			if (current.drafts.revision !== expectedDraftsRevision) {
+				throw new VersionConflictError(
+					"drafts.json",
+					expectedDraftsRevision,
+					current.drafts.revision,
+				);
+			}
+
+			const nowIso = new Date().toISOString();
+			let targetTask = current.tasks.value.find((task) => task.id === draft.targetTaskId);
+			if (!targetTask) {
+				if (current.tasks.revision !== expectedTasksRevision) {
+					throw new VersionConflictError(
+						"tasks.json",
+						expectedTasksRevision,
+						current.tasks.revision,
+					);
+				}
+
+				const sourceKind = sourceKindOverride ?? draft.sourceKind;
+				const soloMinutes = record.soloMinutes ?? current.settings.value.tierSoloMinutes[tier];
+				const subparts =
+					record.subparts !== undefined
+						? (record.subparts as readonly TaskSubpart[])
+						: (draft.proposal?.subparts ?? []);
+				const syllabusNodeIds =
+					syllabusNodeIdsInput !== undefined
+						? syllabusNodeIdsInput
+						: draft.proposal && draft.proposal.suggestedTrackId === trackId
+							? draft.proposal.syllabusNodeIds
+							: [];
+				const diagrams =
+					record.diagrams !== undefined
+						? (record.diagrams as readonly TaskDiagramAttachment[])
+						: draft.diagrams;
+				const workspaceLinks =
+					record.workspaceLinks === null
+						? undefined
+						: record.workspaceLinks !== undefined
+							? (record.workspaceLinks as TaskWorkspaceLinks)
+							: draft.workspaceLinks;
+				const sourceCitation =
+					record.sourceCitation === null
+						? undefined
+						: record.sourceCitation !== undefined
+							? (record.sourceCitation as string)
+							: (draft.sourceCitation ?? draft.proposal?.suggestedSourceCitation);
+				const spoilerVault =
+					record.spoilerVault === undefined
+						? draft.spoilerVault
+						: record.spoilerVault === null
+							? undefined
+							: (record.spoilerVault as TaskSpoilerVault);
+
+				targetTask = createTaskRecord({
+					id: draft.targetTaskId,
+					trackId,
+					tier,
+					title: record.title,
+					statement: record.statement,
+					subparts,
+					syllabusNodeIds,
+					diagrams,
+					...(workspaceLinks !== undefined ? { workspaceLinks } : {}),
+					sourceKind,
+					originFormat: draft.originFormat,
+					...(sourceCitation !== undefined ? { sourceCitation } : {}),
+					...(draft.importedFileName !== undefined ? { importedFileName: draft.importedFileName } : {}),
+					soloMinutes,
+					...(spoilerVault !== undefined ? { spoilerVault } : {}),
+					createdAt: nowIso,
+					syllabi: current.syllabus.value,
+				});
+
+				stores.tasks.write(expectedTasksRevision, [...current.tasks.value, targetTask]);
+			}
+
+			const committedDraft: StoredParserDraftRecord = {
+				...draft,
+				status: "committed",
+				committedTaskId: targetTask.id,
+				updatedAt: nowIso,
+			};
+			// Clear spoilerVault from drafts.json once committed so spoilers live solely in tasks.json.
+			delete committedDraft.spoilerVault;
+
+			stores.drafts.write(
+				expectedDraftsRevision,
+				current.drafts.value.map((entry) => (entry.id === draftId ? committedDraft : entry)),
+			);
+
+			emitChanged({ kind: "tasks", trackId: targetTask.trackId, taskId: targetTask.id });
+			emitChanged({ kind: "drafts", draftId });
+			const state = buildState();
+			return {
+				state,
+				task: toPublicTaskView(targetTask, current.attempts.value),
+				draft: toPublicParserDraftView(committedDraft),
+			};
 		}),
 	);
 
 	const dispose = (): void => {
 		if (disposed) return;
 		disposed = true;
+		unlockTokens.clear();
+		inFlightDraftStarts.clear();
+		for (const cleanupWatcher of [...activeDraftWatchers.values()]) {
+			cleanupWatcher();
+		}
+		activeDraftWatchers.clear();
 		for (const unregister of unregisters.splice(0).reverse()) {
 			unregister();
 		}
