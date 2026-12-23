@@ -201,6 +201,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		const actionError = el("p", "os-error");
 
 		const syllabusSection = el("div", "os-section-syllabus");
+		const dueSection = el("section", "os-reattempts-due");
+		dueSection.hidden = true;
 
 		const header = el("section", "os-header");
 		const headerTop = el("div", "os-header-top");
@@ -230,7 +232,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		inspector.setAttribute("aria-label", "Topic inspector");
 
 		mainGrid.append(treePanel, inspector);
-		syllabusSection.append(header, mainGrid);
+		syllabusSection.append(dueSection, header, mainGrid);
 
 		const tasksSection = el("div", "os-section-tasks");
 		tasksSection.hidden = true;
@@ -249,6 +251,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		let renderedBadgesTrack: TrackId | null = null;
 		let headerBadgesScope = lifetime(signal);
 		let inspectorScope = lifetime(signal);
+		let dueScope = lifetime(signal);
 
 		const initializedTracks = new Set<TrackId>();
 		const expandedKeys = new Set<string>();
@@ -777,6 +780,55 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			}
 		}
 
+		function renderReminders(state: StudioState): void {
+			dueScope.abort();
+			dueScope = lifetime(signal);
+			const dueSignal = dueScope.signal;
+			const due = state.reattempts.filter((entry) => entry.isDue);
+			if (due.length < state.reattempts.length) {
+				const now = new Date(state.serverNow);
+				const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+				const timer = setTimeout(() => void refresh(), midnight - now.getTime());
+				dueSignal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+			}
+			dueSection.hidden = due.length === 0;
+			dueSection.replaceChildren();
+			if (due.length === 0) return;
+			dueSection.append(el("h3", "os-section-heading", `Re-attempts due (${due.length})`));
+			for (const entry of due) {
+				const row = el("div", "os-reattempt-row");
+				const meta = el("div", "os-reattempt-meta");
+				const provenance = entry.nextAttemptProvenance === "blind_solo" ? "Blind solo" : "After solution";
+				meta.append(
+					el("strong", "os-reattempt-title", entry.taskTitle),
+					el("span", "os-pill", `${entry.trackId} · ${entry.taskTier}`),
+					el("span", "os-muted", `Due ${entry.dueDate} (UTC) · ${provenance}`),
+				);
+				if (entry.reason) meta.append(el("span", "os-notes-body", entry.reason));
+				const actions = el("div", "os-actions");
+				mountButton(ctx.ui, actions, "Open task", () => {
+					activeSection = "tasks";
+					setActionError("");
+					applySectionVisibility();
+					taskBank.selectTask(entry.taskId, { resetFiltersIfHidden: true });
+				}, dueSignal, { variant: "default" });
+				mountButton(ctx.ui, actions, "Dismiss", async () => {
+					setActionError("");
+					try {
+						const result = await ctx.call<StateMutationOutput>("dismiss-reattempt", {
+							reattemptId: entry.id,
+							expectedRevision: state.revisions.reattempts,
+						});
+						if (!dueSignal.aborted) publish(result.state);
+					} catch (cause) {
+						if (!dueSignal.aborted) setActionError(errorMessage(cause));
+					}
+				}, dueSignal, { variant: "ghost" });
+				row.append(meta, actions);
+				dueSection.append(row);
+			}
+		}
+
 		function renderHeader(state: StudioState, trackId: TrackId): void {
 			const profile = state.tracks.find((track) => track.id === trackId) ?? TRACK_PROFILES[trackId];
 			trackName.textContent = profile.name;
@@ -990,7 +1042,28 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				),
 			);
 
-			inspector.append(headerBlock, quickActions, notesSection, coverageSection);
+			inspector.append(headerBlock, quickActions);
+			const summary = currentState.readiness[trackId][node.id];
+			if (summary) {
+				const section = el("section", "os-inspector-section os-readiness");
+				const { blindSolo, reattemptsAfterSolution: after, errorSummary } = summary;
+				section.append(
+					el("h4", "os-section-heading", "Tier readiness"),
+					el("strong", "os-coverage-status", summary.label),
+					el("p", "os-notes-body", summary.rationale),
+					el("p", "os-muted", `Blind solo · ${blindSolo.solved} of ${blindSolo.total} solved · Highest hint ${blindSolo.maxHintRungUsed}`),
+					el("p", "os-muted", `After solution · ${after.solved} of ${after.total} solved · Excluded from readiness`),
+				);
+				if (errorSummary.topTags.length > 0) {
+					section.append(el("h5", "os-section-heading", "Errors in this branch"));
+					for (const tag of errorSummary.topTags) {
+						section.append(el("p", "os-notes-body",
+							`${tag.label} · ${tag.blindSoloCount} blind solo · ${tag.reattemptCount} after solution`));
+					}
+				}
+				inspector.append(section);
+			}
+			inspector.append(notesSection, coverageSection);
 		}
 
 		function render(): void {
@@ -1014,6 +1087,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				value: trackId,
 				options: currentState.tracks.map((track) => ({ value: track.id, label: track.id })),
 			});
+			renderReminders(currentState);
 			renderHeader(currentState, trackId);
 
 			const nodes = currentState.syllabi[trackId];

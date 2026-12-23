@@ -16,6 +16,8 @@ import {
 	type ObservationKind,
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
+import { isCritiqueTrackId } from "./critique.ts";
+import { mountCritiqueReview } from "./critique-postmortem-view.ts";
 import type { TrackId } from "./domain.ts";
 import { HINT_LADDER } from "./hints.ts";
 import { mountHintPanel } from "./hint-panel-view.ts";
@@ -27,10 +29,12 @@ import type {
 	AttemptMutationOutput,
 	CompleteAttemptOutput,
 	StudioState,
+	SubmitAttemptCritiqueOutput,
 } from "./protocol.ts";
 import { openSketchPadDialog } from "./sketch-pad.ts";
 import type { PublicTaskView, TaskSubpart } from "./tasks.ts";
 import {
+	createClientRequestId,
 	el,
 	errorMessage,
 	formatDurationMs,
@@ -79,6 +83,7 @@ interface ActiveShellHandles {
 	readonly attemptId: string;
 	readonly taskId: string;
 	readonly readOnly: boolean;
+	readonly status: AttemptRecord["status"];
 	readonly subpartsKey: string;
 	readonly scope: AbortController;
 	readonly setDraftStatus: (text: string) => void;
@@ -111,7 +116,7 @@ function formatAttemptStageBadge(attempt: AttemptRecord): string {
 			case "critique":
 				return "Critique";
 			case "postmortem":
-				return "Postmortem";
+				return "Post-mortem";
 		}
 	}
 	if (attempt.status === "completed") {
@@ -495,12 +500,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		switcherSelect.replaceChildren();
 		for (const attempt of sorted) {
 			const title = taskTitleById.get(attempt.taskId) ?? attempt.taskId;
-			const statusText =
-				attempt.status === "in_progress"
-					? attempt.timer.state === "paused"
-						? "Paused"
-						: "In progress"
-					: formatAttemptOutcomeLabel(attempt.outcome);
+			const statusText = attempt.stage === "postmortem"
+				? "Post-mortem"
+				: attempt.timer.state === "paused" ? "Paused" : formatAttemptOutcomeLabel(attempt.outcome);
 			const option = el("option", undefined, `${title} (${attempt.trackId} · ${statusText})`);
 			option.value = attempt.id;
 			if (attempt.id === selectedAttemptId) {
@@ -705,7 +707,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const shellScope = lifetime(signal);
 		const shellSignal = shellScope.signal;
-		const readOnly = initialAttempt.status !== "in_progress";
+		const readOnly = initialAttempt.timer.state === "stopped";
 		const showUnits = initialTask.trackId === "IPhO";
 
 		scratchpadDraft = { value: initialAttempt.scratchpad, dirty: false, localRev: 0 };
@@ -931,12 +933,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					openCompleteAttemptDialog(latestAttempt, latestTask, shellSignal);
 				},
 				shellSignal,
-				{ variant: "default", icon: checkIcon },
+				{ variant: isCritiqueTrackId(initialTask.trackId) ? "outline" : "default", icon: checkIcon },
 			);
 		}
 
 		const updateCompletedSummary = (attempt: AttemptRecord): void => {
-			if (!readOnly) {
+			if (attempt.status === "in_progress") {
 				completedSummary.hidden = true;
 				return;
 			}
@@ -1791,7 +1793,70 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		});
 
 		const shellRoot = el("div", "os-attempt-shell");
-		shellRoot.append(headerCard, referenceDetails);
+		shellRoot.append(headerCard);
+		if (!readOnly && isCritiqueTrackId(initialTask.trackId)) {
+			const pending = el("div", "os-actions");
+			pending.hidden = true;
+			const message = el("p", "os-muted");
+			message.setAttribute("role", "status");
+			pending.append(message);
+			contentHost.append(pending);
+			let cancelled = false;
+			let dispatched = false;
+			const cancel = async (): Promise<void> => {
+				cancelled = true;
+				message.textContent = "Cancelling critique…";
+				if (!dispatched || ctx.signal.aborted) return;
+				try {
+					await ctx.call("cancel-attempt-critique", { attemptId: initialAttempt.id });
+				} catch (cause) {
+					if (!shellSignal.aborted) setWorkspaceError(errorMessage(cause));
+				}
+			};
+			mountButton(ctx.ui, pending, "Cancel critique", cancel, shellSignal, { variant: "ghost" });
+			shellSignal.addEventListener("abort", () => {
+				if (dispatched && !getSnapshot()?.attempts.find((a) => a.id === initialAttempt.id)?.critique) {
+					void cancel();
+				}
+			}, { once: true });
+			mountButton(ctx.ui, attemptActionsSlot, "Submit for critique", async () => {
+				if (hintPanel.pending) {
+					setWorkspaceError("Wait for the current hint or cancel it before submitting.");
+					return;
+				}
+				setWorkspaceError("");
+				cancelled = false;
+				shellRoot.inert = true;
+				pending.hidden = false;
+				message.textContent = "Saving your work…";
+				try {
+					await flushDirtyDraftsInternal(true);
+					if (shellSignal.aborted || cancelled) return;
+					const state = getSnapshot();
+					if (!state) throw new Error("Olympiad Studio state is not loaded.");
+					message.textContent = latestTask.spoilerLock.state === "none"
+						? "Checking the AI pre-solve and grading your work…"
+						: "Grading your work against the rubric…";
+					dispatched = true;
+					const result = await ctx.call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
+						attemptId: initialAttempt.id,
+						expectedRevision: state.revisions.attempts,
+						requestId: createClientRequestId("critique"),
+					});
+					dispatched = false;
+					if (!shellSignal.aborted) publish(result.state);
+				} catch (cause) {
+					if (!shellSignal.aborted && !cancelled) setWorkspaceError(errorMessage(cause));
+				} finally {
+					dispatched = false;
+					shellRoot.inert = false;
+					pending.hidden = true;
+					if (!shellSignal.aborted && cancelled) setWorkspaceError("Critique cancelled.");
+				}
+			}, shellSignal, { variant: "default" });
+		}
+		const syncReview = mountCritiqueReview(shellRoot, initialAttempt, initialTask, deps, shellSignal);
+		shellRoot.append(referenceDetails);
 		if (subpartsSection) {
 			shellRoot.append(subpartsSection);
 		}
@@ -1801,9 +1866,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const sync = (attempt: AttemptRecord, task: PublicTaskView): void => {
 			latestAttempt = attempt;
 			latestTask = task;
+			if (currentState) syncReview?.(currentState, task);
 			titleEl.textContent = task.title;
 			renderBadges(attempt, task);
-			if (attempt.status !== "in_progress") {
+			if (readOnly) {
 				soloBanner.hidden = true;
 			} else {
 				soloBanner.hidden = false;
@@ -1843,6 +1909,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		return {
 			attemptId: initialAttempt.id,
 			taskId: initialTask.id,
+			status: initialAttempt.status,
 			readOnly,
 			subpartsKey: subpartSignature(initialTask.subparts),
 			scope: shellScope,
@@ -1881,12 +1948,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			return;
 		}
 
-		const readOnly = attempt.status !== "in_progress";
+		const readOnly = attempt.timer.state === "stopped";
 		const subpartsKey = subpartSignature(task.subparts);
 		const canReuseShell =
 			activeShell !== null &&
 			activeShell.attemptId === attempt.id &&
 			activeShell.taskId === task.id &&
+			activeShell.status === attempt.status &&
 			activeShell.readOnly === readOnly &&
 			activeShell.subpartsKey === subpartsKey;
 
