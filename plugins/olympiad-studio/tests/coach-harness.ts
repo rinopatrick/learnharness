@@ -84,7 +84,7 @@ function makeEmptyGraph(): GraphSnapshot {
 	});
 }
 
-function makeCatalog(overrides?: Partial<ModelCatalogResponse>): ModelCatalogResponse {
+export function makeCatalog(overrides?: Partial<ModelCatalogResponse>): ModelCatalogResponse {
 	const models: ModelCatalogResponse["models"] = overrides?.models ?? [
 		{
 			id: "claude-opus-4-6",
@@ -582,6 +582,8 @@ export function createHarness(options: {
 	catalogResponder?: () => Promise<ModelCatalogResponse>;
 	agentService?: FakePluginAgentService;
 	visionResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
+	completeResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
+	graph?: GraphSnapshot | (() => GraphSnapshot);
 	coachTimeoutMs?: number;
 }) {
 	const controller = new AbortController();
@@ -590,6 +592,12 @@ export function createHarness(options: {
 	const cleanups: PluginCleanup[] = [];
 	const catalogCalls: number[] = [];
 	const visionRequests: PluginInferenceRequest[] = [];
+	const learningCalls = {
+		listSessions: 0,
+		getSession: 0,
+		graph: 0,
+		readGraphFile: 0,
+	};
 	const catalog = options.catalog ?? makeCatalog();
 
 	const agents =
@@ -615,10 +623,21 @@ export function createHarness(options: {
 		},
 		learning: {
 			directory: path.join(os.tmpdir(), "readonly-learning"),
-			listSessions: () => [],
-			getSession: () => null,
-			graph: () => makeEmptyGraph(),
+			listSessions: () => {
+				learningCalls.listSessions += 1;
+				return [];
+			},
+			getSession: () => {
+				learningCalls.getSession += 1;
+				return null;
+			},
+			graph: () => {
+				learningCalls.graph += 1;
+				if (typeof options.graph === "function") return options.graph();
+				return options.graph ?? makeEmptyGraph();
+			},
 			readGraphFile() {
+				learningCalls.readGraphFile += 1;
 				throw new Error("Forbidden readGraphFile call");
 			},
 		},
@@ -635,9 +654,11 @@ export function createHarness(options: {
 			},
 			async complete(request) {
 				visionRequests.push(structuredClone(request));
-				const text = options.visionResponder
-					? await options.visionResponder(request)
-					: `Transcribed by ${request.model.provider}/${request.model.id}: handwritten sketch shows $a^3 + b^3 \\ge ab(a+b)$.`;
+				const text = options.completeResponder
+					? await options.completeResponder(request)
+					: options.visionResponder
+						? await options.visionResponder(request)
+						: `Transcribed by ${request.model.provider}/${request.model.id}: handwritten sketch shows $a^3 + b^3 \\ge ab(a+b)$.`;
 				return {
 					role: "assistant",
 					api: "google-generative-ai",
@@ -718,6 +739,7 @@ export function createHarness(options: {
 		agents,
 		catalogCalls,
 		visionRequests,
+		learningCalls,
 	};
 }
 

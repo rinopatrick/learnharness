@@ -1885,6 +1885,24 @@ textarea.os-input {
 	}
 }
 
+.os-placement-picker {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 20rem;
+	overflow: auto;
+}
+
+.os-placement-progress,
+.os-placement-tier {
+	margin: 0;
+}
+
+.os-placement-gaps {
+	margin: 0;
+	padding-left: 1.2rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.os-root,
 	.os-root * {

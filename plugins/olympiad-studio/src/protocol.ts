@@ -29,6 +29,12 @@ import type {
 	ErrorTaxonomyTag,
 	ScheduledReattemptView,
 } from "./postmortem.ts";
+import type {
+	PlacementDisplayByTrack,
+	PlacementsByTrack,
+	PublicAwaitingPlacementRun,
+	PublicPlacementRun,
+} from "./placement.ts";
 import type { ReadinessByTrack } from "./readiness.ts";
 import type {
 	PublicTaskView,
@@ -53,6 +59,9 @@ export interface StudioState {
 	attempts: AttemptRecord[];
 	drafts: PublicParserDraftView[];
 	reattempts: ScheduledReattemptView[];
+	placements: PlacementsByTrack;
+	placementDisplay: PlacementDisplayByTrack;
+	activePlacementRuns: Partial<Record<TrackId, PublicAwaitingPlacementRun>>;
 	ledgers: {
 		tasksCount: number;
 		attemptsCount: number;
@@ -64,6 +73,7 @@ export interface StudioState {
 		attempts: number;
 		drafts: number;
 		reattempts: number;
+		placement: number;
 	};
 	recoveryNotices: string[];
 	serverNow: string;
@@ -505,11 +515,45 @@ export interface CommitParserDraftOutput {
 	draft: PublicParserDraftView;
 }
 
+export interface StartPlacementInput {
+	trackId: TrackId;
+	branchNodeId: string;
+	expectedRevision: number;
+}
+
+export interface StartPlacementOutput {
+	state: StudioState;
+	run: PublicPlacementRun;
+}
+
+export interface SubmitPlacementAnswerInput {
+	runId: string;
+	checkId: string;
+	answer: string;
+	expectedRevision: number;
+}
+
+export interface SubmitPlacementAnswerOutput {
+	state: StudioState;
+	run: PublicPlacementRun;
+}
+
+export interface CancelPlacementInput {
+	runId: string;
+	expectedRevision: number;
+}
+
+export interface CancelPlacementOutput {
+	state: StudioState;
+}
+
 export interface StudioChangedNotification {
-	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts" | "reattempts";
+	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts" | "reattempts" | "placement";
 	trackId?: TrackId;
 	taskId?: string;
 	attemptId?: string;
 	draftId?: string;
 	reattemptId?: string;
+	branchNodeId?: string;
+	runId?: string;
 }

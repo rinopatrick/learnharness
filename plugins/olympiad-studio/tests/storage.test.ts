@@ -61,6 +61,11 @@ describe("atomic versioned storage", () => {
 				["attempts.json", "settings.json", "syllabus.json", "tasks.json"],
 				"initial seeding creates only the four versioned JSON stores",
 			);
+			assert.equal(
+				fs.existsSync(path.join(dataDir, "placement.json")),
+				false,
+				"placement.json stays lazy on fresh boot",
+			);
 
 			let editedSyllabus = addSyllabusNode(initial.syllabus.value, {
 				trackId: "IMO",
