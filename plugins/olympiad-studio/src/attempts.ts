@@ -888,6 +888,12 @@ export function createAttemptRecord(
 	};
 }
 
+function assertStillSolving(attempt: ActiveAttemptRecord): asserts attempt is ActiveSolvingAttemptRecord {
+	if (attempt.stage === "postmortem") {
+		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
+	}
+}
+
 export function pauseAttemptRecord(
 	attempt: AttemptRecord,
 	pausedAt: string,
@@ -898,9 +904,7 @@ export function pauseAttemptRecord(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" cannot be paused because it is already ${attempt.status}.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (attempt.timer.strictTimed) {
 		throw new Error(
 			`Attempt "${attempt.id}" is running in Strict Timed mode and cannot be paused.`,
@@ -949,9 +953,7 @@ export function resumeAttemptRecord(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" cannot be resumed because it is already ${attempt.status}.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (attempt.timer.strictTimed) {
 		throw new Error(
 			`Attempt "${attempt.id}" is running in Strict Timed mode and cannot be resumed.`,
@@ -999,9 +1001,7 @@ export function saveAttemptDraft(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot be edited.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (!isValidIsoTimestamp(input.updatedAt)) {
 		throw new Error("Attempt updatedAt must be a valid ISO-8601 timestamp.");
 	}
@@ -1062,9 +1062,7 @@ export function addAttemptObservation(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot add observations.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (!isValidNodeId(input.id)) {
 		throw new Error("Invalid observation ID.");
 	}
@@ -1128,9 +1126,7 @@ export function removeAttemptObservation(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot edit observations.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (typeof observationId !== "string" || observationId.trim().length === 0) {
 		throw new Error("Observation ID must be a non-empty string.");
 	}
@@ -1166,9 +1162,7 @@ export function addAttemptAttachment(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot add attachments.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (!isValidNodeId(input.id)) {
 		throw new Error("Invalid attachment ID.");
 	}
@@ -1250,9 +1244,7 @@ export function removeAttemptAttachment(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot edit attachments.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 	if (typeof attachmentId !== "string" || attachmentId.trim().length === 0) {
 		throw new Error("Attachment ID must be a non-empty string.");
 	}
@@ -1288,9 +1280,7 @@ export function recordAttemptHint(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot receive hints.`);
 	}
-	if (attempt.stage === "postmortem") {
-		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
-	}
+	assertStillSolving(attempt);
 
 	const gate = computeHintGateState(attempt);
 	if (gate.status === "exhausted") {
@@ -1517,6 +1507,21 @@ export function hasSubmittableAttemptWork(
 	return false;
 }
 
+function stopSolvingTimer(timer: AttemptTimer, at: string): StoppedAttemptTimer {
+	const { activeTimeMs, wallTimeMs } = computeTimerSnapshot(timer, Date.parse(at));
+	return {
+		strictTimed: timer.strictTimed,
+		state: "stopped",
+		budgetMinutes: timer.budgetMinutes,
+		wallStartAt: timer.wallStartAt,
+		activeTimeMs,
+		wallTimeMs,
+		lastResumedAt: null,
+		pausedAt: null,
+		wallEndAt: at,
+	};
+}
+
 export function recordAttemptCritique(
 	task: Pick<StoredTaskRecord, "id" | "trackId" | "subparts" | "solutionViewedAt">,
 	attempt: AttemptRecord,
@@ -1585,33 +1590,13 @@ export function recordAttemptCritique(
 		);
 	}
 
-	const snapshot = computeTimerSnapshot(attempt.timer, Date.parse(submittedAt));
-	const finalActiveTimeMs = snapshot.activeTimeMs;
-	const finalWallTimeMs = Math.max(snapshot.wallTimeMs, finalActiveTimeMs);
-	const stoppedTimer: StoppedAttemptTimer = {
-		strictTimed: attempt.timer.strictTimed,
-		state: "stopped",
-		budgetMinutes: attempt.timer.budgetMinutes,
-		wallStartAt: attempt.timer.wallStartAt,
-		activeTimeMs: finalActiveTimeMs,
-		wallTimeMs: finalWallTimeMs,
-		lastResumedAt: null,
-		pausedAt: null,
-		wallEndAt: submittedAt,
-	};
+	const stoppedTimer = stopSolvingTimer(attempt.timer, submittedAt);
 
-	const alignedCritique: AttemptCritiqueRecord =
-		input.critique.trackId === "IMO"
-			? cloneAttemptCritiqueRecord({
-					...input.critique,
-					submittedAt,
-					activeTimeMsAtSubmit: finalActiveTimeMs,
-				})
-			: cloneAttemptCritiqueRecord({
-					...input.critique,
-					submittedAt,
-					activeTimeMsAtSubmit: finalActiveTimeMs,
-				});
+	const alignedCritique = cloneAttemptCritiqueRecord({
+		...input.critique,
+		submittedAt,
+		activeTimeMsAtSubmit: stoppedTimer.activeTimeMs,
+	});
 
 	const base = cloneAttemptBase(attempt);
 	if (input.coachSessionId !== undefined) {
@@ -1819,20 +1804,7 @@ export function completeAttemptRecord(
 			? applySubpartAnswerPatches(task, attempt.subpartAnswers, input.subpartAnswers, input.completedAt)
 			: attempt.subpartAnswers.map(cloneSubpartAnswer);
 
-	const snapshot = computeTimerSnapshot(attempt.timer, Date.parse(input.completedAt));
-	const finalActiveTimeMs = snapshot.activeTimeMs;
-	const finalWallTimeMs = Math.max(snapshot.wallTimeMs, finalActiveTimeMs);
-	const stoppedTimer: StoppedAttemptTimer = {
-		strictTimed: attempt.timer.strictTimed,
-		state: "stopped",
-		budgetMinutes: attempt.timer.budgetMinutes,
-		wallStartAt: attempt.timer.wallStartAt,
-		activeTimeMs: finalActiveTimeMs,
-		wallTimeMs: finalWallTimeMs,
-		lastResumedAt: null,
-		pausedAt: null,
-		wallEndAt: input.completedAt,
-	};
+	const stoppedTimer = stopSolvingTimer(attempt.timer, input.completedAt);
 
 	const base = cloneAttemptBase(attempt);
 	const provenance: AttemptProvenance =
@@ -2064,6 +2036,9 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 		if (!Object.hasOwn(value, required)) return false;
 	}
 	if (!hasValidAttemptCoreFields(value, { allowPostmortemStage: true })) return false;
+	if (isAttemptSolvingStage(value.stage) && (value.critique !== undefined || value.postmortem !== undefined)) {
+		return false;
+	}
 	if (!isValidAttemptHintList(value.hints)) return false;
 	if ((value.hintsUsed as number) < value.hints.length) return false;
 	if (

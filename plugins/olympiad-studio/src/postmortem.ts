@@ -415,16 +415,7 @@ export function isValidAttemptPostmortemRecord(value: unknown): value is Attempt
 export function cloneAttemptPostmortemRecord(
 	record: AttemptPostmortemRecord,
 ): AttemptPostmortemRecord {
-	return {
-		errorTags: [...record.errorTags],
-		reflection: record.reflection,
-		...(record.keyGapSummary !== undefined ? { keyGapSummary: record.keyGapSummary } : {}),
-		...(record.scheduledReattemptDueDate !== undefined
-			? { scheduledReattemptDueDate: record.scheduledReattemptDueDate }
-			: {}),
-		recordedAt: record.recordedAt,
-		updatedAt: record.updatedAt,
-	};
+	return { ...record, errorTags: [...record.errorTags] };
 }
 
 export function isValidScheduledReattemptRecord(value: unknown): value is ScheduledReattemptRecord {
@@ -489,22 +480,7 @@ export function isValidScheduledReattemptList(value: unknown): value is Schedule
 export function cloneScheduledReattemptRecord(
 	record: ScheduledReattemptRecord,
 ): ScheduledReattemptRecord {
-	return {
-		id: record.id,
-		taskId: record.taskId,
-		trackId: record.trackId,
-		sourceAttemptId: record.sourceAttemptId,
-		dueDate: record.dueDate,
-		reason: record.reason,
-		errorTags: [...record.errorTags],
-		status: record.status,
-		createdAt: record.createdAt,
-		updatedAt: record.updatedAt,
-		...(record.resolvedAt !== undefined ? { resolvedAt: record.resolvedAt } : {}),
-		...(record.resolvedByAttemptId !== undefined
-			? { resolvedByAttemptId: record.resolvedByAttemptId }
-			: {}),
-	};
+	return { ...record, errorTags: [...record.errorTags] };
 }
 
 export function upsertScheduledReattempt(
@@ -881,12 +857,7 @@ export function buildAttemptHandoffContext(params: {
 		}
 	}
 
-	const errorTags: readonly ErrorTaxonomyTag[] =
-		attempt.postmortem && attempt.postmortem.errorTags.length > 0
-			? [...attempt.postmortem.errorTags]
-			: attempt.critique
-				? [...attempt.critique.suggestedErrorTags]
-				: [];
+	const errorTags = attempt.postmortem?.errorTags ?? attempt.critique?.suggestedErrorTags ?? [];
 
 	let scoreSummary: string | undefined;
 	const gapHighlights: string[] = [];

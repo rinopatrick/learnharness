@@ -34,7 +34,7 @@ import {
 	type IphoAttemptCritiqueRecord,
 } from "../src/critique.ts";
 import { type SyllabiByTrack, type TierId } from "../src/domain.ts";
-import type { AttemptHintModelMeta } from "../src/hints.ts";
+import { computeHintGateState, type AttemptHintModelMeta } from "../src/hints.ts";
 import {
 	ERROR_TAXONOMY_BY_TAG,
 	ERROR_TAXONOMY_CATALOG,
@@ -581,6 +581,25 @@ describe("IMO 0-7 and IPhO subpart+ECF critique boundary parser and validators",
 		assert.equal(isValidAttemptCritiqueRecord(imoCritique), true);
 	});
 
+	test("does not publish a grade that contradicts the IMO milestone breakdown", () => {
+		const critique = makeSampleImoCritique();
+		for (const score of [0, 7]) {
+			const inconsistent = { ...critique, score };
+			assert.throws(() => parseCritiqueAgentOutput(JSON.stringify(inconsistent), makeImoTask()), /milestone.*total/i);
+			assert.equal(isValidAttemptCritiqueRecord(inconsistent), false);
+			const consistent = {
+				...critique,
+				score,
+				milestones: critique.milestones.map(m => ({
+					...m, awardedPoints: score === 7 ? m.maxPoints : 0, status: score === 7 ? "earned" : "missed",
+				})),
+			};
+			const parsed = parseCritiqueAgentOutput(JSON.stringify(consistent), makeImoTask());
+			assert.equal(parsed.trackId, "IMO");
+			assert.equal(parsed.score, score);
+		}
+	});
+
 	test("rejects invalid IMO critique outputs and unsupported tracks", () => {
 		const imoTask = makeImoTask();
 		const validBase = {
@@ -592,8 +611,8 @@ describe("IMO 0-7 and IPhO subpart+ECF critique boundary parser and validators",
 					id: "m1",
 					title: "Step 1",
 					awardedPoints: 4,
-					maxPoints: 4,
-					status: "earned",
+					maxPoints: 7,
+					status: "partial",
 					evidence: "Clean setup.",
 				},
 			],
@@ -832,6 +851,16 @@ describe("IMO 0-7 and IPhO subpart+ECF critique boundary parser and validators",
 		);
 	});
 
+	test("ECF must point to an earlier part in task order, even if the reply is out of order", () => {
+		const critique = makeSampleIphoCritique();
+		const [a, b, c] = critique.subpartScores;
+		assert.ok(a && b?.ecf && c);
+		const backwards = { ...b, ecf: { ...b.ecf, sourceSubpartId: c.subpartId, sourceSubpartLabel: c.label } };
+		const raw = JSON.stringify({ summary: critique.summary, subpartScores: [c, backwards, a] });
+		assert.throws(() => parseCritiqueAgentOutput(raw, makeIphoTask()), /earlier subpart/i);
+		assert.equal(isValidAttemptCritiqueRecord({ ...critique, subpartScores: [a, backwards, c] }), false);
+	});
+
 	test("derives deterministic structural uncertainty notices and validates stored critique invariants", () => {
 		const presolveNotices = deriveCritiqueUncertaintyNotices({
 			groundingSource: "ai_presolve",
@@ -934,6 +963,8 @@ describe("Stage 3 critique and Stage 4 post-mortem attempt lifecycle", () => {
 		assert.equal(postmortemStage.critique.activeTimeMsAtSubmit, 20 * 60_000);
 		assert.equal(postmortemStage.coachSessionId, "coach_sess_1");
 		assert.equal(isValidAttemptRecord(postmortemStage), true);
+		assert.equal(computeHintGateState(postmortemStage).status, "attempt_closed");
+		assert.equal(isValidAttemptRecord({ ...flex, critique: postmortemStage.critique }), false);
 
 		assert.throws(() => pauseAttemptRecord(postmortemStage, plusMinutes(36)), /postmortem/i);
 		assert.throws(() => resumeAttemptRecord(postmortemStage, plusMinutes(36)), /postmortem/i);
@@ -1043,7 +1074,7 @@ describe("Stage 3 critique and Stage 4 post-mortem attempt lifecycle", () => {
 			updatedAt: plusMinutes(20),
 		});
 		const strictCritiqued = recordAttemptCritique(task, strictWithNotes, {
-			critique: makeSampleImoCritique({ score: 7, suggestedOutcome: "solved" }),
+			critique: makeSampleImoCritique(),
 			submittedAt: plusMinutes(50),
 		});
 		assert.equal(strictCritiqued.timer.state, "stopped");
@@ -1701,5 +1732,11 @@ describe("Teach and Practice editable handoff draft builders", () => {
 		assert.match(practiceDraft.text, /Case analysis \/ boundary omission/);
 		assert.equal(practiceDraft.text.includes("SECRET_OFFICIAL_SOLUTION_DO_NOT_LEAK"), false);
 		assert.equal(practiceDraft.text.includes("SECRET_MARKING_SCHEME_DO_NOT_LEAK"), false);
+
+		const cleared = recordAttemptPostmortem(task, finalized, {
+			errorTags: [], updatedAt: plusMinutes(31),
+		});
+		const editedContext = buildAttemptHandoffContext({ task, attempt: cleared, syllabi });
+		assert.deepEqual(editedContext.errorTags, [], "Clearing all suggested tags must also clear them from drafts");
 	});
 });

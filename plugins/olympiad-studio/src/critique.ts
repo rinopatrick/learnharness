@@ -562,6 +562,11 @@ function parseOptionalModelUncertaintyNotes(raw: unknown): string[] {
 	return notes;
 }
 
+function matchesImoScore(milestones: readonly ImoCritiqueMilestone[], score: number): boolean {
+	return milestones.reduce((sum, m) => sum + m.awardedPoints, 0) === score &&
+		milestones.reduce((sum, m) => sum + m.maxPoints, 0) === 7;
+}
+
 function parseImoCritiquePayload(parsed: Record<string, unknown>): ParsedImoCritiqueOutput {
 	const { score } = parsed;
 	if (typeof score !== "number" || !Number.isSafeInteger(score) || score < 0 || score > 7) {
@@ -648,6 +653,9 @@ function parseImoCritiquePayload(parsed: Record<string, unknown>): ParsedImoCrit
 		});
 	}
 
+	if (!matchesImoScore(milestones, score)) {
+		throw new Error("IMO milestone points must total the reported score out of 7.");
+	}
 	if (!Array.isArray(parsed.logicalGaps) || parsed.logicalGaps.length > MAX_CRITIQUE_GAPS) {
 		throw new Error(
 			`IMO critique logicalGaps must be an array of at most ${MAX_CRITIQUE_GAPS} items.`,
@@ -941,6 +949,9 @@ function parseIphoCritiquePayload(
 			if (!scored) {
 				missing.push(part.id);
 			} else {
+				if (scored.ecf && !subpartScores.some(previous => previous.subpartId === scored.ecf?.sourceSubpartId)) {
+					throw new Error(`IPhO subpart "${part.id}" ECF must reference an earlier subpart.`);
+				}
 				subpartScores.push(scored);
 			}
 		}
@@ -1227,6 +1238,7 @@ export function isValidAttemptCritiqueRecord(value: unknown): value is AttemptCr
 			if (!isValidImoMilestone(milestone) || seenMilestoneIds.has(milestone.id)) return false;
 			seenMilestoneIds.add(milestone.id);
 		}
+		if (!matchesImoScore(value.milestones, value.score)) return false;
 		if (!Array.isArray(value.logicalGaps) || value.logicalGaps.length > MAX_CRITIQUE_GAPS) {
 			return false;
 		}
@@ -1257,12 +1269,8 @@ export function isValidAttemptCritiqueRecord(value: unknown): value is AttemptCr
 		const seenSubpartIds = new Set<string>();
 		for (const part of value.subpartScores) {
 			if (!isValidIphoSubpartCritique(part) || seenSubpartIds.has(part.subpartId)) return false;
+			if (part.ecf && !seenSubpartIds.has(part.ecf.sourceSubpartId)) return false;
 			seenSubpartIds.add(part.subpartId);
-		}
-		for (const part of value.subpartScores as IphoSubpartCritique[]) {
-			if (part.ecf && !seenSubpartIds.has(part.ecf.sourceSubpartId)) {
-				return false;
-			}
 		}
 		const expectedTotal = roundPoints(
 			(value.subpartScores as IphoSubpartCritique[]).reduce(
@@ -1302,98 +1310,8 @@ export function isValidAttemptCritiqueRecord(value: unknown): value is AttemptCr
 	return false;
 }
 
-function cloneCritiqueBase(critique: AttemptCritiqueRecord): AttemptCritiqueRecordBase {
-	return {
-		id: critique.id,
-		...(critique.requestId !== undefined ? { requestId: critique.requestId } : {}),
-		submittedAt: critique.submittedAt,
-		activeTimeMsAtSubmit: critique.activeTimeMsAtSubmit,
-		groundingSource: critique.groundingSource,
-		...(critique.presolveId !== undefined ? { presolveId: critique.presolveId } : {}),
-		localVerification: critique.localVerification,
-		uncertaintyNotices: critique.uncertaintyNotices.map((notice) => ({
-			code: notice.code,
-			message: notice.message,
-		})),
-		summary: critique.summary,
-		suggestedOutcome: critique.suggestedOutcome,
-		suggestedErrorTags: [...critique.suggestedErrorTags],
-		visionMode: critique.visionMode,
-		inspectedAttachmentIds: [...critique.inspectedAttachmentIds],
-		...(critique.warnings !== undefined ? { warnings: [...critique.warnings] } : {}),
-		model: {
-			provider: critique.model.provider,
-			id: critique.model.id,
-			...(critique.model.thinkingLevel !== undefined
-				? { thinkingLevel: critique.model.thinkingLevel }
-				: {}),
-		},
-	};
-}
-
 export function cloneAttemptCritiqueRecord(critique: AttemptCritiqueRecord): AttemptCritiqueRecord {
-	const base = cloneCritiqueBase(critique);
-	if (critique.trackId === "IMO") {
-		return {
-			...base,
-			trackId: "IMO",
-			rubricKind: "imo_0_7",
-			score: critique.score,
-			maxScore: 7,
-			alternativeStrategyAccepted: critique.alternativeStrategyAccepted,
-			...(critique.alternativeStrategyNote !== undefined
-				? { alternativeStrategyNote: critique.alternativeStrategyNote }
-				: {}),
-			milestones: critique.milestones.map((milestone) => ({
-				id: milestone.id,
-				title: milestone.title,
-				awardedPoints: milestone.awardedPoints,
-				maxPoints: milestone.maxPoints,
-				status: milestone.status,
-				evidence: milestone.evidence,
-			})),
-			logicalGaps: critique.logicalGaps.map((gap) => ({
-				id: gap.id,
-				location: gap.location,
-				kind: gap.kind,
-				severity: gap.severity,
-				description: gap.description,
-				suggestion: gap.suggestion,
-			})),
-		};
-	}
-
-	return {
-		...base,
-		trackId: "IPhO",
-		rubricKind: "ipho_subpart_ecf",
-		totalScore: critique.totalScore,
-		maxScore: critique.maxScore,
-		ecfCreditTotal: critique.ecfCreditTotal,
-		subpartScores: critique.subpartScores.map((part) => ({
-			subpartId: part.subpartId,
-			label: part.label,
-			awardedPoints: part.awardedPoints,
-			maxPoints: part.maxPoints,
-			status: part.status,
-			feedback: part.feedback,
-			...(part.ecf !== undefined
-				? {
-						ecf: {
-							applied: true as const,
-							sourceSubpartId: part.ecf.sourceSubpartId,
-							sourceSubpartLabel: part.ecf.sourceSubpartLabel,
-							earlierSlip: part.ecf.earlierSlip,
-							downstreamCreditPoints: part.ecf.downstreamCreditPoints,
-							rationale: part.ecf.rationale,
-						},
-					}
-				: {}),
-			...(part.dimensionalCheckNote !== undefined
-				? { dimensionalCheckNote: part.dimensionalCheckNote }
-				: {}),
-		})),
-	};
+	return structuredClone(critique);
 }
 
 export function formatCritiqueScoreLabel(critique: AttemptCritiqueRecord): string {
