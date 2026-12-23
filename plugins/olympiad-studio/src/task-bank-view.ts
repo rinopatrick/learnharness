@@ -531,7 +531,9 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		const launchError = el("p", "os-error");
 		if (activeAttempt) {
 			const modeText = activeAttempt.timer.strictTimed ? "Strict Timed" : "Flexible";
-			const timerText = activeAttempt.timer.state === "paused" ? "Paused" : "Running";
+			const timerText = activeAttempt.stage === "postmortem"
+				? "Post-mortem"
+				: activeAttempt.timer.state === "paused" ? "Paused" : "Running";
 			launchBox.append(
 				el("p", "os-attempt-launch-status", `In progress · ${modeText} · ${timerText}`),
 			);
@@ -539,7 +541,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			mountButton(
 				ctx.ui,
 				launchActions,
-				"Resume Solo Attempt",
+				activeAttempt.stage === "postmortem" ? "Open post-mortem" : "Resume Solo Attempt",
 				() => {
 					onOpenAttempt(activeAttempt.id);
 				},
@@ -605,6 +607,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			const refNowMs = Date.parse(currentState.serverNow);
 			const effectiveNow = Number.isFinite(refNowMs) ? refNowMs : Date.now();
 			const formatOutcome = (att: AttemptRecord): string => {
+				if (att.stage === "postmortem") return "Post-mortem";
 				if (att.status === "in_progress") {
 					return att.timer.state === "paused" ? "Paused" : "In progress";
 				}

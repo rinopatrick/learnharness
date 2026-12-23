@@ -12,10 +12,13 @@ import {
 	completeAttemptRecord,
 	computeTimerSnapshot,
 	createAttemptRecord,
+	hasSubmittableAttemptWork,
 	isAttemptAttachmentKind,
 	isObservationKind,
 	pauseAttemptRecord,
+	recordAttemptCritique,
 	recordAttemptHint,
+	recordAttemptPostmortem,
 	removeAttemptAttachment,
 	removeAttemptObservation,
 	resumeAttemptRecord,
@@ -24,6 +27,7 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import { computeGraphCoverageByTrack } from "./coverage.ts";
+import { isCritiqueTrackId, isValidCritiqueRequestId } from "./critique.ts";
 import {
 	HINT_RUNGS,
 	MAX_HINTS_PER_ATTEMPT,
@@ -85,6 +89,7 @@ import type {
 	AddAttemptObservationOutput,
 	AddNodeOutput,
 	AttemptMutationOutput,
+	CancelAttemptCritiqueOutput,
 	CancelStagedHintOutput,
 	CommitParserDraftOutput,
 	CompleteAttemptOutput,
@@ -101,13 +106,28 @@ import type {
 	ReadTaskSpoilerOutput,
 	RequestStagedHintOutput,
 	RequestTaskSpoilerUnlockOutput,
+	SaveAttemptPostmortemOutput,
+	ScheduleReattemptOutput,
 	StartAttemptOutput,
 	StartParserDraftOutput,
 	StateMutationOutput,
 	StudioChangedNotification,
 	StudioState,
+	SubmitAttemptCritiqueOutput,
 	UpdateTaskOutput,
 } from "./protocol.ts";
+import {
+	ERROR_TAXONOMY_BY_TAG,
+	dismissScheduledReattemptById,
+	isValidCalendarDate,
+	isoToCalendarDate,
+	normalizeErrorTaxonomyTags,
+	resolveScheduledReattemptForTask,
+	toScheduledReattemptViews,
+	upsertScheduledReattempt,
+	type ScheduledReattemptRecord,
+} from "./postmortem.ts";
+import { computeReadinessByTrack } from "./readiness.ts";
 import { createSearchCoachService } from "./search-coach.ts";
 import {
 	VersionConflictError,
@@ -172,6 +192,12 @@ interface PendingSpoilerUnlockToken {
 	readonly expiresAtMs: number;
 }
 
+interface AttemptChange<TExtra> {
+	updated: AttemptRecord;
+	extra: TExtra;
+	reattempts?: ScheduledReattemptRecord[];
+}
+
 function requireInputObject(
 	input: unknown,
 	allowedKeys: readonly string[],
@@ -203,6 +229,48 @@ function requireRevisionField(
 
 function requireExpectedRevision(record: Record<string, unknown>, operation: string): number {
 	return requireRevisionField(record, "expectedRevision", operation);
+}
+
+function parseAttemptWork(record: Record<string, unknown>, operation: string) {
+	const { scratchpad, notes, subpartAnswers } = record;
+	if (scratchpad !== undefined && typeof scratchpad !== "string") {
+		throw new Error(`Invalid input for "${operation}": scratchpad must be a string.`);
+	}
+	if (notes !== undefined && typeof notes !== "string") {
+		throw new Error(`Invalid input for "${operation}": notes must be a string.`);
+	}
+	if (subpartAnswers !== undefined && !Array.isArray(subpartAnswers)) {
+		throw new Error(`Invalid input for "${operation}": subpartAnswers must be an array.`);
+	}
+	return { scratchpad, notes, subpartAnswers: subpartAnswers as SubpartAnswerPatch[] | undefined };
+}
+
+function findAttemptAndTask(current: LoadedOlympiadStores, attemptId: string) {
+	const attempt = current.attempts.value.find((entry) => entry.id === attemptId);
+	if (!attempt) throw new Error(`Attempt "${attemptId}" not found.`);
+	const task = current.tasks.value.find((entry) => entry.id === attempt.taskId);
+	if (!task) throw new Error(`Task "${attempt.taskId}" not found for attempt "${attemptId}".`);
+	return { attempt, task };
+}
+
+function parseErrorTags(value: unknown, trackId: TrackId) {
+	const tags = normalizeErrorTaxonomyTags(value);
+	for (const tag of tags) {
+		if (!ERROR_TAXONOMY_BY_TAG[tag].tracks.includes(trackId)) {
+			throw new Error(`Error tag "${tag}" does not apply to ${trackId}.`);
+		}
+	}
+	return tags;
+}
+
+function parseReattemptDate(record: Record<string, unknown>, now: string) {
+	if (!isValidCalendarDate(record.dueDate) || record.dueDate <= isoToCalendarDate(now)) {
+		throw new Error("Choose a future re-attempt date in YYYY-MM-DD format.");
+	}
+	if (record.reason !== undefined && typeof record.reason !== "string") {
+		throw new Error("Re-attempt reason must be a string.");
+	}
+	return { dueDate: record.dueDate, reason: record.reason };
 }
 
 function requireTrackId(value: unknown, operation: string, fieldName = "trackId"): TrackId {
@@ -441,6 +509,7 @@ export function activate(
 	const activeDraftWatchers = new Map<string, () => void>();
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
 	const inFlightHints = new Set<string>();
+	const inFlightCritiques = new Set<string>();
 	const unregisters: Array<() => void> = [];
 
 	const hasWorkers =
@@ -502,20 +571,25 @@ export function activate(
 
 	function buildState(serverNowIso = nowIso()): StudioState {
 		assertActive();
-		const { settings, syllabus, tasks, attempts, drafts, recoveryNotices } = stores.loadAll();
+		const { settings, syllabus, tasks, attempts, drafts, reattempts, recoveryNotices } =
+			stores.loadAll();
 		const graph = ctx.learning.graph();
 		const coverage = computeGraphCoverageByTrack(syllabus.value, graph);
+		const readiness = computeReadinessByTrack(syllabus.value, tasks.value, attempts.value);
+		const activeReattempts = toScheduledReattemptViews(reattempts.value, tasks.value, serverNowIso);
 		return {
 			tracks: TRACK_IDS.map((id) => TRACK_PROFILES[id]),
 			tiers: TIER_IDS.map((id) => TIER_DEFINITIONS[id]),
 			settings: settings.value,
 			syllabi: syllabus.value,
 			coverage,
+			readiness,
 			tasks: tasks.value.map((task) => toPublicTaskView(task, attempts.value)),
 			attempts: attempts.value,
 			drafts: drafts.value
 				.filter((draft) => draft.status !== "committed" && draft.status !== "discarded")
 				.map((draft) => toPublicParserDraftView(draft)),
+			reattempts: activeReattempts,
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -526,10 +600,25 @@ export function activate(
 				tasks: tasks.revision,
 				attempts: attempts.revision,
 				drafts: drafts.revision,
+				reattempts: reattempts.revision,
 			},
 			recoveryNotices,
 			serverNow: serverNowIso,
 		};
+	}
+
+	function writeAttempts(
+		current: LoadedOlympiadStores,
+		attempts: AttemptRecord[],
+		reattempts?: ScheduledReattemptRecord[],
+	): void {
+		const schedule = reattempts && stores.reattempts.write(current.reattempts.revision, reattempts);
+		try {
+			stores.attempts.write(current.attempts.revision, attempts);
+		} catch (error) {
+			if (schedule) stores.reattempts.write(schedule.revision, current.reattempts.value);
+			throw error;
+		}
 	}
 
 	function mutateAttempt(
@@ -552,7 +641,7 @@ export function activate(
 			task: StoredTaskRecord;
 			nowMs: number;
 			nowIso: string;
-		}) => { updated: AttemptRecord; extra: TExtra },
+		}) => AttemptChange<TExtra>,
 	): AttemptMutationOutput & TExtra;
 	function mutateAttempt<TExtra extends object>(
 		attemptId: string,
@@ -563,7 +652,7 @@ export function activate(
 			task: StoredTaskRecord;
 			nowMs: number;
 			nowIso: string;
-		}) => AttemptRecord | { updated: AttemptRecord; extra: TExtra },
+		}) => AttemptRecord | AttemptChange<TExtra>,
 	): AttemptMutationOutput | (AttemptMutationOutput & TExtra) {
 		const current = stores.loadAll();
 		if (current.attempts.revision !== expectedRevision) {
@@ -573,20 +662,13 @@ export function activate(
 				current.attempts.revision,
 			);
 		}
-		const existingAttempt = current.attempts.value.find((entry) => entry.id === attemptId);
-		if (!existingAttempt) {
-			throw new Error(`Attempt "${attemptId}" not found.`);
-		}
-		const task = current.tasks.value.find((entry) => entry.id === existingAttempt.taskId);
-		if (!task) {
-			throw new Error(`Task "${existingAttempt.taskId}" not found for attempt "${attemptId}".`);
-		}
+		const { attempt, task } = findAttemptAndTask(current, attemptId);
 
 		const currentNowMs = nowMs();
 		const currentNowIso = new Date(currentNowMs).toISOString();
 		const result = transform({
 			current,
-			attempt: existingAttempt,
+			attempt,
 			task,
 			nowMs: currentNowMs,
 			nowIso: currentNowIso,
@@ -595,7 +677,7 @@ export function activate(
 		const nextAttempts = current.attempts.value.map((entry) =>
 			entry.id === attemptId ? updated : entry,
 		);
-		stores.attempts.write(expectedRevision, nextAttempts);
+		writeAttempts(current, nextAttempts, "updated" in result ? result.reattempts : undefined);
 		emitChanged({
 			kind: "attempts",
 			trackId: task.trackId,
@@ -1681,7 +1763,13 @@ export function activate(
 				createdAt: currentNowIso,
 			});
 			const nextAttempts = [...current.attempts.value, attempt];
-			stores.attempts.write(expectedRevision, nextAttempts);
+			const due = current.reattempts.value.some((entry) =>
+				entry.taskId === taskId && entry.status === "scheduled" && entry.dueDate <= isoToCalendarDate(currentNowIso),
+			);
+			const resolved = due ? resolveScheduledReattemptForTask(current.reattempts.value, {
+				taskId, status: "completed", resolvedAt: currentNowIso, resolvedByAttemptId: attempt.id,
+			}) : undefined;
+			writeAttempts(current, nextAttempts, resolved?.records);
 			emitChanged({
 				kind: "attempts",
 				trackId: task.trackId,
@@ -1759,26 +1847,10 @@ export function activate(
 				"save-attempt-draft",
 			);
 			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "save-attempt-draft");
-			if (record.scratchpad !== undefined && typeof record.scratchpad !== "string") {
-				throw new Error('Invalid input for "save-attempt-draft": scratchpad must be a string.');
-			}
-			if (record.notes !== undefined && typeof record.notes !== "string") {
-				throw new Error('Invalid input for "save-attempt-draft": notes must be a string.');
-			}
-			if (record.subpartAnswers !== undefined && !Array.isArray(record.subpartAnswers)) {
-				throw new Error('Invalid input for "save-attempt-draft": subpartAnswers must be an array.');
-			}
+			const work = parseAttemptWork(record, "save-attempt-draft");
 			const expectedRevision = requireExpectedRevision(record, "save-attempt-draft");
-			const scratchpad = record.scratchpad;
-			const notes = record.notes;
-			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
 			return mutateAttempt(attemptId, expectedRevision, ({ attempt, task, nowIso: updatedAt }) =>
-				saveAttemptDraft(task, attempt, {
-					...(scratchpad !== undefined ? { scratchpad } : {}),
-					...(notes !== undefined ? { notes } : {}),
-					...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
-					updatedAt,
-				}),
+				saveAttemptDraft(task, attempt, { ...work, updatedAt }),
 			);
 		}),
 	);
@@ -1949,6 +2021,9 @@ export function activate(
 				requestId = `hint_${randomUUID().replace(/-/g, "")}`;
 			}
 
+			if (inFlightCritiques.has(attemptId)) {
+				throw new Error(`Rubric critique already in progress for attempt "${attemptId}".`);
+			}
 			if (inFlightHints.has(attemptId)) {
 				throw new Error(
 					`A staged hint request is already in progress for attempt "${attemptId}".`,
@@ -1956,14 +2031,7 @@ export function activate(
 			}
 
 			const current = stores.loadAll();
-			const attempt = current.attempts.value.find((entry) => entry.id === attemptId);
-			if (!attempt) {
-				throw new Error(`Attempt "${attemptId}" not found.`);
-			}
-			const task = current.tasks.value.find((entry) => entry.id === attempt.taskId);
-			if (!task) {
-				throw new Error(`Task "${attempt.taskId}" not found for attempt "${attemptId}".`);
-			}
+			const { attempt, task } = findAttemptAndTask(current, attemptId);
 
 			const existingByRequest = attempt.hints.find((entry) => entry.requestId === requestId);
 			if (existingByRequest) {
@@ -2144,6 +2212,211 @@ export function activate(
 	);
 
 	unregisters.push(
+		ctx.handle("submit-attempt-critique", async (input): Promise<SubmitAttemptCritiqueOutput> => {
+			assertActive();
+			const operation = "submit-attempt-critique";
+			const record = requireInputObject(
+				input,
+				["attemptId", "expectedRevision", "requestId", "scratchpad", "notes", "subpartAnswers"],
+				operation,
+			);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", operation);
+			const expectedRevision = requireExpectedRevision(record, operation);
+			const work = parseAttemptWork(record, operation);
+			if (record.requestId !== undefined && !isValidCritiqueRequestId(record.requestId)) {
+				throw new Error("Invalid critique requestId. Use 1-96 letters, digits, underscores or hyphens.");
+			}
+			const requestId = record.requestId ?? `critique_${randomUUID()}`;
+			if (inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
+				throw new Error(`A hint or critique is already in progress for attempt "${attemptId}".`);
+			}
+			const current = stores.loadAll();
+			const { attempt, task } = findAttemptAndTask(current, attemptId);
+			const submittedAt = nowIso();
+			if (attempt.critique?.requestId === requestId) {
+				return {
+					state: buildState(submittedAt),
+					attempt,
+					task: toPublicTaskView(task, current.attempts.value),
+					timerSnapshot: computeTimerSnapshot(attempt.timer, Date.parse(submittedAt)),
+					serverNow: submittedAt,
+					critique: attempt.critique,
+					presolveGenerated: false,
+				};
+			}
+			if (current.attempts.revision !== expectedRevision) {
+				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
+			}
+			if (!isCritiqueTrackId(task.trackId)) {
+				throw new Error("Rubric critique is only supported for IMO and IPhO.");
+			}
+			if (attempt.status !== "in_progress" || attempt.critique) {
+				throw new Error(`Attempt "${attemptId}" was already submitted or finalized.`);
+			}
+			const submitted = saveAttemptDraft(task, attempt, {
+				...work,
+				scratchpad: work.scratchpad ?? attempt.scratchpad,
+				updatedAt: submittedAt,
+			});
+			if (!hasSubmittableAttemptWork(submitted)) {
+				throw new Error("Cannot submit an empty attempt for critique. Add your work first.");
+			}
+
+			inFlightCritiques.add(attemptId);
+			try {
+				const result = await searchCoach.submitAttemptCritique({
+					task, attempt: submitted, settings: current.settings.value, requestId, submittedAt,
+				});
+				assertActive();
+				return mutateAttempt(attemptId, expectedRevision, ({ current: latest }) => {
+					if (latest.tasks.revision !== current.tasks.revision) {
+						throw new VersionConflictError("tasks.json", current.tasks.revision, latest.tasks.revision);
+					}
+					const updated = recordAttemptCritique(task, submitted, {
+						submittedAt, critique: result.critique, coachSessionId: result.coachSessionId,
+					});
+					return {
+						updated,
+						extra: { critique: updated.critique, presolveGenerated: result.presolveGenerated },
+					};
+				});
+			} finally {
+				inFlightCritiques.delete(attemptId);
+			}
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("cancel-attempt-critique", (input): CancelAttemptCritiqueOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["attemptId"], "cancel-attempt-critique");
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "cancel-attempt-critique");
+			return { cancelled: searchCoach.cancelAttemptCritique(attemptId) };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("save-attempt-postmortem", (input): SaveAttemptPostmortemOutput => {
+			assertActive();
+			const operation = "save-attempt-postmortem";
+			const record = requireInputObject(input, [
+				"attemptId", "errorTags", "reflection", "keyGapSummary", "outcome", "finalize",
+				"scheduleReattempt", "expectedAttemptsRevision", "expectedReattemptsRevision",
+			], operation);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", operation);
+			const expectedRevision = requireRevisionField(record, "expectedAttemptsRevision", operation);
+			const { reflection, keyGapSummary, outcome, finalize, scheduleReattempt } = record;
+			if (reflection !== undefined && typeof reflection !== "string") {
+				throw new Error("Post-mortem reflection must be a string.");
+			}
+			if (keyGapSummary != null && typeof keyGapSummary !== "string") {
+				throw new Error("Post-mortem keyGapSummary must be a string or null.");
+			}
+			if (outcome !== undefined && outcome !== "solved" && outcome !== "partial") {
+				throw new Error("Post-mortem outcome must be solved or partial.");
+			}
+			if (finalize !== undefined && typeof finalize !== "boolean") {
+				throw new Error("Post-mortem finalize must be a boolean.");
+			}
+			const result = mutateAttempt(attemptId, expectedRevision, ({ current, attempt, task, nowIso }) => {
+				const errorTags = parseErrorTags(record.errorTags, task.trackId);
+				let reattempts: ScheduledReattemptRecord[] | undefined;
+				let scheduledReattemptDueDate: string | null | undefined;
+				if (scheduleReattempt !== undefined) {
+					const expected = requireRevisionField(record, "expectedReattemptsRevision", operation);
+					if (expected !== current.reattempts.revision) {
+						throw new VersionConflictError("reattempts.json", expected, current.reattempts.revision);
+					}
+					const records = current.reattempts.value;
+					if (scheduleReattempt === null) {
+						const reminder = records.find((entry) =>
+							entry.status === "scheduled" && entry.sourceAttemptId === attemptId,
+						);
+						if (reminder) reattempts = dismissScheduledReattemptById(records, reminder.id, nowIso).records;
+						scheduledReattemptDueDate = null;
+					} else {
+						const schedule = parseReattemptDate(
+							requireInputObject(scheduleReattempt, ["dueDate", "reason"], "scheduleReattempt"), nowIso,
+						);
+						reattempts = upsertScheduledReattempt(records, {
+							id: `reattempt_${randomUUID()}`,
+							taskId: task.id,
+							trackId: task.trackId,
+							sourceAttemptId: attemptId,
+							errorTags,
+							nowIso,
+							...schedule,
+						}).records;
+						scheduledReattemptDueDate = schedule.dueDate;
+					}
+				}
+				const updated = recordAttemptPostmortem(task, attempt, {
+					errorTags, reflection, keyGapSummary, outcome, finalize: finalize ?? true,
+					scheduledReattemptDueDate, updatedAt: nowIso,
+				});
+				return { updated, reattempts, extra: { postmortem: updated.postmortem! } };
+			});
+			return {
+				...result,
+				reattempt: result.state.reattempts.find((entry) => entry.sourceAttemptId === attemptId) ?? null,
+			};
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("schedule-reattempt", (input): ScheduleReattemptOutput => {
+			assertActive();
+			const operation = "schedule-reattempt";
+			const record = requireInputObject(input, [
+				"taskId", "sourceAttemptId", "dueDate", "reason", "errorTags", "expectedRevision",
+			], operation);
+			const taskId = requireNonEmptyId(record.taskId, "taskId", operation);
+			const sourceId = record.sourceAttemptId === undefined ? undefined
+				: requireNonEmptyId(record.sourceAttemptId, "sourceAttemptId", operation);
+			const expectedRevision = requireExpectedRevision(record, operation);
+			const current = stores.loadAll();
+			const task = current.tasks.value.find((entry) => entry.id === taskId);
+			if (!task) throw new Error(`Task "${taskId}" not found.`);
+			const source = current.attempts.value.findLast((attempt) =>
+				attempt.taskId === taskId &&
+				(sourceId === undefined || sourceId === attempt.id) &&
+				(attempt.status !== "in_progress" || attempt.stage === "postmortem"),
+			);
+			if (!source) throw new Error("Choose a graded or finished attempt on this task.");
+			const now = nowIso();
+			const scheduled = upsertScheduledReattempt(current.reattempts.value, {
+				id: `reattempt_${randomUUID()}`,
+				taskId,
+				trackId: task.trackId,
+				sourceAttemptId: source.id,
+				errorTags: parseErrorTags(record.errorTags ?? source.postmortem?.errorTags ?? [], task.trackId),
+				nowIso: now,
+				...parseReattemptDate(record, now),
+			});
+			stores.reattempts.write(expectedRevision, scheduled.records);
+			const reattemptId = scheduled.record.id;
+			emitChanged({ kind: "reattempts", taskId, trackId: task.trackId, reattemptId });
+			const state = buildState(now);
+			return { state, reattempt: state.reattempts.find((entry) => entry.id === reattemptId)! };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("dismiss-reattempt", (input): StateMutationOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["reattemptId", "expectedRevision"], "dismiss-reattempt");
+			const reattemptId = requireNonEmptyId(record.reattemptId, "reattemptId", "dismiss-reattempt");
+			const expectedRevision = requireExpectedRevision(record, "dismiss-reattempt");
+			const current = stores.loadAll();
+			const now = nowIso();
+			const { records, dismissed } = dismissScheduledReattemptById(current.reattempts.value, reattemptId, now);
+			stores.reattempts.write(expectedRevision, records);
+			emitChanged({ kind: "reattempts", taskId: dismissed.taskId, trackId: dismissed.trackId, reattemptId });
+			return { state: buildState(now) };
+		}),
+	);
+
+	unregisters.push(
 		ctx.handle("complete-attempt", (input): CompleteAttemptOutput => {
 			assertActive();
 			const record = requireInputObject(
@@ -2161,20 +2434,9 @@ export function activate(
 			if (record.hintsUsed !== undefined && typeof record.hintsUsed !== "number") {
 				throw new Error('Invalid input for "complete-attempt": hintsUsed must be a number.');
 			}
-			if (record.scratchpad !== undefined && typeof record.scratchpad !== "string") {
-				throw new Error('Invalid input for "complete-attempt": scratchpad must be a string.');
-			}
-			if (record.notes !== undefined && typeof record.notes !== "string") {
-				throw new Error('Invalid input for "complete-attempt": notes must be a string.');
-			}
-			if (record.subpartAnswers !== undefined && !Array.isArray(record.subpartAnswers)) {
-				throw new Error('Invalid input for "complete-attempt": subpartAnswers must be an array.');
-			}
+			const work = parseAttemptWork(record, "complete-attempt");
 			const expectedRevision = requireExpectedRevision(record, "complete-attempt");
 			const hintsUsed = record.hintsUsed;
-			const scratchpad = record.scratchpad;
-			const notes = record.notes;
-			const subpartAnswers = record.subpartAnswers as readonly SubpartAnswerPatch[] | undefined;
 
 			const result = mutateAttempt(
 				attemptId,
@@ -2183,13 +2445,12 @@ export function activate(
 					completeAttemptRecord(task, attempt, {
 						outcome,
 						...(hintsUsed !== undefined ? { hintsUsed } : {}),
-						...(scratchpad !== undefined ? { scratchpad } : {}),
-						...(notes !== undefined ? { notes } : {}),
-						...(subpartAnswers !== undefined ? { subpartAnswers } : {}),
+						...work,
 						completedAt,
 					}),
 			);
 			searchCoach.cancelAttemptHint(attemptId);
+			if (inFlightCritiques.has(attemptId)) searchCoach.cancelAttemptCritique(attemptId);
 			return result;
 		}),
 	);
@@ -2795,6 +3056,7 @@ export function activate(
 		disposed = true;
 		searchCoach.dispose();
 		inFlightHints.clear();
+		inFlightCritiques.clear();
 		unlockTokens.clear();
 		inFlightDraftStarts.clear();
 		for (const cleanupWatcher of [...activeDraftWatchers.values()]) {

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { AssistantMessage, JsonObject, TranscriptContext } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { sanitizePluginSvg } from "../lib/sanitize-plugin-svg.ts";
+import type { IphoAttemptCritiqueRecord } from "../plugins/olympiad-studio/src/critique.ts";
 import {
 	actionsIcon,
 	checkIcon,
@@ -470,6 +471,10 @@ test("Core Olympiad Studio runs Search Coach end-to-end on real host createPlugi
 		tier: "T4",
 		title: "Real Host Prism Optics",
 		statement: "Analyze the ray passing through the prism.",
+		subparts: [
+			{ id: "entry", label: "A.1", prompt: "Find the entry angle.", maxPoints: 2 },
+			{ id: "exit", label: "A.2", prompt: "Find the exit angle.", maxPoints: 3 },
+		],
 		diagrams: [
 			{
 				id: "diag-host-1",
@@ -604,4 +609,75 @@ test("Core Olympiad Studio runs Search Coach end-to-end on real host createPlugi
 		attempt: { hints: Array<{ rung: string }> };
 	};
 	assert.equal(afterFailedH2.attempt.hints.length, 1, "maxTurns toolUse narration must fail closed without committing H2");
+
+	scripts.push(
+		() => makeMessage([
+			makeToolCall("grade_grounding", "read_task_grounding", { attemptId }),
+			makeToolCall("grade_work", "read_learner_work", { attemptId }),
+			makeToolCall("grade_photos", "inspect_visual_attachments", { attemptId }),
+		], "toolUse"),
+		() => makeMessage([{ type: "text", text: JSON.stringify({
+			summary: "The second step follows from the first despite a sign slip.",
+			subpartScores: [
+				{ subpartId: "entry", awardedPoints: 1, status: "partial", feedback: "Check the sign of the angle." },
+				{
+					subpartId: "exit", awardedPoints: 3, status: "ecf_credited", feedback: "Correct use of Snell's law.",
+					ecf: {
+						applied: true, sourceSubpartId: "entry", earlierSlip: "Reversed the sign of the entry angle.",
+						downstreamCreditPoints: 3, rationale: "The ray tracing is consistent with that angle.",
+					},
+				},
+			],
+			suggestedErrorTags: ["algebra_dimensional_slip"],
+		}) }]),
+	);
+	const graded = await host.call("olympiad-studio", "submit-attempt-critique", {
+		attemptId, expectedRevision: rev,
+		scratchpad: "I traced the ray with a signed angle.",
+		subpartAnswers: [{ subpartId: "entry", finalAnswer: "-15 degrees" }],
+	}) as {
+		critique: IphoAttemptCritiqueRecord;
+		attempt: { stage: string };
+		task: { spoilerLock: { state: string } };
+		state: { revisions: { attempts: number; reattempts: number } };
+	};
+	const gradingMessages = seenContexts.at(-1)!.messages;
+	assert.doesNotMatch(JSON.stringify(gradingMessages), /Narration on toolUse turn/);
+	const results = gradingMessages.filter(m => m.role === "toolResult");
+	const work = results.find(m => m.toolName === "read_learner_work");
+	assert.match(JSON.stringify(work?.content), /signed angle/);
+	assert.match(JSON.stringify(work?.content), /-15 degrees/);
+	const reference = results.find(m => m.toolName === "read_task_grounding");
+	assert.ok(JSON.stringify(reference?.content).includes(SECRET_SOLUTION));
+	const images = results.find(m => m.toolName === "inspect_visual_attachments");
+	assert.deepEqual(images?.content.filter(b => b.type === "image").map(b => b.data), [PNG_RAW, JPEG_RAW]);
+	assert.equal(graded.task.spoilerLock.state, "locked");
+	assert.equal(JSON.stringify(graded).includes(SECRET_SOLUTION), false);
+	assert.equal(graded.attempt.stage, "postmortem");
+	assert.equal(graded.critique.totalScore, 4);
+	assert.equal(graded.critique.maxScore, 5);
+	assert.equal(graded.critique.subpartScores[1]?.ecf?.sourceSubpartId, "entry");
+	assert.equal(graded.critique.ecfCreditTotal, 3);
+	assert.ok(graded.critique.uncertaintyNotices.some(n => n.code === "local_verifier_disabled"));
+
+	const callsAfterGrading = seenContexts.length;
+	const dueDate = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+	await host.call("olympiad-studio", "save-attempt-postmortem", {
+		attemptId, expectedAttemptsRevision: graded.state.revisions.attempts,
+		expectedReattemptsRevision: graded.state.revisions.reattempts,
+		errorTags: ["algebra_dimensional_slip"], finalize: true, scheduleReattempt: { dueDate },
+	});
+	await host.setEnabled("olympiad-studio", false);
+	await host.setEnabled("olympiad-studio", true);
+	const restored = await host.call("olympiad-studio", "get-state") as {
+		attempts: { stage: string; critique: IphoAttemptCritiqueRecord; postmortem: { errorTags: string[] } }[];
+		reattempts: { sourceAttemptId: string; dueDate: string }[];
+	};
+	assert.equal(restored.attempts[0]?.stage, "completed");
+	assert.deepEqual(restored.attempts[0]?.critique, graded.critique);
+	assert.deepEqual(restored.attempts[0]?.postmortem.errorTags, ["algebra_dimensional_slip"]);
+	assert.equal(restored.reattempts[0]?.sourceAttemptId, attemptId);
+	assert.equal(restored.reattempts[0]?.dueDate, dueDate);
+	assert.equal(seenContexts.length, callsAfterGrading);
+	assert.equal(JSON.stringify(restored).includes(SECRET_SOLUTION), false);
 });

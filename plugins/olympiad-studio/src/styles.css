@@ -554,6 +554,7 @@ textarea.os-input {
 	gap: 12px;
 }
 
+.os-reattempts-due,
 .os-pending-drafts {
 	border: 1px solid var(--border, #8886);
 	border-radius: 10px;
@@ -570,6 +571,7 @@ textarea.os-input {
 	gap: 8px;
 }
 
+.os-reattempt-row,
 .os-pending-draft-row {
 	display: flex;
 	align-items: center;
@@ -582,6 +584,7 @@ textarea.os-input {
 	padding: 8px 10px;
 }
 
+.os-reattempt-meta,
 .os-pending-draft-meta {
 	display: flex;
 	align-items: center;
@@ -590,6 +593,7 @@ textarea.os-input {
 	min-width: 0;
 }
 
+.os-reattempt-title,
 .os-pending-draft-title {
 	font-size: 13px;
 	font-weight: 600;
@@ -1577,6 +1581,38 @@ textarea.os-input {
 
 .os-sketch-status {
 	margin: 0;
+}
+
+.os-critique,
+.os-postmortem {
+	overflow-wrap: anywhere;
+}
+
+.os-critique-score {
+	font-size: 18px;
+	font-variant-numeric: tabular-nums;
+}
+
+.os-critique-item {
+	display: grid;
+	gap: 6px;
+	border-top: 1px solid var(--border, #8884);
+	padding-top: 10px;
+}
+
+.os-error-tags,
+.os-postmortem-options {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+	gap: 10px;
+	min-width: 0;
+	padding: 0;
+	margin: 0;
+	border: 0;
+}
+
+.os-error-tags legend {
+	padding: 0 0 8px;
 }
 
 .os-hints-count {

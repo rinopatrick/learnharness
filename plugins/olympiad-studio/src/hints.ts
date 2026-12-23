@@ -132,7 +132,7 @@ export interface AttemptHintRecord {
 export type HintGateState =
 	| {
 			readonly status: "attempt_closed";
-			readonly attemptStatus: "completed" | "abandoned";
+			readonly attemptStatus: "completed" | "abandoned" | "postmortem";
 			readonly deliveredRungs: readonly HintRung[];
 	  }
 	| {
@@ -563,13 +563,13 @@ export function nextHintRung(hints: readonly Pick<AttemptHintRecord, "rung">[]):
 }
 
 export function computeHintGateState(
-	attempt: Pick<AttemptRecord, "status" | "hints" | "observations">,
+	attempt: Pick<AttemptRecord, "status" | "stage" | "hints" | "observations">,
 ): HintGateState {
 	const deliveredRungs: readonly HintRung[] = attempt.hints.map((hint) => hint.rung);
-	if (attempt.status !== "in_progress") {
+	if (attempt.status !== "in_progress" || attempt.stage === "postmortem") {
 		return {
 			status: "attempt_closed",
-			attemptStatus: attempt.status,
+			attemptStatus: attempt.status === "in_progress" ? "postmortem" : attempt.status,
 			deliveredRungs,
 		};
 	}

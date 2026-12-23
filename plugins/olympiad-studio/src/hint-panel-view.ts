@@ -43,6 +43,7 @@ export interface HintPanelDeps {
 
 export interface HintPanelController {
 	readonly element: HTMLElement;
+	readonly pending: boolean;
 	update(attempt: AttemptRecord, task: PublicTaskView): void;
 }
 
@@ -577,13 +578,13 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 		}
 		countPill.dataset.osHintsCount = String(attempt.hints.length);
 
-		const needsPresolve = task.spoilerLock.state === "none";
+		const needsPresolve = !readOnly && task.spoilerLock.state === "none";
 		if (needsPresolve) {
 			if (provenanceBanner.textContent !== UNGROUNDED_PROVENANCE_TEXT) {
 				provenanceBanner.textContent = UNGROUNDED_PROVENANCE_TEXT;
 			}
 			provenanceBanner.hidden = false;
-		} else if (attempt.hints.some((hint) => hint.groundingSource === "ai_presolve")) {
+		} else if (task.spoilerLock.state !== "none" && attempt.hints.some((hint) => hint.groundingSource === "ai_presolve")) {
 			if (provenanceBanner.textContent !== PRIOR_PRESOLVE_PROVENANCE_TEXT) {
 				provenanceBanner.textContent = PRIOR_PRESOLVE_PROVENANCE_TEXT;
 			}
@@ -600,6 +601,9 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 
 	return {
 		element: section,
+		get pending() {
+			return inFlight;
+		},
 		update,
 	};
 }
