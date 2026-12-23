@@ -269,7 +269,14 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 			assert.equal(state.settings.defaultTrack, "IMO");
 			assert.equal(state.ledgers.tasksCount, 0);
 			assert.equal(state.ledgers.attemptsCount, 0);
-			assert.deepEqual(state.revisions, { syllabus: 1, settings: 1, tasks: 1, attempts: 1, drafts: 0 });
+			assert.deepEqual(state.revisions, {
+				syllabus: 1,
+				settings: 1,
+				tasks: 1,
+				attempts: 1,
+				drafts: 0,
+				reattempts: 0,
+			});
 			assert.deepEqual(state.recoveryNotices, []);
 			assert.equal(harness.graphReadCount, 1);
 

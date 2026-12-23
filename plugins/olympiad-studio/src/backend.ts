@@ -108,6 +108,8 @@ import type {
 	StudioState,
 	UpdateTaskOutput,
 } from "./protocol.ts";
+import { toScheduledReattemptViews } from "./postmortem.ts";
+import { computeReadinessByTrack } from "./readiness.ts";
 import { createSearchCoachService } from "./search-coach.ts";
 import {
 	VersionConflictError,
@@ -502,20 +504,25 @@ export function activate(
 
 	function buildState(serverNowIso = nowIso()): StudioState {
 		assertActive();
-		const { settings, syllabus, tasks, attempts, drafts, recoveryNotices } = stores.loadAll();
+		const { settings, syllabus, tasks, attempts, drafts, reattempts, recoveryNotices } =
+			stores.loadAll();
 		const graph = ctx.learning.graph();
 		const coverage = computeGraphCoverageByTrack(syllabus.value, graph);
+		const readiness = computeReadinessByTrack(syllabus.value, tasks.value, attempts.value);
+		const activeReattempts = toScheduledReattemptViews(reattempts.value, tasks.value, serverNowIso);
 		return {
 			tracks: TRACK_IDS.map((id) => TRACK_PROFILES[id]),
 			tiers: TIER_IDS.map((id) => TIER_DEFINITIONS[id]),
 			settings: settings.value,
 			syllabi: syllabus.value,
 			coverage,
+			readiness,
 			tasks: tasks.value.map((task) => toPublicTaskView(task, attempts.value)),
 			attempts: attempts.value,
 			drafts: drafts.value
 				.filter((draft) => draft.status !== "committed" && draft.status !== "discarded")
 				.map((draft) => toPublicParserDraftView(draft)),
+			reattempts: activeReattempts,
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -526,6 +533,7 @@ export function activate(
 				tasks: tasks.revision,
 				attempts: attempts.revision,
 				drafts: drafts.revision,
+				reattempts: reattempts.revision,
 			},
 			recoveryNotices,
 			serverNow: serverNowIso,

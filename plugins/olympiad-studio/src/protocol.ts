@@ -21,8 +21,15 @@ import type {
 	ObservationKind,
 	SubpartAnswerPatch,
 } from "./attempts.ts";
+import type { AttemptCritiqueRecord } from "./critique.ts";
 import type { AttemptHintRecord, HintGateState, HintRung } from "./hints.ts";
 import type { DiagramMimeType } from "./media.ts";
+import type {
+	AttemptPostmortemRecord,
+	ErrorTaxonomyTag,
+	ScheduledReattemptView,
+} from "./postmortem.ts";
+import type { ReadinessByTrack } from "./readiness.ts";
 import type {
 	PublicTaskView,
 	RevealedSpoilerPayload,
@@ -41,9 +48,11 @@ export interface StudioState {
 	settings: OlympiadSettings;
 	syllabi: SyllabiByTrack;
 	coverage: GraphCoverageByTrack;
+	readiness: ReadinessByTrack;
 	tasks: PublicTaskView[];
 	attempts: AttemptRecord[];
 	drafts: PublicParserDraftView[];
+	reattempts: ScheduledReattemptView[];
 	ledgers: {
 		tasksCount: number;
 		attemptsCount: number;
@@ -54,6 +63,7 @@ export interface StudioState {
 		tasks: number;
 		attempts: number;
 		drafts: number;
+		reattempts: number;
 	};
 	recoveryNotices: string[];
 	serverNow: string;
@@ -367,6 +377,64 @@ export interface CancelStagedHintOutput {
 	cancelled: boolean;
 }
 
+export interface SubmitAttemptCritiqueInput {
+	attemptId: string;
+	expectedRevision: number;
+	scratchpad?: string;
+	notes?: string;
+	subpartAnswers?: SubpartAnswerPatch[];
+	requestId?: string;
+}
+
+export interface SubmitAttemptCritiqueOutput extends AttemptMutationOutput {
+	critique: AttemptCritiqueRecord;
+	presolveGenerated: boolean;
+}
+
+export interface CancelAttemptCritiqueInput {
+	attemptId: string;
+}
+
+export interface CancelAttemptCritiqueOutput {
+	cancelled: boolean;
+}
+
+export interface SaveAttemptPostmortemInput {
+	attemptId: string;
+	errorTags: ErrorTaxonomyTag[];
+	reflection?: string;
+	keyGapSummary?: string | null;
+	outcome?: "solved" | "partial";
+	finalize?: boolean;
+	scheduleReattempt?: { dueDate: string; reason?: string } | null;
+	expectedAttemptsRevision: number;
+	expectedReattemptsRevision?: number;
+}
+
+export interface SaveAttemptPostmortemOutput extends AttemptMutationOutput {
+	postmortem: AttemptPostmortemRecord;
+	reattempt: ScheduledReattemptView | null;
+}
+
+export interface ScheduleReattemptInput {
+	taskId: string;
+	dueDate: string;
+	reason?: string;
+	errorTags?: ErrorTaxonomyTag[];
+	sourceAttemptId?: string;
+	expectedRevision: number;
+}
+
+export interface ScheduleReattemptOutput {
+	state: StudioState;
+	reattempt: ScheduledReattemptView;
+}
+
+export interface DismissReattemptInput {
+	reattemptId: string;
+	expectedRevision: number;
+}
+
 export interface CarrySpoilerFlags {
 	referenceSolution?: boolean;
 	markingScheme?: boolean;
@@ -438,9 +506,10 @@ export interface CommitParserDraftOutput {
 }
 
 export interface StudioChangedNotification {
-	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts";
+	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts" | "reattempts";
 	trackId?: TrackId;
 	taskId?: string;
 	attemptId?: string;
 	draftId?: string;
+	reattemptId?: string;
 }
