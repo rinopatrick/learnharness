@@ -17,14 +17,6 @@ export type WarmupTier = (typeof WARMUP_TIERS)[number];
 
 const WARMUP_TIER_SET: ReadonlySet<string> = new Set(WARMUP_TIERS);
 
-export interface GenerateWarmupTaskInput {
-	readonly trackId: TrackId;
-	readonly tier: TierId;
-	readonly syllabusNodeId: string;
-	readonly focus?: string;
-	readonly expectedRevision: number;
-}
-
 export interface GeneratedWarmupDraft {
 	readonly title: string;
 	readonly statement: string;

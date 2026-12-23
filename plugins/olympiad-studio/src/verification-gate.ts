@@ -139,6 +139,12 @@ function plannedArgs(runtime: VerificationRuntime): string[] {
 	return ["check.cpp", "-o", compiledBinaryName()];
 }
 
+function plannedCommand(executable: string, runtime: VerificationRuntime): string {
+	if (runtime === "python") return formatCommand(executable, plannedArgs(runtime));
+	const binary = process.platform === "win32" ? compiledBinaryName() : `./${compiledBinaryName()}`;
+	return `${formatCommand(executable, plannedArgs(runtime))} && ${binary}`;
+}
+
 function normalizeProposal(proposal: VerificationProposal): VerificationProposal {
 	if (!isVerificationRuntime(proposal.runtime)) {
 		throw new Error('Verification runtime must be "python" or "g++".');
@@ -165,11 +171,6 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 	let pendingWait: PendingWait | null = null;
 	let disposed = false;
 	let spawned = 0;
-	const ownerAborts = new Map<string, AbortController>();
-
-	function ownerKey(owner: VerificationOwner): string {
-		return owner.kind === "attempt" ? `attempt:${owner.attemptId}:${owner.phase}` : `warmup:${owner.generationId}`;
-	}
 
 	function publish(pending: PendingLocalVerification | null): void {
 		deps.publishPending(pending);
@@ -331,7 +332,7 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 				runtime: proposal.runtime,
 				executable,
 				args,
-				command: formatCommand(executable, args),
+				command: plannedCommand(executable, proposal.runtime),
 				script: proposal.script,
 				purpose: proposal.purpose,
 				requestedAt,
@@ -389,9 +390,6 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 				publish(null);
 				wait.reject(createAbortError("Local verification was cancelled."));
 			}
-			const key = ownerKey(owner);
-			ownerAborts.get(key)?.abort();
-			ownerAborts.delete(key);
 		},
 		pending: () => pendingWait?.pending ?? null,
 		spawnCount: () => spawned,

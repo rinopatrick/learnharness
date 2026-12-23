@@ -3669,7 +3669,7 @@ export function activate(
 				} else if (!draft.checkScript) {
 					generationVerification = { status: "not_applicable", observations: [] };
 				} else {
-					await verificationGate.requestRun(
+					const observation = await verificationGate.requestRun(
 						{
 							owner: { kind: "warmup", generationId },
 							runtime: draft.checkRuntime ?? "python",
@@ -3679,8 +3679,15 @@ export function activate(
 						runSignal,
 					);
 					const observations = warmupObservations.get(generationId) ?? [];
+					const verified =
+						observation.spawned &&
+						observation.process?.status === "exited" &&
+						observation.process.exitCode === 0;
+					if (!verified) {
+						throw new Error("Warm-up local verification did not succeed.");
+					}
 					generationVerification = {
-						status: observations.some((entry) => entry.spawned) ? "ran" : "not_applicable",
+						status: "ran",
 						observations,
 					};
 				}

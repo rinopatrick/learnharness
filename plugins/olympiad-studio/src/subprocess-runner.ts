@@ -261,9 +261,24 @@ export async function runLocalProcessSequence(
 		await writeWorkspaceFiles(workspace, input.files);
 		checkAbort(input.signal);
 		const observations: LocalProcessObservation[] = [];
+		const startedAt = Date.now();
 		for (const step of input.steps) {
+			const remainingMs = input.timeoutMs - (Date.now() - startedAt);
+			if (remainingMs <= 0) {
+				observations.push({
+					status: "timed_out",
+					exitCode: null,
+					stdout: "",
+					stderr: "",
+					stdoutTruncated: false,
+					stderrTruncated: false,
+					message: `Process exceeded the ${input.timeoutMs}ms timeout`,
+				});
+				break;
+			}
 			const observation = await observeProcess(workspace, {
 				...input,
+				timeoutMs: remainingMs,
 				executable: step.executable,
 				args: step.args,
 				stdinUtf8: step.stdinUtf8,

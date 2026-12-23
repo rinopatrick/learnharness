@@ -113,7 +113,6 @@ export const PRESOLVER_INSTRUCTIONS = [
 	"You are Olympiad Studio's confidential Pre-Solver for ungrounded tasks that lack an official reference solution or marking scheme.",
 	"Call `read_task_for_presolve` first, and if inline task diagrams are listed with native visual inspection available, call `inspect_task_diagrams` before finalizing your solution.",
 	"Solve the task thoroughly and rigorously from first principles, covering every subpart, edge case, dimensional check (for physics), or correctness/complexity analysis (for informatics/AI).",
-	"When the local verifier is enabled, you must call `run_local_verification` with runtime, script, and purpose for a local Python or C++ check before finalizing the pre-solve. Treat tool output as evidence and never claim a refused or unused check ran.",
 	"Be honest about any uncertainty or unverified edge cases; never fabricate official citations.",
 	"",
 	"Format your final response starting with:",
@@ -122,6 +121,12 @@ export const PRESOLVER_INSTRUCTIONS = [
 	"- <concise caveat if any>",
 	"",
 	"<Complete worked solution in Markdown/LaTeX>",
+].join("\n");
+
+export const PRESOLVER_INSTRUCTIONS_WITH_VERIFIER = [
+	...PRESOLVER_INSTRUCTIONS.split("\n").slice(0, 3),
+	"When the local verifier is enabled, you must call `run_local_verification` with runtime, script, and purpose for a local Python or C++ check before finalizing the pre-solve. Treat tool output as evidence and never claim a refused or unused check ran.",
+	...PRESOLVER_INSTRUCTIONS.split("\n").slice(3),
 ].join("\n");
 
 const READ_TASK_GROUNDING_SCHEMA = {
@@ -1296,7 +1301,7 @@ export function createSearchCoachService(
 		);
 		ensureDefinitionRegistered(agents, {
 			definitionId: presolverDefId,
-			instructions: PRESOLVER_INSTRUCTIONS,
+			instructions: verifierTrack ? PRESOLVER_INSTRUCTIONS_WITH_VERIFIER : PRESOLVER_INSTRUCTIONS,
 			model: coachModel.spec,
 			tools: verifierTrack ? createPresolverToolsWithVerifier() : createPresolverTools(),
 			maxTurns: PRESOLVER_MAX_TURNS,

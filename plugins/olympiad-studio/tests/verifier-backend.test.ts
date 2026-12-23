@@ -432,14 +432,17 @@ test("generate-warmup-task mints spoiler-locked AI-generated T1-T2 tasks for eve
 	});
 	const failState = await callFail<StudioState>("get-state");
 	await enableVerifier(callFail, "auto");
-	const minted = await callFail<{ task: { id: string }; state: StudioState }>("generate-warmup-task", {
-		trackId: "IAIO",
-		tier: "T1",
-		syllabusNodeId: failState.syllabi.IAIO[0]!.id,
-		expectedRevision: failState.revisions.tasks,
-	});
-	assert.ok(minted.task.id);
-	assert.equal(minted.state.tasks.find((task) => task.id === minted.task.id)?.generationVerificationStatus, "ran");
+	await assert.rejects(
+		callFail("generate-warmup-task", {
+			trackId: "IAIO",
+			tier: "T1",
+			syllabusNodeId: failState.syllabi.IAIO[0]!.id,
+			expectedRevision: failState.revisions.tasks,
+		}),
+		/did not succeed/,
+	);
+	const afterFail = await callFail<StudioState>("get-state");
+	assert.equal(afterFail.tasks.length, failState.tasks.length);
 	void failedCheck;
 });
 
