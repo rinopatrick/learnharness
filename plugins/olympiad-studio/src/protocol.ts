@@ -47,6 +47,8 @@ import type {
 	TaskSubpart,
 	TaskWorkspaceLinks,
 } from "./tasks.ts";
+import type { LocalVerifierSettings } from "./local-verifier.ts";
+import type { PendingLocalVerification } from "./verification-gate.ts";
 
 export interface StudioState {
 	tracks: readonly TrackProfile[];
@@ -62,6 +64,8 @@ export interface StudioState {
 	placements: PlacementsByTrack;
 	placementDisplay: PlacementDisplayByTrack;
 	activePlacementRuns: Partial<Record<TrackId, PublicAwaitingPlacementRun>>;
+	pendingLocalVerification: PendingLocalVerification | null;
+	activeWarmupGenerationId: string | null;
 	ledgers: {
 		tasksCount: number;
 		attemptsCount: number;
@@ -123,6 +127,7 @@ export interface SaveSettingsInput {
 	defaultTrack?: TrackId;
 	tierSoloMinutes?: Partial<Record<TierId, number>>;
 	modelOverrides?: Partial<OlympiadModelOverrides>;
+	localVerifier?: Partial<LocalVerifierSettings>;
 	expectedRevision: number;
 }
 
@@ -547,8 +552,41 @@ export interface CancelPlacementOutput {
 	state: StudioState;
 }
 
+export interface GenerateWarmupTaskInput {
+	trackId: TrackId;
+	tier: TierId;
+	syllabusNodeId: string;
+	focus?: string;
+	expectedRevision: number;
+}
+
+export interface GenerateWarmupTaskOutput {
+	state: StudioState;
+	task: PublicTaskView;
+}
+
+export interface CancelWarmupGenerationInput {
+	generationId: string;
+}
+
+export interface CancelWarmupGenerationOutput {
+	cancelled: boolean;
+}
+
+export interface ApproveLocalVerificationInput {
+	approvalId: string;
+}
+
+export interface DenyLocalVerificationInput {
+	approvalId: string;
+}
+
+export interface LocalVerificationDecisionOutput {
+	pending: null;
+}
+
 export interface StudioChangedNotification {
-	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts" | "reattempts" | "placement";
+	kind: "syllabus" | "settings" | "tasks" | "attempts" | "drafts" | "reattempts" | "placement" | "verification";
 	trackId?: TrackId;
 	taskId?: string;
 	attemptId?: string;

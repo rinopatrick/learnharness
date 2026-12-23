@@ -1903,6 +1903,28 @@ textarea.os-input {
 	padding-left: 1.2rem;
 }
 
+.os-verification-list,
+.os-verification-item {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.os-verification-command,
+.os-verification-script,
+.os-verification-stdout,
+.os-verification-stderr,
+.os-verification-executable {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 12px;
+}
+
+.os-warmup-generate {
+	margin: 8px 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.os-root,
 	.os-root * {

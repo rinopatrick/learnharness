@@ -14,6 +14,7 @@ import {
 } from "./domain.ts";
 import { lockIcon, playIcon, uploadIcon } from "./icon.ts";
 import type {
+	GenerateWarmupTaskOutput,
 	ReadTaskSpoilerOutput,
 	StartAttemptOutput,
 	StateMutationOutput,
@@ -42,9 +43,13 @@ import {
 	lifetime,
 	mountButton,
 	mountMarkdownBlock,
+	openStudioDialog,
 	setSelectValue,
 	widget,
+	wrapField,
 } from "./ui-helpers.ts";
+import { startPendingVerificationWatch } from "./verification-approval-dialog.ts";
+import { WARMUP_TIERS } from "./warmup-generator.ts";
 
 export interface TaskBankViewDeps {
 	ctx: PluginFrontendContext;
@@ -166,6 +171,10 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	);
 
 	const summaryLine = el("p", "os-muted os-task-summary");
+	const generateSlot = el("div", "os-warmup-generate");
+	mountButton(ctx.ui, generateSlot, "Generate Warm-up Task", () => openGenerateWarmupDialog(), signal, {
+		variant: "default",
+	});
 
 	const mainGrid = el("div", "os-task-main");
 	const listPanel = el("section", "os-task-list-panel");
@@ -177,7 +186,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	detailPanel.setAttribute("aria-label", "Task details");
 
 	mainGrid.append(listPanel, detailPanel);
-	root.append(draftsBanner, filtersBar, summaryLine, mainGrid);
+	root.append(draftsBanner, filtersBar, generateSlot, summaryLine, mainGrid);
 
 	let currentState: StudioState | null = null;
 	let selectedTaskId: string | null = null;
@@ -857,6 +866,109 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		}
 
 		detailPanel.append(spoilerSection);
+	}
+
+	function openGenerateWarmupDialog(): void {
+		const state = getSnapshot();
+		if (!state || signal.aborted) return;
+		const trackId = filterTrack !== "ALL" ? filterTrack : state.settings.defaultTrack;
+		openStudioDialog(
+			ctx.ui,
+			ctx.signal,
+			"Generate Warm-up Task",
+			signal,
+			({ body, actions, signal: dialogSignal, run, setError, close }) => {
+				const tierSelect = el("select", "os-input");
+				tierSelect.name = "warmupTier";
+				tierSelect.setAttribute("aria-label", "Warm-up Tier");
+				for (const tier of WARMUP_TIERS) {
+					tierSelect.append(createSelectOption(tier, tier, tier === "T1"));
+				}
+				const nodeSelect = el("select", "os-input");
+				nodeSelect.name = "warmupSyllabusNode";
+				nodeSelect.setAttribute("aria-label", "Warm-up syllabus topic");
+				const nodes = flattenSyllabusNodes(state.syllabi[trackId]);
+				for (const node of nodes) {
+					nodeSelect.append(createSelectOption(node.id, `${node.title} (${node.tier})`));
+				}
+				if (filterSyllabusNodeId !== "ALL") nodeSelect.value = filterSyllabusNodeId;
+				const focusInput = el("input", "os-input");
+				focusInput.type = "text";
+				focusInput.name = "warmupFocus";
+				focusInput.setAttribute("aria-label", "Optional warm-up focus");
+				body.append(
+					el("p", "os-muted", `Generate a spoiler-locked AI-generated warm-up for Track ${trackId}. Only T1 and T2 are available.`),
+					wrapField(body, "Tier", tierSelect),
+					wrapField(body, "Syllabus topic", nodeSelect),
+					wrapField(body, "Focus (optional)", focusInput),
+				);
+
+				let generationId: string | null = state.activeWarmupGenerationId;
+				mountButton(
+					ctx.ui,
+					actions,
+					"Generate",
+					run(async () => {
+						const latest = getSnapshot();
+						if (!latest) throw new Error("Olympiad Studio state is not loaded.");
+						const stopWatch = startPendingVerificationWatch({
+							ctx,
+							signal: dialogSignal,
+							getSnapshot,
+							publish,
+							onCancel: async () => {
+								const latest = await ctx.call<StudioState>("get-state");
+								publish(latest);
+								const pendingId = latest.activeWarmupGenerationId ?? generationId;
+								if (pendingId) {
+									await ctx.call("cancel-warmup-generation", { generationId: pendingId });
+								}
+							},
+						});
+						try {
+							const result = await ctx.call<GenerateWarmupTaskOutput>("generate-warmup-task", {
+								trackId,
+								tier: tierSelect.value,
+								syllabusNodeId: nodeSelect.value,
+								...(focusInput.value.trim() ? { focus: focusInput.value.trim() } : {}),
+								expectedRevision: latest.revisions.tasks,
+							});
+							if (dialogSignal.aborted) return;
+							publish(result.state);
+							close();
+						} finally {
+							stopWatch();
+						}
+					}),
+					dialogSignal,
+					{ variant: "default" },
+				);
+				mountButton(
+					ctx.ui,
+					actions,
+					"Cancel",
+					() => {
+						void (async () => {
+							try {
+								const latest = await ctx.call<StudioState>("get-state");
+								publish(latest);
+								const pendingId = latest.activeWarmupGenerationId ?? generationId;
+								if (pendingId) {
+									await ctx.call("cancel-warmup-generation", { generationId: pendingId });
+								}
+							} catch {
+								/* Closing the dialog still proceeds if cancel cannot be delivered. */
+							}
+							close();
+						})();
+					},
+					dialogSignal,
+					{ variant: "ghost" },
+				);
+				void setError;
+			},
+			{ hideDefaultCancel: true, dialogClassName: "os-warmup-dialog" },
+		);
 	}
 
 	function render(): void {

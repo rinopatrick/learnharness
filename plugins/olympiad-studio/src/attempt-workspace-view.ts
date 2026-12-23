@@ -32,6 +32,7 @@ import type {
 	SubmitAttemptCritiqueOutput,
 } from "./protocol.ts";
 import { openSketchPadDialog } from "./sketch-pad.ts";
+import { startPendingVerificationWatch } from "./verification-approval-dialog.ts";
 import type { PublicTaskView, TaskSubpart } from "./tasks.ts";
 import {
 	createClientRequestId,
@@ -1408,6 +1409,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const observationsSection = el("section", "os-attempt-section os-observations-section");
 		observationsSection.append(el("h4", "os-section-heading", "Observations & dead-end log"));
+		const verificationSection = el("section", "os-attempt-section os-verification-section");
+		verificationSection.append(el("h4", "os-section-heading", "Local verification"));
+		const verificationListHost = el("div", "os-verification-list");
+		verificationSection.append(verificationListHost);
 		const obsError = el("p", "os-error");
 		let obsTextarea: HTMLTextAreaElement | null = null;
 
@@ -1558,6 +1563,39 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 				row.append(rowHeader, el("p", "os-observation-text", obs.text));
 				obsListHost.append(row);
+			}
+		};
+
+		const renderVerificationObservations = (attempt: AttemptRecord): void => {
+			verificationListHost.replaceChildren();
+			const runs = attempt.verificationObservations ?? [];
+			if (runs.length === 0) {
+				verificationListHost.append(el("p", "os-muted", "No local verification runs recorded yet."));
+				return;
+			}
+			for (const run of runs) {
+				const row = el("div", "os-verification-item");
+				row.dataset.osVerificationId = run.id;
+				row.append(
+					el("p", "os-verification-purpose", `${run.phase} · ${run.runtime} · ${run.approval}`),
+					el("pre", "os-verification-command", `${run.executable} ${run.args.join(" ")}`.trim()),
+				);
+				if (run.process) {
+					row.append(
+						el(
+							"p",
+							"os-muted",
+							`status ${run.process.status}${run.process.exitCode !== null ? ` · exit ${run.process.exitCode}` : ""}`,
+						),
+					);
+					if (run.process.stdout) row.append(el("pre", "os-verification-stdout", run.process.stdout));
+					if (run.process.stderr) row.append(el("pre", "os-verification-stderr", run.process.stderr));
+				} else if (run.approval === "denied") {
+					row.append(el("p", "os-muted", "Learner denied this script. No process was spawned."));
+				} else if (run.approval === "refused_off") {
+					row.append(el("p", "os-muted", "Verifier was OFF. No process was spawned."));
+				}
+				verificationListHost.append(row);
 			}
 		};
 
@@ -1838,11 +1876,23 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						? "Checking the AI pre-solve and grading your work…"
 						: "Grading your work against the rubric…";
 					dispatched = true;
-					const result = await ctx.call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
-						attemptId: initialAttempt.id,
-						expectedRevision: state.revisions.attempts,
-						requestId: createClientRequestId("critique"),
+					const stopWatch = startPendingVerificationWatch({
+						ctx,
+						signal: shellSignal,
+						getSnapshot,
+						publish,
+						onCancel: cancel,
 					});
+					let result: SubmitAttemptCritiqueOutput;
+					try {
+						result = await ctx.call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
+							attemptId: initialAttempt.id,
+							expectedRevision: state.revisions.attempts,
+							requestId: createClientRequestId("critique"),
+						});
+					} finally {
+						stopWatch();
+					}
 					dispatched = false;
 					if (!shellSignal.aborted) publish(result.state);
 				} catch (cause) {
@@ -1860,7 +1910,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		if (subpartsSection) {
 			shellRoot.append(subpartsSection);
 		}
-		shellRoot.append(scratchpadSection, observationsSection, hintPanel.element, mediaSection);
+		shellRoot.append(scratchpadSection, observationsSection, verificationSection, hintPanel.element, mediaSection);
 		contentHost.append(shellRoot);
 
 		const sync = (attempt: AttemptRecord, task: PublicTaskView): void => {
@@ -1900,6 +1950,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 			syncSubpartsFromAttempt?.(attempt, task);
 			renderObservations(attempt, task);
+			renderVerificationObservations(attempt);
 			hintPanel.update(attempt, task);
 			renderAttachments(attempt, task);
 		};

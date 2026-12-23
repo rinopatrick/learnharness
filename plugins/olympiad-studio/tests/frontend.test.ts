@@ -1208,6 +1208,80 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 		}
 	});
 
+	test("defaults AI Local Verifier OFF with a non-sandbox notice and keeps path rows disabled until enabled", async () => {
+		const dataDir = makeTempDir();
+		const first = await createEndToEndHarness({ dataDirectory: dataDir });
+		try {
+			await first.mountSettings();
+			const rows = getSettingsRows(first.handles);
+			const verifierToggle = rows.find((row) => row.key === "localVerifier.enabled");
+			assert.ok(verifierToggle && verifierToggle.type === "toggle");
+			assert.equal(verifierToggle.value, false);
+			assert.match(String(verifierToggle.description ?? ""), /not sandboxed/i);
+			assert.match(String(verifierToggle.description ?? ""), /operating-system user permissions/i);
+			for (const key of [
+				"localVerifier.approvalMode",
+				"localVerifier.pythonExecutable",
+				"localVerifier.gppExecutable",
+				"localVerifier.timeoutMs",
+				"localVerifier.stdoutCapBytes",
+				"localVerifier.stderrCapBytes",
+			]) {
+				const row = getSettingsRows(first.handles).find((entry) => entry.key === key);
+				assert.ok(row, `Expected settings row ${key} while verifier is OFF`);
+				assert.equal(row.disabled, true, `${key} must stay visible and disabled while OFF`);
+			}
+
+			await verifierToggle.onChange(true);
+			await flush();
+			const enabledToggle = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.enabled");
+			assert.ok(enabledToggle && enabledToggle.type === "toggle");
+			assert.equal(enabledToggle.value, true);
+			assert.match(String(enabledToggle.description ?? ""), /not sandboxed/i);
+			const pythonRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.pythonExecutable");
+			assert.ok(pythonRow && pythonRow.type === "text");
+			assert.equal(pythonRow.disabled, false);
+			await pythonRow.onChange(process.execPath);
+			await flush();
+			const modeRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.approvalMode");
+			assert.ok(modeRow && modeRow.type === "dropdown");
+			assert.equal(modeRow.disabled, false);
+			await modeRow.onChange("auto");
+			await flush();
+			const timeoutRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.timeoutMs");
+			assert.ok(timeoutRow && timeoutRow.type === "number");
+			await timeoutRow.onChange(15_000);
+			await flush();
+			const stdoutRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.stdoutCapBytes");
+			assert.ok(stdoutRow && stdoutRow.type === "number");
+			await stdoutRow.onChange(2048);
+			await flush();
+		} finally {
+			await first.disposeAll();
+		}
+
+		const second = await createEndToEndHarness({ dataDirectory: dataDir });
+		try {
+			await second.mountSettings();
+			const persisted = getSettingsRows(second.handles);
+			const enabledToggle = persisted.find((row) => row.key === "localVerifier.enabled");
+			assert.ok(enabledToggle && enabledToggle.type === "toggle");
+			assert.equal(enabledToggle.value, true);
+			const pythonRow = persisted.find((row) => row.key === "localVerifier.pythonExecutable");
+			assert.ok(pythonRow && pythonRow.type === "text");
+			assert.equal(pythonRow.value, process.execPath);
+			const modeRow = persisted.find((row) => row.key === "localVerifier.approvalMode");
+			assert.ok(modeRow && modeRow.type === "dropdown");
+			assert.equal(modeRow.value, "auto");
+			const timeoutRow = persisted.find((row) => row.key === "localVerifier.timeoutMs");
+			assert.ok(timeoutRow && timeoutRow.type === "number");
+			assert.equal(timeoutRow.value, 15_000);
+		} finally {
+			await second.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
 	test("edits coverage keywords, syncs re-tiered budgets unless edited, and rejects badInput on Solo budget", async () => {
 		const dataDir = makeTempDir();
 		const h = await createEndToEndHarness({ dataDirectory: dataDir });

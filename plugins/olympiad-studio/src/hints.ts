@@ -28,7 +28,7 @@ export const MAX_PRESOLVE_CAVEAT_LENGTH = 400;
 
 export const HINT_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
 
-export const HINT_GROUNDING_SOURCES = ["official_reference", "ai_presolve"] as const;
+export const HINT_GROUNDING_SOURCES = ["official_reference", "generated_reference", "ai_presolve"] as const;
 export type HintGroundingSource = (typeof HINT_GROUNDING_SOURCES)[number];
 
 export const HINT_VISION_MODES = [

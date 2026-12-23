@@ -27,6 +27,11 @@ import {
 	type DiagramMimeType,
 } from "./media.ts";
 import type { AttemptProvenance, AttemptRecord } from "./attempts.ts";
+import {
+	cloneGenerationVerification,
+	isValidGenerationVerification,
+	type GenerationVerification,
+} from "./verification-records.ts";
 
 export {
 	ALLOWED_DIAGRAM_MIME_TYPES,
@@ -170,6 +175,7 @@ export interface StoredTaskRecord {
 	importedFileName?: string;
 	soloMinutes: number;
 	spoilerVault?: TaskSpoilerVault;
+	generationVerification?: GenerationVerification;
 	solutionViewedAt: string | null;
 	createdAt: string;
 	updatedAt: string;
@@ -192,6 +198,7 @@ export interface PublicTaskView {
 	readonly importedFileName?: string;
 	readonly soloMinutes: number;
 	readonly spoilerLock: SpoilerLockView;
+	readonly generationVerificationStatus?: GenerationVerification["status"];
 	readonly solutionViewedAt: string | null;
 	readonly nextAttemptProvenance: AttemptProvenance;
 	readonly status: TaskStatus;
@@ -227,6 +234,7 @@ export interface CreateTaskRecordInput {
 	importedFileName?: string;
 	soloMinutes: number;
 	spoilerVault?: TaskSpoilerVault;
+	generationVerification?: GenerationVerification;
 	createdAt: string;
 	syllabi?: SyllabiByTrack;
 }
@@ -292,6 +300,7 @@ const STORED_TASK_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	"sourceCitation",
 	"importedFileName",
 	"spoilerVault",
+	"generationVerification",
 ]);
 
 export function isTaskSourceKind(value: unknown): value is TaskSourceKind {
@@ -764,6 +773,9 @@ function cloneStoredTask(task: StoredTaskRecord): StoredTaskRecord {
 		...(task.importedFileName !== undefined ? { importedFileName: task.importedFileName } : {}),
 		soloMinutes: task.soloMinutes,
 		...(spoilerVault !== undefined ? { spoilerVault } : {}),
+		...(task.generationVerification !== undefined
+			? { generationVerification: cloneGenerationVerification(task.generationVerification) }
+			: {}),
 		solutionViewedAt: task.solutionViewedAt,
 		createdAt: task.createdAt,
 		updatedAt: task.updatedAt,
@@ -856,6 +868,9 @@ export function toPublicTaskView(
 		...(task.importedFileName !== undefined ? { importedFileName: task.importedFileName } : {}),
 		soloMinutes: task.soloMinutes,
 		spoilerLock,
+		...(task.generationVerification !== undefined
+			? { generationVerificationStatus: task.generationVerification.status }
+			: {}),
 		solutionViewedAt: task.solutionViewedAt,
 		nextAttemptProvenance: task.solutionViewedAt !== null ? "re_attempt_after_solution" : "blind_solo",
 		status: deriveTaskStatus(task, relevantAttempts),
@@ -961,6 +976,9 @@ export function createTaskRecord(input: CreateTaskRecordInput): StoredTaskRecord
 		...(importedFileName !== undefined ? { importedFileName } : {}),
 		soloMinutes: input.soloMinutes,
 		...(spoilerVault !== undefined ? { spoilerVault } : {}),
+		...(input.generationVerification !== undefined
+			? { generationVerification: cloneGenerationVerification(input.generationVerification) }
+			: {}),
 		solutionViewedAt: null,
 		createdAt: input.createdAt,
 		updatedAt: input.createdAt,
@@ -1076,6 +1094,9 @@ export function updateTaskRecord(
 		...(importedFileName !== undefined ? { importedFileName } : {}),
 		soloMinutes,
 		...(spoilerVault !== undefined ? { spoilerVault } : {}),
+		...(existing.generationVerification !== undefined
+			? { generationVerification: cloneGenerationVerification(existing.generationVerification) }
+			: {}),
 		solutionViewedAt: existing.solutionViewedAt,
 		createdAt: existing.createdAt,
 		updatedAt: patch.updatedAt,
@@ -1191,6 +1212,7 @@ export function isValidStoredTaskRecord(value: unknown): value is StoredTaskReco
 		importedFileName,
 		soloMinutes,
 		spoilerVault,
+		generationVerification,
 		solutionViewedAt,
 		createdAt,
 		updatedAt,
@@ -1250,6 +1272,9 @@ export function isValidStoredTaskRecord(value: unknown): value is StoredTaskReco
 	}
 	if (!isValidNodeSoloMinutes(soloMinutes)) return false;
 	if (spoilerVault !== undefined && !isValidSpoilerVault(spoilerVault)) return false;
+	if (generationVerification !== undefined && !isValidGenerationVerification(generationVerification)) {
+		return false;
+	}
 
 	const provenanceCheck = validateTaskProvenance({
 		tier,

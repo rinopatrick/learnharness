@@ -2327,4 +2327,33 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			cleanupDir(dataDir);
 		}
 	});
+
+	test("shows Generate Warm-up Task independently of Diagnostic Placement and offers only T1 and T2", async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({ dataDirectory: dataDir });
+		try {
+			await h.mountStudio();
+			switchToTaskBank(h.app);
+			await settleUi();
+			clickButton(h.app, "Generate Warm-up Task");
+			await settleUi();
+			const dialog = h.document.querySelector("[role=dialog]");
+			assert.ok(dialog, "Generate Warm-up Task must open a dialog");
+			assert.match(dialog.textContent ?? "", /T1 and T2/);
+			const tierSelect = dialog.querySelector('select[name="warmupTier"]') as HTMLSelectElement | null;
+			assert.ok(tierSelect);
+			assert.deepEqual(
+				[...tierSelect.querySelectorAll("option")].map((option) => option.value),
+				["T1", "T2"],
+			);
+			assert.equal(tierSelect.querySelector('option[value="T3"]'), null);
+			assert.equal(tierSelect.querySelector('option[value="T5"]'), null);
+			const nodeSelect = dialog.querySelector('select[name="warmupSyllabusNode"]') as HTMLSelectElement | null;
+			assert.ok(nodeSelect);
+			assert.ok(nodeSelect.querySelectorAll("option").length > 0);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
 });

@@ -10,6 +10,7 @@ import {
 	renameSyllabusNode,
 	reorderSyllabusNode,
 } from "../src/domain.ts";
+import { defaultLocalVerifierSettings } from "../src/local-verifier.ts";
 import { computeParserRequestHash, type StoredParserDraftRecord } from "../src/parser-worker.ts";
 import {
 	STORE_VERSION,
@@ -149,7 +150,10 @@ describe("atomic versioned storage", () => {
 			assert.equal(reloaded.syllabus.value.IMO[3]?.title, "Discrete & Combinatorial Geometry");
 			assert.equal(reloaded.syllabus.value.IMO[3]?.tier, "T4");
 			assert.equal(reloaded.syllabus.value.IMO[3]?.soloMinutes, 135);
-			assert.deepEqual(reloaded.settings.value, updatedSettings);
+			assert.deepEqual(reloaded.settings.value, {
+				...updatedSettings,
+				localVerifier: defaultLocalVerifierSettings(),
+			});
 			assert.equal(reloaded.tasks.value.length, 1);
 			assert.equal(reloaded.attempts.value.length, 1);
 		} finally {
@@ -619,6 +623,13 @@ describe("atomic versioned storage", () => {
 			assert.equal(loaded.settings.revision, 4);
 			assert.equal(loaded.settings.value.defaultTrack, "IOI");
 			assert.equal(loaded.settings.value.modelOverrides, undefined);
+			assert.equal(loaded.settings.value.localVerifier?.enabled, false);
+			assert.equal(loaded.settings.value.localVerifier?.approvalMode, "confirm");
+			assert.equal(loaded.settings.value.localVerifier?.pythonExecutable, "python");
+			assert.equal(loaded.settings.value.localVerifier?.gppExecutable, "g++");
+			assert.equal(loaded.settings.value.localVerifier?.timeoutMs, 30_000);
+			assert.equal(loaded.settings.value.localVerifier?.stdoutCapBytes, 65_536);
+			assert.equal(loaded.settings.value.localVerifier?.stderrCapBytes, 65_536);
 			assert.deepEqual(loaded.recoveryNotices, []);
 		} finally {
 			cleanupDir(dataDir);

@@ -191,8 +191,9 @@ describe("hint ladder metadata and friction gate state machine", () => {
 		}
 		assert.equal(isHintRung("H1"), true);
 		assert.equal(isHintRung("H5"), false);
-		assert.deepEqual(HINT_GROUNDING_SOURCES, ["official_reference", "ai_presolve"]);
+		assert.deepEqual(HINT_GROUNDING_SOURCES, ["official_reference", "generated_reference", "ai_presolve"]);
 		assert.equal(isHintGroundingSource("official_reference"), true);
+		assert.equal(isHintGroundingSource("generated_reference"), true);
 		assert.equal(isHintGroundingSource("ai_presolve"), true);
 		assert.equal(isHintGroundingSource("other"), false);
 		assert.deepEqual(HINT_VISION_MODES, [
