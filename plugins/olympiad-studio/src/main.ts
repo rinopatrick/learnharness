@@ -24,6 +24,8 @@ import {
 import { mountAttemptWorkspaceView } from "./attempt-workspace-view.ts";
 import { actionsIcon, olympiadStudioIcon, plusIcon, uploadIcon } from "./icon.ts";
 import { openImportTaskDialog } from "./import-dialog.ts";
+import { formatPlacementCell } from "./placement.ts";
+import { mountPlacementView } from "./placement-view.ts";
 import type { AddNodeOutput, StateMutationOutput, StudioState } from "./protocol.ts";
 import { mountSettingsView } from "./settings-view.ts";
 import { mountTaskBankView } from "./task-bank-view.ts";
@@ -327,16 +329,25 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			signal,
 		);
 
-		const openImport = (resumeDraftId?: string): void => {
+		const openImport = (
+			resumeDraftIdOrOptions?:
+				| string
+				| { resumeDraftId?: string; initialTrackId?: TrackId; preferredTier?: TierId },
+		): void => {
 			if (!currentState || signal.aborted) return;
+			const options =
+				typeof resumeDraftIdOrOptions === "string"
+					? { resumeDraftId: resumeDraftIdOrOptions }
+					: (resumeDraftIdOrOptions ?? {});
 			openImportTaskDialog({
 				ctx,
 				getSnapshot: () => snapshot,
 				publish,
 				observe,
 				parentSignal: signal,
-				initialTrackId: activeTrack ?? currentState.settings.defaultTrack,
-				...(resumeDraftId ? { resumeDraftId } : {}),
+				initialTrackId: options.initialTrackId ?? activeTrack ?? currentState.settings.defaultTrack,
+				...(options.preferredTier ? { preferredTier: options.preferredTier } : {}),
+				...(options.resumeDraftId ? { resumeDraftId: options.resumeDraftId } : {}),
 				onImported: (taskId) => {
 					if (activeSection === "attempt") {
 						void attemptWorkspace.flushDirtyDrafts();
@@ -388,6 +399,36 @@ export function activate(ctx: PluginFrontendContext): () => void {
 		});
 		tasksSection.append(taskBank.element);
 
+		const placementView = mountPlacementView({
+			ctx,
+			getState: () => currentState,
+			publish,
+			parentSignal: signal,
+			openImport: (trackId, preferredTier) => {
+				openImport({ initialTrackId: trackId, preferredTier });
+			},
+			openAttempt: (attemptId) => {
+				if (signal.aborted) return;
+				activeSection = "attempt";
+				setActionError("");
+				applySectionVisibility();
+				attemptWorkspace.openAttempt(attemptId);
+			},
+			onError: (message) => setActionError(message),
+		});
+
+		mountButton(
+			ctx.ui,
+			headerControls,
+			"Diagnostic Placement",
+			() => {
+				if (!activeTrack) return;
+				placementView.openTrackPlacement(activeTrack);
+			},
+			signal,
+			{ variant: "default" },
+		);
+
 		mountButton(
 			ctx.ui,
 			headerControls,
@@ -409,6 +450,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					rows: [],
 					columns: [
 						{ key: "tier", header: "Tier", width: "4.5rem", align: "right" },
+						{ key: "placement", header: "Placement", width: "6.5rem", align: "right" },
 						{ key: "budget", header: "Solo budget", width: "6.5rem", align: "right" },
 						{ key: "coverage", header: "Graph coverage", width: "11rem", align: "right" },
 					],
@@ -894,6 +936,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 						content,
 						cells: {
 							tier: node.tier,
+							placement: formatPlacementCell(state.placementDisplay[trackId]?.[node.id]),
 							budget: formatSoloMinutes(node.soloMinutes),
 							coverage: formatGraphCoverageCell(trackCoverage[node.id]),
 						},
@@ -979,6 +1022,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			mountButton(ctx.ui, quickActions, "Move up", () => reorderNode(trackId, node.id, -1), inspectorSignal, {
 				disabled: siblingIndex <= 0,
 			});
+			mountButton(
+				ctx.ui,
+				quickActions,
+				"Recalibrate this branch",
+				() => placementView.openBranchPlacement(trackId, node.id),
+				inspectorSignal,
+			);
 			mountButton(ctx.ui, quickActions, "Move down", () => reorderNode(trackId, node.id, 1), inspectorSignal, {
 				disabled: siblingIndex >= siblingCount - 1,
 			});
@@ -1102,6 +1152,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
 			renderTree(currentState, trackId);
 			renderInspector();
+			placementView.resumeIfActive(currentState, trackId);
 			applySectionVisibility();
 			taskBank.update(currentState);
 			attemptWorkspace.update(currentState);

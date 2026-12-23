@@ -53,6 +53,7 @@ import {
 	isTrackId,
 	isValidNodeId,
 	isValidNodeSoloMinutes,
+	findSyllabusNode,
 	isValidSettings,
 	isValidSoloMinutesForTier,
 	normalizeModelOverrides,
@@ -63,6 +64,7 @@ import {
 	type OlympiadSettings,
 	type OlympiadThinkingLevel,
 	type SyllabiByTrack,
+	type SyllabusNode,
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
@@ -110,10 +112,13 @@ import type {
 	ScheduleReattemptOutput,
 	StartAttemptOutput,
 	StartParserDraftOutput,
+	StartPlacementOutput,
 	StateMutationOutput,
 	StudioChangedNotification,
 	StudioState,
 	SubmitAttemptCritiqueOutput,
+	SubmitPlacementAnswerOutput,
+	CancelPlacementOutput,
 	UpdateTaskOutput,
 } from "./protocol.ts";
 import {
@@ -128,6 +133,28 @@ import {
 	type ScheduledReattemptRecord,
 } from "./postmortem.ts";
 import { computeReadinessByTrack } from "./readiness.ts";
+import { createPlacementCoach } from "./placement-coach.ts";
+import {
+	PLACEMENT_ANSWER_MAX_LENGTH,
+	applyCheckToBracket,
+	applyScoredAnswer,
+	buildPlacementGraphContext,
+	buildPlacementSummary,
+	cancelAwaitingRun,
+	computePlacementDisplayByTrack,
+	createAwaitingRun,
+	emptyPlacementStoreValue,
+	nextProbeTier,
+	reconcilePlacementStore,
+	shouldCompleteRun,
+	toPublicPlacementRun,
+	upsertBranchPlacement,
+	type AwaitingPlacementRun,
+	type CompletedPlacementRun,
+	type PlacementStoreValue,
+	type PublicAwaitingPlacementRun,
+	type StoredPlacementCheck,
+} from "./placement.ts";
 import { createSearchCoachService } from "./search-coach.ts";
 import {
 	VersionConflictError,
@@ -510,6 +537,7 @@ export function activate(
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
 	const inFlightHints = new Set<string>();
 	const inFlightCritiques = new Set<string>();
+	const inFlightPlacement = new Set<string>();
 	const unregisters: Array<() => void> = [];
 
 	const hasWorkers =
@@ -527,6 +555,15 @@ export function activate(
 		nowIso,
 		assertActive,
 		...(options?.coachTimeoutMs !== undefined ? { timeoutMs: options.coachTimeoutMs } : {}),
+	});
+
+	const placementCoach = createPlacementCoach({
+		async resolveCoachModel() {
+			const catalog = await ctx.inference.catalog();
+			const current = stores.loadAll();
+			return requireResolvedModelForRole("coach", current.settings.value, catalog);
+		},
+		complete: (request) => ctx.inference.complete(request),
 	});
 
 	function cleanupPresolveForTaskIfPresent(taskId: string): void {
@@ -571,12 +608,24 @@ export function activate(
 
 	function buildState(serverNowIso = nowIso()): StudioState {
 		assertActive();
-		const { settings, syllabus, tasks, attempts, drafts, reattempts, recoveryNotices } =
+		const { settings, syllabus, tasks, attempts, drafts, reattempts, placement, recoveryNotices } =
 			stores.loadAll();
 		const graph = ctx.learning.graph();
 		const coverage = computeGraphCoverageByTrack(syllabus.value, graph);
 		const readiness = computeReadinessByTrack(syllabus.value, tasks.value, attempts.value);
 		const activeReattempts = toScheduledReattemptViews(reattempts.value, tasks.value, serverNowIso);
+		const reconciledPlacement = reconcilePlacementStore(placement.value, syllabus.value);
+		const publicTasks = tasks.value.map((task) => toPublicTaskView(task, attempts.value));
+		const activePlacementRuns: Partial<Record<TrackId, PublicAwaitingPlacementRun>> = {};
+		for (const trackId of TRACK_IDS) {
+			const run = reconciledPlacement.activeRuns[trackId];
+			if (!run) continue;
+			const branch = findSyllabusNode(syllabus.value[trackId], run.branchNodeId);
+			const publicRun = toPublicPlacementRun(run, branch?.title ?? run.branchNodeId);
+			if (publicRun.status === "awaiting_answer") {
+				activePlacementRuns[trackId] = publicRun;
+			}
+		}
 		return {
 			tracks: TRACK_IDS.map((id) => TRACK_PROFILES[id]),
 			tiers: TIER_IDS.map((id) => TIER_DEFINITIONS[id]),
@@ -584,12 +633,15 @@ export function activate(
 			syllabi: syllabus.value,
 			coverage,
 			readiness,
-			tasks: tasks.value.map((task) => toPublicTaskView(task, attempts.value)),
+			tasks: publicTasks,
 			attempts: attempts.value,
 			drafts: drafts.value
 				.filter((draft) => draft.status !== "committed" && draft.status !== "discarded")
 				.map((draft) => toPublicParserDraftView(draft)),
 			reattempts: activeReattempts,
+			placements: reconciledPlacement.placements,
+			placementDisplay: computePlacementDisplayByTrack(syllabus.value, reconciledPlacement.placements),
+			activePlacementRuns,
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -601,6 +653,7 @@ export function activate(
 				attempts: attempts.revision,
 				drafts: drafts.revision,
 				reattempts: reattempts.revision,
+				placement: placement.revision,
 			},
 			recoveryNotices,
 			serverNow: serverNowIso,
@@ -3048,6 +3101,349 @@ export function activate(
 				task: toPublicTaskView(targetTask, current.attempts.value),
 				draft: toPublicParserDraftView(committedDraft),
 			};
+		}),
+	);
+
+	function readPlacementStore(current: LoadedOlympiadStores): PlacementStoreValue {
+		return reconcilePlacementStore(current.placement.value ?? emptyPlacementStoreValue(), current.syllabus.value);
+	}
+
+	function writePlacementStore(expectedRevision: number, value: PlacementStoreValue): void {
+		stores.placement.write(expectedRevision, value);
+	}
+
+	function publicTasksOf(current: LoadedOlympiadStores) {
+		return current.tasks.value.map((task) => toPublicTaskView(task, current.attempts.value));
+	}
+
+	function requireBranch(syllabi: SyllabiByTrack, trackId: TrackId, branchNodeId: string, operation: string): SyllabusNode {
+		const branch = findSyllabusNode(syllabi[trackId], branchNodeId);
+		if (!branch) {
+			throw new Error(`Invalid input for "${operation}": syllabus node "${branchNodeId}" was not found on ${trackId}.`);
+		}
+		return branch;
+	}
+
+	function findActiveRunById(
+		store: PlacementStoreValue,
+		runId: string,
+	): AwaitingPlacementRun | undefined {
+		for (const trackId of TRACK_IDS) {
+			const run = store.activeRuns[trackId];
+			if (run?.id === runId) return run;
+		}
+		return undefined;
+	}
+
+	async function authorStoredCheck(input: {
+		trackId: TrackId;
+		branch: SyllabusNode;
+		probeTier: StoredPlacementCheck["probeTier"];
+		checkIndex: StoredPlacementCheck["index"];
+		prior: AwaitingPlacementRun["checks"];
+		graph: ReturnType<typeof buildPlacementGraphContext>;
+	}): Promise<StoredPlacementCheck> {
+		const authored = await placementCoach.authorCheck({
+			trackId: input.trackId,
+			branch: input.branch,
+			probeTier: input.probeTier,
+			checkIndex: input.checkIndex,
+			prior: input.prior
+				.filter((check) => check.outcome !== null && check.feedback !== null)
+				.map((check) => ({
+					id: check.id,
+					index: check.index,
+					probeTier: check.probeTier,
+					prompt: check.prompt,
+					outcome: check.outcome!,
+					feedback: check.feedback!,
+				})),
+			graph: input.graph,
+			signal: ctx.signal,
+		});
+		return {
+			id: `check_${randomUUID().replace(/-/g, "")}`,
+			index: input.checkIndex,
+			probeTier: input.probeTier,
+			skillFocus: authored.skillFocus,
+			prompt: authored.prompt,
+			scoringKey: authored.scoringKey,
+			graphPropositionIds: authored.graphPropositionIds,
+			authoredAt: nowIso(),
+			answer: null,
+			outcome: null,
+			feedback: null,
+			scoredAt: null,
+		};
+	}
+
+	function toPublicRun(
+		run: AwaitingPlacementRun | CompletedPlacementRun,
+		current: LoadedOlympiadStores,
+		branchTitle: string,
+	) {
+		if (run.status === "awaiting_answer") {
+			return toPublicPlacementRun(run, branchTitle);
+		}
+		return toPublicPlacementRun(
+			run,
+			branchTitle,
+			buildPlacementSummary({
+				placement: run.placement,
+				checks: run.checks,
+				tasks: publicTasksOf(current),
+				syllabi: current.syllabus.value,
+				branchTitle,
+			}),
+		);
+	}
+
+	unregisters.push(
+		ctx.handle("start-placement", async (input): Promise<StartPlacementOutput> => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["trackId", "branchNodeId", "expectedRevision"],
+				"start-placement",
+			);
+			const trackId = requireTrackId(record.trackId, "start-placement");
+			const branchNodeId = requireNonEmptyId(record.branchNodeId, "branchNodeId", "start-placement");
+			if (!isValidNodeId(branchNodeId)) {
+				throw new Error('Invalid input for "start-placement": branchNodeId must be a valid syllabus node id.');
+			}
+			const expectedRevision = requireExpectedRevision(record, "start-placement");
+			if (inFlightPlacement.has(trackId)) {
+				throw new Error(`Diagnostic Placement is already in progress for ${trackId}.`);
+			}
+
+			const current = stores.loadAll();
+			if (current.placement.revision !== expectedRevision) {
+				throw new VersionConflictError("placement.json", expectedRevision, current.placement.revision);
+			}
+			const branch = requireBranch(current.syllabus.value, trackId, branchNodeId, "start-placement");
+			const store = readPlacementStore(current);
+			const active = store.activeRuns[trackId];
+			if (active) {
+				if (active.branchNodeId === branchNodeId) {
+					return {
+						state: buildState(),
+						run: toPublicRun(active, current, branch.title),
+					};
+				}
+				throw new Error(
+					`Diagnostic Placement is already running on "${active.branchNodeId}". Cancel that run before starting another branch.`,
+				);
+			}
+
+			inFlightPlacement.add(trackId);
+			try {
+				const graph = buildPlacementGraphContext(ctx.learning.graph(), trackId, branch);
+				const firstCheck = await authorStoredCheck({
+					trackId,
+					branch,
+					probeTier: "T1",
+					checkIndex: 1,
+					prior: [],
+					graph,
+				});
+				assertActive();
+				const latest = stores.loadAll();
+				if (latest.placement.revision !== expectedRevision) {
+					throw new VersionConflictError("placement.json", expectedRevision, latest.placement.revision);
+				}
+				const run = createAwaitingRun({
+					id: `run_${randomUUID().replace(/-/g, "")}`,
+					trackId,
+					branchNodeId,
+					firstCheck,
+					now: nowIso(),
+				});
+				const nextStore: PlacementStoreValue = {
+					placements: readPlacementStore(latest).placements,
+					activeRuns: {
+						...readPlacementStore(latest).activeRuns,
+						[trackId]: run,
+					},
+				};
+				writePlacementStore(expectedRevision, nextStore);
+				emitChanged({ kind: "placement", trackId, branchNodeId, runId: run.id });
+				const state = buildState();
+				return { state, run: toPublicRun(run, latest, branch.title) };
+			} finally {
+				inFlightPlacement.delete(trackId);
+			}
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("submit-placement-answer", async (input): Promise<SubmitPlacementAnswerOutput> => {
+			assertActive();
+			const record = requireInputObject(
+				input,
+				["runId", "checkId", "answer", "expectedRevision"],
+				"submit-placement-answer",
+			);
+			const runId = requireNonEmptyId(record.runId, "runId", "submit-placement-answer");
+			const checkId = requireNonEmptyId(record.checkId, "checkId", "submit-placement-answer");
+			if (typeof record.answer !== "string") {
+				throw new Error('Invalid input for "submit-placement-answer": answer must be a string.');
+			}
+			const answer = record.answer.trim();
+			if (answer.length === 0 || answer.length > PLACEMENT_ANSWER_MAX_LENGTH) {
+				throw new Error(
+					`Invalid input for "submit-placement-answer": answer must be 1-${PLACEMENT_ANSWER_MAX_LENGTH} characters.`,
+				);
+			}
+			const expectedRevision = requireExpectedRevision(record, "submit-placement-answer");
+
+			const current = stores.loadAll();
+			if (current.placement.revision !== expectedRevision) {
+				throw new VersionConflictError("placement.json", expectedRevision, current.placement.revision);
+			}
+			const store = readPlacementStore(current);
+			const active = findActiveRunById(store, runId);
+			if (!active) {
+				throw new Error(`Diagnostic Placement run "${runId}" was not found.`);
+			}
+			const branch = requireBranch(
+				current.syllabus.value,
+				active.trackId,
+				active.branchNodeId,
+				"submit-placement-answer",
+			);
+			const existing = active.checks.find((check) => check.id === checkId);
+			if (existing?.outcome !== null && existing !== undefined) {
+				return {
+					state: buildState(),
+					run: toPublicRun(active, current, branch.title),
+				};
+			}
+			if (active.openCheck.id !== checkId) {
+				throw new Error(`Placement check "${checkId}" is not the open check.`);
+			}
+			if (inFlightPlacement.has(active.trackId)) {
+				throw new Error(`Diagnostic Placement is already in progress for ${active.trackId}.`);
+			}
+
+			inFlightPlacement.add(active.trackId);
+			try {
+				const graph = buildPlacementGraphContext(ctx.learning.graph(), active.trackId, branch);
+				const scored = await placementCoach.scoreAnswer({
+					trackId: active.trackId,
+					branch,
+					check: active.openCheck,
+					answer,
+					graph,
+					signal: ctx.signal,
+				});
+				assertActive();
+
+				const scoredPreview = {
+					...active.openCheck,
+					answer,
+					outcome: scored.outcome,
+					feedback: scored.feedback,
+					scoredAt: nowIso(),
+				};
+				const previewChecks = active.checks.map((check) =>
+					check.id === scoredPreview.id ? scoredPreview : check,
+				);
+				const previewBracket = applyCheckToBracket(
+					active.bracket,
+					active.openCheck.probeTier,
+					scored.outcome,
+				);
+				const checksCompleted = previewChecks.filter((check) => check.outcome !== null).length;
+				let nextCheck: StoredPlacementCheck | null = null;
+				if (!shouldCompleteRun(checksCompleted, previewBracket)) {
+					nextCheck = await authorStoredCheck({
+						trackId: active.trackId,
+						branch,
+						probeTier: nextProbeTier(previewBracket, checksCompleted),
+						checkIndex: (checksCompleted + 1) as StoredPlacementCheck["index"],
+						prior: previewChecks,
+						graph,
+					});
+				}
+
+				const latest = stores.loadAll();
+				if (latest.placement.revision !== expectedRevision) {
+					throw new VersionConflictError("placement.json", expectedRevision, latest.placement.revision);
+				}
+				const latestStore = readPlacementStore(latest);
+				const latestRun = findActiveRunById(latestStore, runId);
+				if (!latestRun) {
+					throw new Error(`Diagnostic Placement run "${runId}" was not found.`);
+				}
+				const applied = applyScoredAnswer({
+					run: latestRun,
+					checkId,
+					answer,
+					scored,
+					nextCheck,
+					now: nowIso(),
+					tasks: publicTasksOf(latest),
+					syllabi: latest.syllabus.value,
+					branchTitle: branch.title,
+				});
+
+				let nextStore: PlacementStoreValue = {
+					placements: latestStore.placements,
+					activeRuns: { ...latestStore.activeRuns },
+				};
+				if (applied.status === "completed") {
+					nextStore = upsertBranchPlacement(nextStore, applied.placement);
+					const { [applied.trackId]: _removed, ...remaining } = nextStore.activeRuns;
+					nextStore = { placements: nextStore.placements, activeRuns: remaining };
+				} else {
+					nextStore = {
+						placements: nextStore.placements,
+						activeRuns: { ...nextStore.activeRuns, [applied.trackId]: applied },
+					};
+				}
+				writePlacementStore(expectedRevision, nextStore);
+				emitChanged({
+					kind: "placement",
+					trackId: applied.trackId,
+					branchNodeId: applied.branchNodeId,
+					runId: applied.id,
+				});
+				const state = buildState();
+				return { state, run: toPublicRun(applied, latest, branch.title) };
+			} finally {
+				inFlightPlacement.delete(active.trackId);
+			}
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("cancel-placement", (input): CancelPlacementOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["runId", "expectedRevision"], "cancel-placement");
+			const runId = requireNonEmptyId(record.runId, "runId", "cancel-placement");
+			const expectedRevision = requireExpectedRevision(record, "cancel-placement");
+			const current = stores.loadAll();
+			if (current.placement.revision !== expectedRevision) {
+				throw new VersionConflictError("placement.json", expectedRevision, current.placement.revision);
+			}
+			const store = readPlacementStore(current);
+			const active = findActiveRunById(store, runId);
+			if (!active) {
+				throw new Error(`Diagnostic Placement run "${runId}" was not found.`);
+			}
+			cancelAwaitingRun(active, nowIso());
+			const { [active.trackId]: _removed, ...remaining } = store.activeRuns;
+			writePlacementStore(expectedRevision, {
+				placements: store.placements,
+				activeRuns: remaining,
+			});
+			emitChanged({
+				kind: "placement",
+				trackId: active.trackId,
+				branchNodeId: active.branchNodeId,
+				runId: active.id,
+			});
+			return { state: buildState() };
 		}),
 	);
 

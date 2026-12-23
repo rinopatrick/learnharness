@@ -582,6 +582,8 @@ async function createHintsUiHarness(options: {
 	agentService?: FakePluginAgentService;
 	catalog?: ModelCatalogResponse;
 	visionResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
+	completeResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
+	graph?: GraphSnapshot | (() => GraphSnapshot);
 	onBeforeCall?: (operation: string, input: unknown) => Promise<void> | void;
 }) {
 	const { document } = parseHTML("<html><body></body></html>");
@@ -617,6 +619,12 @@ async function createHintsUiHarness(options: {
 	const handles: TrackedHandle[] = [];
 	const catalogCalls: number[] = [];
 	const visionRequests: PluginInferenceRequest[] = [];
+	const learningCalls = {
+		listSessions: 0,
+		getSession: 0,
+		graph: 0,
+		readGraphFile: 0,
+	};
 	let markdownMountCalls = 0;
 	let markdownUpdateCalls = 0;
 
@@ -646,10 +654,21 @@ async function createHintsUiHarness(options: {
 		},
 		learning: {
 			directory: path.join(os.tmpdir(), "readonly-learning"),
-			listSessions: () => [],
-			getSession: () => null,
-			graph: () => makeEmptyGraph(),
+			listSessions: () => {
+				learningCalls.listSessions += 1;
+				return [];
+			},
+			getSession: () => {
+				learningCalls.getSession += 1;
+				return null;
+			},
+			graph: () => {
+				learningCalls.graph += 1;
+				if (typeof options.graph === "function") return options.graph();
+				return options.graph ?? makeEmptyGraph();
+			},
 			readGraphFile() {
+				learningCalls.readGraphFile += 1;
 				throw new Error("readGraphFile not expected");
 			},
 		},
@@ -663,9 +682,11 @@ async function createHintsUiHarness(options: {
 			},
 			async complete(request) {
 				visionRequests.push(structuredClone(request));
-				const text = options.visionResponder
-					? await options.visionResponder(request)
-					: `Transcribed by ${request.model.provider}/${request.model.id}: handwritten sketch shows $a^3 + b^3 \\ge ab(a+b)$.`;
+				const text = options.completeResponder
+					? await options.completeResponder(request)
+					: options.visionResponder
+						? await options.visionResponder(request)
+						: `Transcribed by ${request.model.provider}/${request.model.id}: handwritten sketch shows $a^3 + b^3 \\ge ab(a+b)$.`;
 				return {
 					role: "assistant",
 					api: "google-generative-ai",
@@ -1066,6 +1087,7 @@ async function createHintsUiHarness(options: {
 		agents,
 		catalogCalls,
 		visionRequests,
+		learningCalls,
 		registeredViews,
 		registeredActions,
 		placedActions,

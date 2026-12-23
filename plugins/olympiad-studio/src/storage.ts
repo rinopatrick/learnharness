@@ -25,6 +25,11 @@ import {
 	isValidScheduledReattemptList,
 	type ScheduledReattemptRecord,
 } from "./postmortem.ts";
+import {
+	emptyPlacementStoreValue,
+	isValidPlacementStoreValue,
+	type PlacementStoreValue,
+} from "./placement.ts";
 import { createSeedSyllabi } from "./seed-syllabus.ts";
 import { isValidStoredTaskList, type StoredTaskRecord } from "./tasks.ts";
 
@@ -91,6 +96,7 @@ export interface LoadedOlympiadStores {
 	drafts: VersionedEnvelope<StoredParserDraftRecord[]>;
 	presolves: VersionedEnvelope<StoredPresolveRecord[]>;
 	reattempts: VersionedEnvelope<ScheduledReattemptRecord[]>;
+	placement: VersionedEnvelope<PlacementStoreValue>;
 	recoveryNotices: string[];
 }
 
@@ -102,6 +108,7 @@ export interface OlympiadStores {
 	readonly drafts: VersionedStore<StoredParserDraftRecord[]>;
 	readonly presolves: VersionedStore<StoredPresolveRecord[]>;
 	readonly reattempts: VersionedStore<ScheduledReattemptRecord[]>;
+	readonly placement: VersionedStore<PlacementStoreValue>;
 	seedMissingStoresSafely(): void;
 	loadAll(): LoadedOlympiadStores;
 }
@@ -525,6 +532,12 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		isValidScheduledReattemptList,
 		storeOptions,
 	);
+	const placement = createVersionedStore<PlacementStoreValue>(
+		dir,
+		"placement",
+		isValidPlacementStoreValue,
+		storeOptions,
+	);
 
 	function loadAll(): LoadedOlympiadStores {
 		assertSafeDirectory(dir, settings.fileName);
@@ -536,6 +549,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		const existingDrafts = drafts.read();
 		const existingPresolves = presolves.read();
 		const existingReattempts = reattempts.read();
+		const existingPlacement = placement.read();
 
 		const resolvedSettings = existingSettings ?? settings.write(0, defaultSettings());
 		const resolvedSyllabus =
@@ -547,7 +561,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			revision: resolvedRawAttempts.revision,
 			value: normalizeStoredAttemptList(resolvedRawAttempts.value, resolvedTasks.value),
 		};
-		// Keep drafts.json, presolves.json, and reattempts.json lazy on fresh boot so only the 4 base stores exist until written.
+		// Keep drafts.json, presolves.json, reattempts.json, and placement.json lazy on fresh boot so only the 4 base stores exist until written.
 		const resolvedDrafts: VersionedEnvelope<StoredParserDraftRecord[]> = existingDrafts ?? {
 			version: STORE_VERSION,
 			revision: 0,
@@ -563,6 +577,11 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			revision: 0,
 			value: [],
 		};
+		const resolvedPlacement: VersionedEnvelope<PlacementStoreValue> = existingPlacement ?? {
+			version: STORE_VERSION,
+			revision: 0,
+			value: emptyPlacementStoreValue(),
+		};
 
 		return {
 			settings: resolvedSettings,
@@ -572,6 +591,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 			drafts: resolvedDrafts,
 			presolves: resolvedPresolves,
 			reattempts: resolvedReattempts,
+			placement: resolvedPlacement,
 			recoveryNotices: [...sessionRecoveryNotices],
 		};
 	}
@@ -588,6 +608,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		drafts,
 		presolves,
 		reattempts,
+		placement,
 		seedMissingStoresSafely,
 		loadAll,
 	};

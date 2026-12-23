@@ -879,7 +879,7 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 			assert.equal(treeProps.header, "Topic");
 			assert.deepEqual(
 				treeProps.columns?.map((col) => col.key),
-				["tier", "budget", "coverage"],
+				["tier", "placement", "budget", "coverage"],
 			);
 
 			for (const trackId of TRACK_IDS) {
@@ -914,6 +914,8 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 
 			const algRow = getTreeRows(h.handles).find((row) => row.key === "IMO:imo-alg");
 			assert.ok(algRow);
+			assert.equal(algRow.cells?.tier, "T2");
+			assert.equal(algRow.cells?.placement, "—");
 			assert.equal(algRow.cells?.coverage, "Covered (2 props · 1 chain)");
 
 			const combPeakRow = getTreeRows(h.handles).find((row) => row.key === "IMO:imo-comb-peak");

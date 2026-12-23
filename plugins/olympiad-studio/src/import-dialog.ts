@@ -54,6 +54,7 @@ export interface ImportDialogDeps {
 	observe: (observer: StateObserver, signal: AbortSignal) => void;
 	parentSignal: AbortSignal;
 	initialTrackId: TrackId;
+	preferredTier?: TierId;
 	resumeDraftId?: string;
 	onImported: (taskId: string, trackId: TrackId) => void;
 }
@@ -147,6 +148,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 		observe,
 		parentSignal,
 		initialTrackId,
+		preferredTier: initialPreferredTier,
 		resumeDraftId,
 		onImported,
 	} = deps;
@@ -165,7 +167,7 @@ export function openImportTaskDialog(deps: ImportDialogDeps): void {
 
 			let preferredTrackId: TrackId = initialTrackId;
 			let sourceKind: TaskSourceKind = "curated_external";
-			let preferredTier: TierId | "" = "";
+			let preferredTier: TierId | "" = initialPreferredTier ?? "";
 			let sourceCitation = "";
 			let rawStatementMarkdown = "";
 			let originFormat: TaskOriginFormat = "markdown";

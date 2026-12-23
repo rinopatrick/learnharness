@@ -276,7 +276,9 @@ describe("Olympiad Studio backend RPC activation and persistence", () => {
 				attempts: 1,
 				drafts: 0,
 				reattempts: 0,
+				placement: 0,
 			});
+			assert.equal(fs.existsSync(path.join(dataDir, "placement.json")), false);
 			assert.deepEqual(state.recoveryNotices, []);
 			assert.equal(harness.graphReadCount, 1);
 
