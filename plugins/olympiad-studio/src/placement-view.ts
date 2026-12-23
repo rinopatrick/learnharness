@@ -136,7 +136,7 @@ export function mountPlacementView(deps: PlacementViewDeps): PlacementViewHandle
 						return;
 					}
 					if (isCompleted(next)) {
-						renderSummary(next, body, actions, signal, close);
+						renderSummary(next, body, actions, signal, setError, runAction, close);
 					}
 				};
 				render(run);
@@ -219,6 +219,8 @@ export function mountPlacementView(deps: PlacementViewDeps): PlacementViewHandle
 		body: HTMLElement,
 		actions: HTMLElement,
 		signal: AbortSignal,
+		setError: (message: string) => void,
+		runAction: (action: () => Promise<void>) => () => Promise<void>,
 		close: () => void,
 	): void {
 		body.append(
@@ -248,7 +250,7 @@ export function mountPlacementView(deps: PlacementViewDeps): PlacementViewHandle
 			deps.ctx.ui,
 			actions,
 			"Start Recommended Task",
-			async () => {
+			runAction(async () => {
 				const recommended = run.summary.recommended;
 				if (recommended.kind === "import") {
 					close();
@@ -267,15 +269,19 @@ export function mountPlacementView(deps: PlacementViewDeps): PlacementViewHandle
 					return;
 				}
 				if (!state) return;
-				const launched = await deps.ctx.call<StartAttemptOutput>("start-attempt", {
-					taskId: recommended.taskId,
-					expectedRevision: state.revisions.attempts,
-				});
-				deps.publish(launched.state);
-				close();
-				dialogOpen = false;
-				deps.openAttempt(launched.attempt.id);
-			},
+				try {
+					const launched = await deps.ctx.call<StartAttemptOutput>("start-attempt", {
+						taskId: recommended.taskId,
+						expectedRevision: state.revisions.attempts,
+					});
+					deps.publish(launched.state);
+					close();
+					dialogOpen = false;
+					deps.openAttempt(launched.attempt.id);
+				} catch (cause) {
+					setError(errorMessage(cause));
+				}
+			}),
 			signal,
 			{ variant: "default" },
 		);

@@ -11,6 +11,7 @@ import type {
 } from "../src/protocol.ts";
 import {
 	FakeClock,
+	FakePluginAgentService,
 	cleanupDir,
 	createHarness,
 	makeCatalog,
@@ -338,6 +339,66 @@ describe("Diagnostic Placement backend RPCs", () => {
 		} finally {
 			await harness.deactivate();
 			cleanupDir(graphDir);
+		}
+	});
+
+	test("runs Diagnostic Placement through plugin agents when the coach model is Antigravity", async () => {
+		const dataDir = makeTempDir("olympiad-studio-placement-");
+		const catalog = makeCatalog({
+			models: [
+				{
+					id: "agy-strong",
+					name: "Antigravity Strong",
+					provider: "antigravity",
+					reasoning: true,
+					input: ["text"],
+					supportedLevels: ["off", "low", "medium", "high"],
+					cost: null,
+					contextWindow: 200_000,
+					maxTokens: 16_384,
+				},
+			],
+			providers: [{ id: "antigravity", envVar: "ANTIGRAVITY", keyPresent: true }],
+			slots: {
+				strong: { model: { provider: "antigravity", id: "agy-strong" }, thinkingLevel: "high" },
+				cheap: { model: { provider: "antigravity", id: "agy-strong" }, thinkingLevel: "low" },
+				vision: { model: { provider: "antigravity", id: "agy-strong" } },
+			},
+		});
+		const agents = new FakePluginAgentService(async (turn) => {
+			const prompt = turn.prompt;
+			if (prompt.includes("Score a Diagnostic Placement answer")) {
+				return JSON.stringify({ outcome: "pass", feedback: "The check was passed." });
+			}
+			return JSON.stringify({
+				skillFocus: "Probe T1",
+				prompt: "Diagnostic Placement check at T1.",
+				scoringKey: { expectedPoints: [HIDDEN_KEY], passRule: "Award pass when complete." },
+				graphPropositionIds: [],
+			});
+		});
+		const harness = createHarness({
+			dataDirectory: dataDir,
+			clock: new FakeClock(),
+			catalog,
+			agentService: agents,
+			completeResponder: () => {
+				throw new Error("Antigravity Diagnostic Placement must not call inference.complete");
+			},
+		});
+		try {
+			const state = await harness.call<StudioState>("get-state");
+			const started = await harness.call<StartPlacementOutput>("start-placement", {
+				trackId: "IMO",
+				branchNodeId: "imo-alg",
+				expectedRevision: state.revisions.placement,
+			});
+			assert.equal(started.run.status, "awaiting_answer");
+			assert.ok(agents.sendCalls.length >= 1);
+			assert.equal(harness.visionRequests.length, 0);
+		} finally {
+			await harness.deactivate();
+			cleanupDir(dataDir);
 		}
 	});
 

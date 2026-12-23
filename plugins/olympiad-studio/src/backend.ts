@@ -564,6 +564,8 @@ export function activate(
 			return requireResolvedModelForRole("coach", current.settings.value, catalog);
 		},
 		complete: (request) => ctx.inference.complete(request),
+		agents: ctx.agents,
+		...(options?.coachTimeoutMs !== undefined ? { timeoutMs: options.coachTimeoutMs } : {}),
 	});
 
 	function cleanupPresolveForTaskIfPresent(taskId: string): void {

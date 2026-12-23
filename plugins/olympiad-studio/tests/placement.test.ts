@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { GraphSnapshot } from "learnharness-plugin-api";
 import { defaultSettings } from "../src/domain.ts";
+import { parsePlacementCoachJson } from "../src/placement-coach.ts";
 import {
 	EMPTY_PLACEMENT_BRACKET,
 	PLACEMENT_MAX_CHECKS,
@@ -442,6 +443,13 @@ describe("Diagnostic Placement domain", () => {
 		const publicRun = toPublicPlacementRun(completed, "Algebra", summary);
 		assert.equal(JSON.stringify(publicRun).includes("HIDDEN_PLACEMENT_SCORING_KEY"), false);
 		assert.equal(publicRun.status, "completed");
+	});
+
+	test("recovers coach JSON from a preamble, a fence, and LaTeX backslashes", () => {
+		const parsed = parsePlacementCoachJson(
+			'Here is the check:\n```json\n{"skillFocus":"roots","prompt":"Use \\(x-a\\)","scoringKey":{"expectedPoints":["vieta"],"passRule":"complete"},"graphPropositionIds":[]}\n```\n',
+		) as { prompt: string };
+		assert.equal(parsed.prompt, "Use \\(x-a\\)");
 	});
 
 	test("cancels an awaiting run without producing a placement", () => {
