@@ -426,6 +426,7 @@ async function createTaskBankHarness(options: {
 		file: File,
 		opts?: { signal?: AbortSignal },
 	) => Promise<{ name: string; markdown: string; notices: string[] }>;
+	complete?: (request: { model: { provider: string; id: string }; signal?: AbortSignal }) => Promise<string> | string;
 }) {
 	const { document } = parseHTML("<html><body></body></html>");
 	(globalThis as unknown as { document: Document }).document = document;
@@ -503,8 +504,28 @@ async function createTaskBankHarness(options: {
 			stream() {
 				throw new Error("Direct inference.stream not expected");
 			},
-			complete() {
-				throw new Error("Direct inference.complete not expected");
+			async complete(request) {
+				if (!options.complete) {
+					throw new Error("Direct inference.complete not expected");
+				}
+				const text = await options.complete(request);
+				return {
+					role: "assistant",
+					api: "google-generative-ai",
+					provider: request.model.provider,
+					model: request.model.id,
+					content: [{ type: "text", text }],
+					usage: {
+						input: 80,
+						output: 25,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 105,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
+				};
 			},
 		},
 		agents: {
@@ -1024,6 +1045,18 @@ function attachFakeFile(input: HTMLInputElement, file: FakeFileInput): void {
 	});
 	const ctor = input.ownerDocument.defaultView?.Event ?? Event;
 	input.dispatchEvent(new ctor("change", { bubbles: true }));
+}
+
+async function waitForWarmupDialog(document: Document, timeoutMs = 5_000): Promise<HTMLElement> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const dialog = [...document.querySelectorAll("[role=dialog]")].find((entry) =>
+			entry.querySelector('select[name="warmupTier"]'),
+		) as HTMLElement | undefined;
+		if (dialog) return dialog;
+		await settleUi();
+	}
+	throw new Error("Timed out waiting for Generate Warm-up Task dialog");
 }
 
 function switchToTaskBank(app: HTMLElement): void {
@@ -2337,8 +2370,7 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			await settleUi();
 			clickButton(h.app, "Generate Warm-up Task");
 			await settleUi();
-			const dialog = h.document.querySelector("[role=dialog]");
-			assert.ok(dialog, "Generate Warm-up Task must open a dialog");
+			const dialog = await waitForWarmupDialog(h.document);
 			assert.match(dialog.textContent ?? "", /T1 and T2/);
 			const tierSelect = dialog.querySelector('select[name="warmupTier"]') as HTMLSelectElement | null;
 			assert.ok(tierSelect);
@@ -2351,6 +2383,57 @@ describe("Olympiad Studio Task Bank, Import, AI Parser Draft, Spoiler Lock & Mod
 			const nodeSelect = dialog.querySelector('select[name="warmupSyllabusNode"]') as HTMLSelectElement | null;
 			assert.ok(nodeSelect);
 			assert.ok(nodeSelect.querySelectorAll("option").length > 0);
+			clickButton(dialog, "Cancel");
+			await settleUi();
+			assert.equal(h.document.querySelector("[role=dialog]"), null);
+			const afterCancel = await h.callBackend<StudioState>("get-state");
+			assert.equal(afterCancel.tasks.length, 0);
+		} finally {
+			await h.disposeAll();
+			cleanupDir(dataDir);
+		}
+	});
+
+	test("Generate Warm-up Task mints a spoiler-locked AI-generated T1 task from the dialog", { timeout: 15_000 }, async () => {
+		const dataDir = makeTempDir();
+		const h = await createTaskBankHarness({
+			dataDirectory: dataDir,
+			complete: () =>
+				JSON.stringify({
+					title: "Parity warm-up",
+					statement: "Show that the square of an even integer is even.",
+					referenceSolution: "Write n=2k and expand.",
+				}),
+		});
+		try {
+			await h.mountStudio();
+			switchToTaskBank(h.app);
+			await settleUi();
+			clickButton(h.app, "Generate Warm-up Task");
+			await settleUi();
+			const dialog = await waitForWarmupDialog(h.document);
+			const tierSelect = dialog.querySelector('select[name="warmupTier"]') as HTMLSelectElement | null;
+			const nodeSelect = dialog.querySelector('select[name="warmupSyllabusNode"]') as HTMLSelectElement | null;
+			assert.ok(tierSelect);
+			assert.ok(nodeSelect);
+			setFieldValue(tierSelect, "T1");
+			const firstNode = nodeSelect.querySelector("option")?.value;
+			assert.ok(firstNode);
+			setFieldValue(nodeSelect, firstNode);
+			clickButton(dialog, "Generate");
+			const deadline = Date.now() + 5_000;
+			while (Date.now() < deadline && h.document.querySelector("[role=dialog]")) {
+				await settleUi();
+			}
+			assert.equal(h.document.querySelector("[role=dialog]"), null);
+			assert.match(h.app.textContent ?? "", /Parity warm-up/);
+			assert.match(h.app.textContent ?? "", /AI-generated/);
+			assert.match(h.app.textContent ?? "", /Spoiler locked/);
+			const state = await h.callBackend<StudioState>("get-state");
+			assert.equal(state.tasks.length, 1);
+			assert.equal(state.tasks[0]?.provenance, "ai_generated");
+			assert.equal(state.tasks[0]?.tier, "T1");
+			assert.equal(state.tasks[0]?.spoilerLock.state, "locked");
 		} finally {
 			await h.disposeAll();
 			cleanupDir(dataDir);

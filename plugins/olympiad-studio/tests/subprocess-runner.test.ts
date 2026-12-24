@@ -34,7 +34,6 @@ async function assertEmptyTempRoot(tempRoot: string): Promise<void> {
 }
 
 function assertDead(pid: number): void {
-	if (process.platform === "win32") return;
 	try {
 		process.kill(pid, 0);
 	} catch (error) {

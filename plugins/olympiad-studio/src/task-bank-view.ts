@@ -888,10 +888,13 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				nodeSelect.name = "warmupSyllabusNode";
 				nodeSelect.setAttribute("aria-label", "Warm-up syllabus topic");
 				const nodes = flattenSyllabusNodes(state.syllabi[trackId]);
+				const selectedNodeId =
+					filterSyllabusNodeId !== "ALL" ? filterSyllabusNodeId : (nodes[0]?.id ?? "");
 				for (const node of nodes) {
-					nodeSelect.append(createSelectOption(node.id, `${node.title} (${node.tier})`));
+					nodeSelect.append(
+						createSelectOption(node.id, `${node.title} (${node.tier})`, node.id === selectedNodeId),
+					);
 				}
-				if (filterSyllabusNodeId !== "ALL") nodeSelect.value = filterSyllabusNodeId;
 				const focusInput = el("input", "os-input");
 				focusInput.type = "text";
 				focusInput.name = "warmupFocus";

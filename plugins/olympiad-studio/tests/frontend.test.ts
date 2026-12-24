@@ -1219,6 +1219,11 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 			assert.equal(verifierToggle.value, false);
 			assert.match(String(verifierToggle.description ?? ""), /not sandboxed/i);
 			assert.match(String(verifierToggle.description ?? ""), /operating-system user permissions/i);
+			assert.match(first.settingsRoot.querySelector(".os-local-verifier-notice")?.textContent ?? "", /not sandboxed/i);
+			assert.match(
+				first.settingsRoot.querySelector(".os-local-verifier-notice")?.textContent ?? "",
+				/operating-system user permissions/i,
+			);
 			for (const key of [
 				"localVerifier.approvalMode",
 				"localVerifier.pythonExecutable",
