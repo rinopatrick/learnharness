@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -117,6 +117,28 @@ test("local tests match .out and .ans in filename order and invoke a compiler pe
 	assert.ok(cases.every(c => c.elapsedMs > 0));
 	assert.deepEqual(await readdir(options.tempRoot), []);
 	assert.equal(await readFile(marker, "utf8"), "xx");
+});
+
+test("Windows solutions can find the configured compiler's runtime outside PATH", { skip: process.platform !== "win32" }, async (t) => {
+	const options = await fixture(t);
+	const compiler = path.join(options.testdataPath, "ioi-compiler.exe");
+	await copyFile(process.execPath, compiler);
+	const originalPath = process.env.PATH;
+	const [result] = await runIoiTests({
+		...options, mode: "sample",
+		settings: { ...options.settings, gppExecutable: compiler },
+		draft: {
+			language: "cpp",
+			source: `require("node:fs").copyFileSync(process.execPath, process.argv[3]);`,
+			samples: [{
+				input: `console.log(require("node:child_process").execFileSync("ioi-compiler.exe", ["-p", "42"]).toString())`,
+				expected: "42",
+			}],
+		},
+	});
+	assert.ok(result?.passed, result?.detail);
+	assert.equal(process.env.PATH, originalPath);
+	assert.deepEqual(await readdir(options.tempRoot), []);
 });
 
 test("testdata rejects redirects and incomplete pairs without launching the solution", async (t) => {

@@ -7,13 +7,19 @@ import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import type { AttemptRecord } from "./attempts.ts";
 import {
-	MAX_IOI_CASES, MAX_IOI_SOURCE, defaultIoiDraft, ioiInputsChanged,
+	MAX_IOI_CASES, MAX_IOI_SAMPLE_FIELD, MAX_IOI_SOURCE, defaultIoiDraft, ioiInputsChanged,
 	type IoiDraft, type IoiMode, type IoiRun,
 } from "./ioi.ts";
 import { createClientRequestId, el, errorMessage, lifetime, mountButton, setSelectValue, wrapField } from "./ui-helpers.ts";
 
 const modes: Record<IoiMode, string> = { sample: "Run Sample", local: "Run Local Tests", stress: "Run Stress" };
 const languages = { cpp, python };
+
+interface PendingRun {
+	id: string;
+	dispatched: boolean;
+	cancellation?: Promise<boolean>;
+}
 
 function renderResult(run: IoiRun) {
 	const section = el("div", "os-ioi-run");
@@ -40,13 +46,13 @@ export function mountIoiWorkspace(options: {
 	initialAttempt: AttemptRecord;
 	readOnly: boolean;
 	onChange(draft: IoiDraft): void;
-	run(mode: IoiMode, requestId: string, cancelled: () => boolean): Promise<void>;
+	run(mode: IoiMode, requestId: string, beginDispatch: () => boolean): Promise<void>;
 }) {
 	const { ctx, signal, initialAttempt, readOnly } = options;
 	let draft = initialAttempt.ioiDraft ?? defaultIoiDraft();
 	let saved = draft;
 	let testdata: string | undefined;
-	let pending: { id: string; cancelled: boolean } | undefined;
+	let pending: PendingRun | undefined;
 	let rows: ReturnType<typeof renderResult>[] = [];
 
 	const element = el("section", "os-attempt-section os-ioi");
@@ -98,7 +104,7 @@ export function mountIoiWorkspace(options: {
 				const field = el("textarea", "os-input");
 				field.readOnly = readOnly;
 				field.spellcheck = false;
-				field.maxLength = 65536;
+				field.maxLength = MAX_IOI_SAMPLE_FIELD;
 				field.name = key === "input" ? "ioiInput" : "ioiExpected";
 				field.value = sample[key];
 				field.addEventListener("input", () => {
@@ -150,7 +156,7 @@ export function mountIoiWorkspace(options: {
 			button.update({ disabled: !!pending || !draft.source.trim() || draft.source.length > MAX_IOI_SOURCE ||
 				(mode === "sample" ? !draft.samples.length : !testdata) });
 		}
-		cancelButton.update({ disabled: !pending || pending.cancelled });
+		cancelButton.update({ disabled: !pending || !!pending.cancellation });
 	}
 
 	function change(patch: Partial<IoiDraft>) {
@@ -161,35 +167,56 @@ export function mountIoiWorkspace(options: {
 		refresh();
 	}
 
-	async function cancel() {
-		if (!pending || pending.cancelled || ctx.signal.aborted) return;
-		pending.cancelled = true;
-		status.textContent = "Cancelling…";
-		refresh();
+	async function requestCancellation(request: PendingRun): Promise<boolean> {
+		if (!request.dispatched) return true;
 		try {
-			await ctx.call("cancel-ioi-tests", { attemptId: initialAttempt.id, requestId: pending.id });
+			const result = await ctx.call<{ cancelled: boolean }>("cancel-ioi-tests", {
+				attemptId: initialAttempt.id, requestId: request.id,
+			});
+			return result.cancelled;
 		} catch (cause) {
 			if (!signal.aborted) error.textContent = errorMessage(cause);
+			return false;
+		}
+	}
+
+	async function cancel() {
+		if (!pending || pending.cancellation || ctx.signal.aborted) return;
+		const request = pending;
+		request.cancellation = requestCancellation(request);
+		status.textContent = "Cancelling…";
+		error.textContent = "";
+		refresh();
+		if (!await request.cancellation && pending === request && !signal.aborted) {
+			request.cancellation = undefined;
+			status.textContent = "Cancellation was not confirmed. Try again if the run is still active.";
+			refresh();
 		}
 	}
 
 	async function run(mode: IoiMode) {
 		if (pending || readOnly) return;
-		const request = { id: createClientRequestId("ioi"), cancelled: false };
+		const request: PendingRun = { id: createClientRequestId("ioi"), dispatched: false };
 		pending = request;
 		status.textContent = "Running locally…";
 		error.textContent = "";
 		refresh();
+		let failure: string | undefined;
 		try {
-			await options.run(mode, request.id, () => request.cancelled);
+			await options.run(mode, request.id, () => {
+				if (request.cancellation) return false;
+				request.dispatched = true;
+				return true;
+			});
 		} catch (cause) {
-			if (!request.cancelled && !signal.aborted) error.textContent = errorMessage(cause);
-		} finally {
-			pending = undefined;
-			if (!signal.aborted) {
-				status.textContent = request.cancelled ? "Run cancelled." : "";
-				refresh();
-			}
+			failure = errorMessage(cause);
+		}
+		const cancelled = request.cancellation && await request.cancellation;
+		pending = undefined;
+		if (!signal.aborted) {
+			status.textContent = cancelled ? "Run cancelled." : "";
+			if (failure && !cancelled) error.textContent = failure;
+			refresh();
 		}
 	}
 

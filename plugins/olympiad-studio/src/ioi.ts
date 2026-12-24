@@ -5,6 +5,7 @@ export const IOI_TIMING_DISCLAIMER =
 export const MAX_IOI_CASES = 100;
 export const MAX_IOI_DETAIL = 2048;
 export const MAX_IOI_SOURCE = 60_000;
+export const MAX_IOI_SAMPLE_FIELD = 65_536;
 
 export type IoiMode = "sample" | "local" | "stress";
 
@@ -55,7 +56,8 @@ export function isIoiDraft(value: unknown): value is IoiDraft {
 		text(value.source, MAX_IOI_SOURCE) &&
 		Array.isArray(value.samples) && value.samples.length <= MAX_IOI_CASES &&
 		value.samples.every((pair: unknown) =>
-			record(pair, ["input", "expected"]) && text(pair.input, 65536) && text(pair.expected, 65536));
+			record(pair, ["input", "expected"]) &&
+			text(pair.input, MAX_IOI_SAMPLE_FIELD) && text(pair.expected, MAX_IOI_SAMPLE_FIELD));
 }
 
 function isCaseResult(value: unknown): value is IoiCaseResult {

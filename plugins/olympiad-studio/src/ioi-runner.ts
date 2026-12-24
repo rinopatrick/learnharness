@@ -40,6 +40,8 @@ async function runCase(options: IoiRunInput, test: TestCase): Promise<IoiCaseRes
 	const { draft, settings, tempRoot, signal } = options;
 	const cpp = draft.language === "cpp";
 	const binary = process.platform === "win32" ? "solution.exe" : "solution";
+	const runtimeDirectory = process.platform === "win32" && path.isAbsolute(settings.gppExecutable)
+		? path.dirname(settings.gppExecutable) : undefined;
 	let elapsedMs = 0;
 	const execution = {
 		stdinUtf8: test.input,
@@ -50,7 +52,7 @@ async function runCase(options: IoiRunInput, test: TestCase): Promise<IoiCaseRes
 		files: { [cpp ? "solution.cpp" : "solution.py"]: draft.source },
 		steps: cpp ? [
 			{ executable: settings.gppExecutable, args: ["solution.cpp", "-o", binary, "-std=c++17", "-O2"] },
-			{ executable: `./${binary}`, args: [], ...execution },
+			{ executable: `./${binary}`, args: [], runtimeDirectory, ...execution },
 		] : [{ executable: settings.pythonExecutable, args: ["solution.py"], ...execution }],
 	});
 	const last = results[results.length - 1]!;

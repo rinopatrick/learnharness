@@ -254,6 +254,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		}
 	}
 
+	function publishAttemptResult(result: AttemptMutationOutput): void {
+		const current = getSnapshot();
+		if (current && result.state.revisions.attempts < current.revisions.attempts) return;
+		syncClockOffset(result.serverNow);
+		publish(result.state);
+	}
+
 	function syncClockOffset(serverNow: string | undefined): void {
 		if (!serverNow) return;
 		const parsed = Date.parse(serverNow);
@@ -454,8 +461,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 
 			if (signal.aborted) return;
-			syncClockOffset(result.serverNow);
-			publish(result.state);
+			publishAttemptResult(result);
 		});
 
 		return operation.catch((cause) => {
@@ -684,13 +690,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 									expectedRevision: latest.revisions.attempts,
 								});
 								if (signal.aborted) return;
-								syncClockOffset(result.serverNow);
 								if (activeShell === capturedShell) {
 									scratchpadDraft.dirty = false;
 									dirtyIoiDraft = undefined;
 									subpartDrafts.clear();
 								}
-								publish(result.state);
+								publishAttemptResult(result);
 							});
 						} catch (cause) {
 							if (!signal.aborted && hasDirtyEdits()) {
@@ -747,9 +752,8 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				if (!latest) throw new Error("Olympiad Studio state is not loaded.");
 				const res = await ctx.call<T>(operation, buildInput(latest.revisions.attempts));
 				if (shellSignal.aborted) return undefined;
-				syncClockOffset(res.serverNow);
 				onSuccess?.(res);
-				publish(res.state);
+				publishAttemptResult(res);
 				return res;
 			});
 		}
@@ -1849,9 +1853,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				draftStatusEl.textContent = "Unsaved changes";
 				scheduleAutosave();
 			},
-			async run(mode, requestId, cancelled) {
+			async run(mode, requestId, beginDispatch) {
 				await flushDirtyDraftsInternal(true);
-				if (shellSignal.aborted || cancelled()) return;
+				if (shellSignal.aborted || !beginDispatch()) return;
 				if (dirtyIoiDraft) throw new Error("Your code changed during save. Run it again.");
 				const state = getSnapshot();
 				if (!state) throw new Error("Olympiad Studio state is not loaded.");
@@ -1860,8 +1864,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					expectedTasksRevision: state.revisions.tasks,
 				});
 				if (shellSignal.aborted) return;
-				syncClockOffset(result.serverNow);
-				publish(result.state);
+				publishAttemptResult(result);
 			},
 		}) : null;
 		if (!readOnly && isCritiqueTrackId(initialTask.trackId)) {
@@ -2056,10 +2059,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		syncTimerInterval();
 	}
 
-	function openAttempt(attemptId: string): void {
+	async function openAttempt(attemptId: string): Promise<void> {
 		if (signal.aborted) return;
 		if (activeShell && activeShell.attemptId !== attemptId && !activeShell.readOnly && hasDirtyEdits()) {
-			void flushDirtyDraftsInternal(false);
+			const previous = activeShell;
+			setSelectValue(switcherSelect, previous.attemptId);
+			await flushDirtyDraftsInternal(false);
+			if (signal.aborted || activeShell !== previous || hasDirtyEdits()) return;
 		}
 		setWorkspaceError("");
 		selectedAttemptId = attemptId;

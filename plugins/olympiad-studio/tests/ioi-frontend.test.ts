@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { EditorView } from "@codemirror/view";
-import type { StudioState } from "../src/protocol.ts";
+import type { CreateTaskOutput, StartAttemptOutput, StudioState } from "../src/protocol.ts";
 import {
-	FakeClock, cleanupDir, clickButton, createHintsUiHarness, makeTempDir,
+	FakeClock, cleanupDir, clickButton, createHintsUiHarness, findButton, makeTempDir,
 	setFieldValue, settleUi, switchSection, waitFor,
 } from "./coach-ui-fixture.ts";
 
-test("IOI editor saves code, samples and notes and runs local tests with no AI calls", async (t) => {
+async function openEditor(t: TestContext, hooks: Partial<Parameters<typeof createHintsUiHarness>[0]> = {}) {
 	const dataDirectory = makeTempDir();
-	const h = await createHintsUiHarness({ dataDirectory, clock: new FakeClock() });
+	const h = await createHintsUiHarness({ ...hooks, dataDirectory, clock: new FakeClock() });
 	t.after(async () => {
 		await h.disposeAll();
 		cleanupDir(dataDirectory);
@@ -42,6 +42,112 @@ test("IOI editor saves code, samples and notes and runs local tests with no AI c
 	await settleUi();
 	const editor = EditorView.findFromDOM(h.app);
 	assert.ok(editor, "IOI mounts CodeMirror");
+	return { h, editor, dataDirectory };
+}
+
+test("a delayed autosave response cannot hide a newer IOI result", async (t) => {
+	let release!: () => void;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	let holdSave = false;
+	const { h, editor, dataDirectory } = await openEditor(t, {
+		onAfterCall(op) {
+			if (holdSave && op === "save-attempt-draft") {
+				fs.writeFileSync(marker, "saved");
+				return gate;
+			}
+		},
+	});
+	const marker = path.join(dataDirectory, "saved");
+	setFieldValue(h.app.querySelector<HTMLSelectElement>('[name="ioiLanguage"]')!, "python");
+	editor.dispatch({ changes: { from: 0, insert:
+		`setInterval(() => { if (require("node:fs").existsSync(${JSON.stringify(marker)})) process.exit(0) }, 20)` } });
+	clickButton(h.app, "Run Sample");
+	await waitFor(() => h.calls.some(c => c.operation === "run-ioi-tests"), "sample dispatched");
+	holdSave = true;
+	setFieldValue(h.app.querySelector<HTMLTextAreaElement>('[name="attemptScratchpad"]')!, "Check bounds");
+	const results = () => h.app.querySelector(".os-ioi-results")?.textContent ?? "";
+	try {
+		await waitFor(() => results().includes("1/1"), "result arrived before autosave response", 8000);
+	} finally {
+		release();
+	}
+	await settleUi();
+	assert.match(results(), /1\/1 passed/);
+});
+
+test("cancelling while saving IOI code prevents dispatch", async (t) => {
+	let release!: () => void;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	const { h, editor } = await openEditor(t, {
+		onBeforeCall: op => op === "save-attempt-draft" ? gate : undefined,
+	});
+	editor.dispatch({ changes: { from: 0, insert: "int main() {}" } });
+	clickButton(h.app, "Run Sample");
+	await waitFor(() => h.calls.some(c => c.operation === "save-attempt-draft"), "draft save pending");
+	clickButton(h.app, "Cancel run");
+	release();
+	await waitFor(() => h.app.textContent!.includes("Run cancelled"), "cancelled before dispatch");
+	assert.ok(!h.calls.some(c => c.operation.endsWith("-ioi-tests")));
+});
+
+test("IOI cancellation can be retried when cancel reaches the backend before the run", async (t) => {
+	let release!: () => void;
+	const gate = new Promise<void>(resolve => { release = resolve; });
+	const { h, editor } = await openEditor(t, {
+		onBeforeCall: op => op === "run-ioi-tests" ? gate : undefined,
+	});
+	setFieldValue(h.app.querySelector<HTMLSelectElement>('[name="ioiLanguage"]')!, "python");
+	editor.dispatch({ changes: { from: 0, insert: "setInterval(() => {}, 1000)" } });
+	clickButton(h.app, "Run Sample");
+	await waitFor(() => h.calls.some(c => c.operation === "run-ioi-tests"), "run dispatched");
+	clickButton(h.app, "Cancel run");
+	await waitFor(() => h.calls.some(c => c.operation === "cancel-ioi-tests" && c.result), "cancel missed");
+	await settleUi();
+	assert.equal(findButton(h.app, "Cancel run").disabled, false);
+	assert.doesNotMatch(h.app.textContent!, /Run cancelled/);
+	release();
+	await settleUi();
+	clickButton(h.app, "Cancel run");
+	await waitFor(() => h.app.textContent!.includes("Run cancelled"), "retry confirmed");
+	assert.equal(h.app.querySelector(".os-ioi-results")?.textContent, "");
+});
+
+test("a failed IOI save keeps the current attempt and its editable code until a successful retry", async (t) => {
+	let fail = true;
+	const { h, editor } = await openEditor(t, {
+		onBeforeCall(op) {
+			if (op === "save-attempt-draft" && fail) throw new Error("Save interrupted");
+		},
+	});
+	const state = await h.callBackend<StudioState>("get-state");
+	const second = await h.callBackend<CreateTaskOutput>("create-task", {
+		trackId: "IOI", tier: "T3", title: "Second", statement: "Read the integer.",
+		sourceKind: "curated_external", originFormat: "manual", expectedRevision: state.revisions.tasks,
+	});
+	const next = await h.callBackend<StartAttemptOutput>("start-attempt", {
+		taskId: second.task.id, expectedRevision: second.state.revisions.attempts,
+	});
+	h.triggerResync();
+	await settleUi();
+	const switcher = h.app.querySelector<HTMLSelectElement>('[name="attemptSwitcher"]')!;
+	const original = switcher.value;
+	editor.dispatch({ changes: { from: 0, insert: "int main() {}" } });
+	setFieldValue(switcher, next.attempt.id);
+	await settleUi();
+	assert.equal(switcher.value, original);
+	assert.equal(EditorView.findFromDOM(h.app)?.state.doc.toString(), "int main() {}");
+	assert.match(h.app.textContent!, /Save interrupted/);
+	fail = false;
+	setFieldValue(switcher, next.attempt.id);
+	await settleUi();
+	assert.equal(EditorView.findFromDOM(h.app)?.state.doc.toString(), "");
+	setFieldValue(switcher, original);
+	await settleUi();
+	assert.equal(EditorView.findFromDOM(h.app)?.state.doc.toString(), "int main() {}");
+});
+
+test("IOI editor saves code, samples and notes and runs local tests with no AI calls", async (t) => {
+	const { h, editor } = await openEditor(t);
 	const select = h.app.querySelector<HTMLSelectElement>('[name="ioiLanguage"]')!;
 	assert.equal(select.value, "cpp");
 	editor.dispatch({ changes: { from: 0, insert: "int main() {}" } });
