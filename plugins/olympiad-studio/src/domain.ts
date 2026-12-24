@@ -1,3 +1,12 @@
+import {
+	defaultLocalVerifierSettings,
+	isValidLocalVerifierSettings,
+	normalizeLocalVerifierSettings,
+	type LocalVerifierSettings,
+} from "./local-verifier.ts";
+
+export type { LocalVerifierSettings };
+
 export const TRACK_IDS = ["IMO", "IPhO", "IOI", "IAIO"] as const;
 export type TrackId = (typeof TRACK_IDS)[number];
 
@@ -123,6 +132,7 @@ export interface OlympiadSettings {
 	defaultTrack: TrackId;
 	tierSoloMinutes: Record<TierId, number>;
 	modelOverrides?: OlympiadModelOverrides;
+	localVerifier?: LocalVerifierSettings;
 }
 
 export const OLYMPIAD_MODEL_ROLES = ["coach", "parser", "vision"] as const;
@@ -178,7 +188,12 @@ const MODEL_ROLE_SET: ReadonlySet<string> = new Set(OLYMPIAD_MODEL_ROLES);
 const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS);
 const SYLLABUS_NODE_KEYS = ["id", "title", "tier", "soloMinutes", "notes", "keywords", "seed", "children"] as const;
 const SETTINGS_REQUIRED_KEYS = ["defaultTrack", "tierSoloMinutes"] as const;
-const SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set(["defaultTrack", "tierSoloMinutes", "modelOverrides"]);
+const SETTINGS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+	"defaultTrack",
+	"tierSoloMinutes",
+	"modelOverrides",
+	"localVerifier",
+]);
 const MODEL_PIN_ALLOWED_KEYS: ReadonlySet<string> = new Set(["provider", "id", "thinkingLevel"]);
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -350,6 +365,7 @@ export function defaultSettings(): OlympiadSettings {
 			T5: TIER_DEFINITIONS.T5.defaultSoloMinutes,
 		},
 		modelOverrides: defaultModelOverrides(),
+		localVerifier: defaultLocalVerifierSettings(),
 	};
 }
 
@@ -424,7 +440,7 @@ export function isValidSettings(value: unknown): value is OlympiadSettings {
 	for (const required of SETTINGS_REQUIRED_KEYS) {
 		if (!Object.hasOwn(value, required)) return false;
 	}
-	const { defaultTrack, tierSoloMinutes, modelOverrides } = value;
+	const { defaultTrack, tierSoloMinutes, modelOverrides, localVerifier } = value;
 	if (!isTrackId(defaultTrack)) return false;
 	if (!isPlainObject(tierSoloMinutes) || !hasExactKeys(tierSoloMinutes, TIER_IDS)) return false;
 	for (const tier of TIER_IDS) {
@@ -433,7 +449,32 @@ export function isValidSettings(value: unknown): value is OlympiadSettings {
 	if (modelOverrides !== undefined && !isValidModelOverrides(modelOverrides)) {
 		return false;
 	}
+	if (localVerifier !== undefined && !isValidLocalVerifierSettings(localVerifier)) {
+		return false;
+	}
 	return true;
+}
+
+export function isValidStoredSettings(value: unknown): value is OlympiadSettings {
+	return isValidSettings(value);
+}
+
+export function normalizeStoredSettings(value: unknown): OlympiadSettings {
+	if (!isValidStoredSettings(value) || !isPlainObject(value)) {
+		throw new Error("Invalid stored Olympiad Studio settings.");
+	}
+	return {
+		defaultTrack: value.defaultTrack as OlympiadSettings["defaultTrack"],
+		tierSoloMinutes: { ...(value.tierSoloMinutes as OlympiadSettings["tierSoloMinutes"]) },
+		...(value.modelOverrides !== undefined
+			? {
+					modelOverrides: normalizeModelOverrides(
+						value.modelOverrides as OlympiadSettings["modelOverrides"],
+					),
+				}
+			: {}),
+		localVerifier: normalizeLocalVerifierSettings(value.localVerifier),
+	};
 }
 
 export function isReservedTaskRecord(value: unknown): value is ReservedTaskRecord {

@@ -4,8 +4,9 @@ import path from "node:path";
 import {
 	defaultSettings,
 	isPlainObject,
-	isValidSettings,
+	isValidStoredSettings,
 	isValidSyllabiByTrack,
+	normalizeStoredSettings,
 	type OlympiadSettings,
 	type SyllabiByTrack,
 } from "./domain.ts";
@@ -494,7 +495,7 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 	};
 
 	const storeOptions: VersionedStoreOptions = { onRecovery: recordRecovery };
-	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidSettings, storeOptions);
+	const settings = createVersionedStore<OlympiadSettings>(dir, "settings", isValidStoredSettings, storeOptions);
 	const syllabus = createVersionedStore<SyllabiByTrack>(dir, "syllabus", isValidSyllabiByTrack, storeOptions);
 	const tasks = createVersionedStore<StoredTaskRecord[]>(dir, "tasks", isValidStoredTaskList, storeOptions);
 	const rawAttempts = createVersionedStore<StoredAttemptRecord[]>(
@@ -551,7 +552,12 @@ export function createOlympiadStores(dataDirectory: string): OlympiadStores {
 		const existingReattempts = reattempts.read();
 		const existingPlacement = placement.read();
 
-		const resolvedSettings = existingSettings ?? settings.write(0, defaultSettings());
+		const resolvedSettingsEnvelope = existingSettings ?? settings.write(0, defaultSettings());
+		const resolvedSettings: VersionedEnvelope<OlympiadSettings> = {
+			version: resolvedSettingsEnvelope.version,
+			revision: resolvedSettingsEnvelope.revision,
+			value: normalizeStoredSettings(resolvedSettingsEnvelope.value),
+		};
 		const resolvedSyllabus =
 			existingSyllabus ?? syllabus.write(0, createSeedSyllabi(resolvedSettings.value.tierSoloMinutes));
 		const resolvedTasks = existingTasks ?? tasks.write(0, []);

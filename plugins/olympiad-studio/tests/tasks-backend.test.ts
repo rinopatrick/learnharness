@@ -2017,7 +2017,7 @@ describe("Olympiad Studio model-slot routing and Settings overrides", () => {
 					harness.call("save-settings", {
 						expectedRevision: rev,
 					}),
-				/provide defaultTrack, tierSoloMinutes, or modelOverrides/i,
+				/provide defaultTrack, tierSoloMinutes, modelOverrides, or localVerifier/i,
 			);
 
 			const callsBeforeClear = harness.catalogCalls;

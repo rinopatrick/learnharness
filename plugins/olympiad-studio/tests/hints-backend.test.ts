@@ -1641,7 +1641,7 @@ describe("Olympiad Studio Managed Agent Search Coach & Staged Hints (H1-H4)", ()
 			rev = h1.state.revisions.attempts;
 			assert.equal(presolveRuns, 0, "ai_generated task with spoilerVault must skip pre-solve");
 			assert.equal(h1.presolveGenerated, false);
-			assert.equal(h1.hint.groundingSource, "official_reference");
+			assert.equal(h1.hint.groundingSource, "generated_reference");
 			assert.equal(fs.existsSync(path.join(dataDir, "presolves.json")), false);
 			assert.equal(
 				harness.agents.sendCalls.some((c) => c.requestId === "req_empty_vis_check"),

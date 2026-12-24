@@ -92,7 +92,21 @@ describe("domain registries and seed syllabus", () => {
 
 		const settings = defaultSettings();
 		assert.equal(settings.defaultTrack, "IMO");
+		assert.equal(settings.localVerifier?.enabled, false);
+		assert.equal(settings.localVerifier?.approvalMode, "confirm");
+		assert.equal(settings.localVerifier?.pythonExecutable, "python");
+		assert.equal(settings.localVerifier?.gppExecutable, "g++");
+		assert.equal(settings.localVerifier?.timeoutMs, 30_000);
+		assert.equal(settings.localVerifier?.stdoutCapBytes, 65_536);
+		assert.equal(settings.localVerifier?.stderrCapBytes, 65_536);
 		assert.equal(isValidSettings(settings), true);
+		assert.equal(
+			isValidSettings({
+				defaultTrack: "IMO",
+				tierSoloMinutes: settings.tierSoloMinutes,
+			}),
+			true,
+		);
 		for (const tier of TIER_IDS) {
 			assert.equal(settings.tierSoloMinutes[tier], TIER_DEFINITIONS[tier].defaultSoloMinutes);
 		}

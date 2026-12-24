@@ -25,6 +25,14 @@ import {
 	type TierId,
 	type TrackId,
 } from "./domain.ts";
+import {
+	LOCAL_VERIFIER_NON_SANDBOX_NOTICE,
+	MAX_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+	MAX_LOCAL_VERIFIER_TIMEOUT_MS,
+	MIN_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+	MIN_LOCAL_VERIFIER_TIMEOUT_MS,
+	defaultLocalVerifierSettings,
+} from "./local-verifier.ts";
 import { OLYMPIAD_ROLE_DEFAULT_SLOTS } from "./model-routing.ts";
 import type {
 	ModelRoutingStateOutput,
@@ -111,6 +119,10 @@ export function mountSettingsView(
 	body.hidden = true;
 
 	const generalSection = el("section", "os-settings-section");
+	const verifierNotice = el("p", "os-local-verifier-notice", LOCAL_VERIFIER_NON_SANDBOX_NOTICE);
+	verifierNotice.setAttribute("role", "note");
+	const settingsRowsHost = el("div", "os-settings-rows");
+	generalSection.append(verifierNotice, settingsRowsHost);
 	const modelSection = el("section", "os-settings-section os-model-settings");
 	modelSection.append(
 		el("h3", "os-settings-heading", "Model Role Overrides"),
@@ -205,6 +217,7 @@ export function mountSettingsView(
 		defaultTrack?: TrackId;
 		tierSoloMinutes?: Partial<Record<TierId, number>>;
 		modelOverrides?: Partial<OlympiadModelOverrides>;
+		localVerifier?: Partial<OlympiadSettings["localVerifier"]>;
 	}): Promise<void> => {
 		const latest = getSnapshot();
 		if (!latest) {
@@ -267,6 +280,98 @@ export function mountSettingsView(
 				},
 			});
 		}
+
+		const verifier = settings.localVerifier ?? defaultLocalVerifierSettings();
+		const verifierDisabled = !verifier.enabled;
+		rows.push(
+			{
+				key: "localVerifier.enabled",
+				label: "AI Local Verifier",
+				description: LOCAL_VERIFIER_NON_SANDBOX_NOTICE,
+				type: "toggle",
+				value: verifier.enabled,
+				onChange: async (enabled) => {
+					await save({ localVerifier: { enabled } });
+				},
+			},
+			{
+				key: "localVerifier.approvalMode",
+				label: "Local verifier approval mode",
+				description: "Confirm pauses before every run. Auto runs approved scripts immediately.",
+				type: "dropdown",
+				value: verifier.approvalMode,
+				disabled: verifierDisabled,
+				options: [
+					{ value: "confirm", label: "Confirm" },
+					{ value: "auto", label: "Auto" },
+				],
+				onChange: async (value) => {
+					if (value !== "confirm" && value !== "auto") {
+						throw new Error('Approval mode must be "confirm" or "auto".');
+					}
+					await save({ localVerifier: { approvalMode: value } });
+				},
+			},
+			{
+				key: "localVerifier.pythonExecutable",
+				label: "Python executable",
+				type: "text",
+				value: verifier.pythonExecutable,
+				disabled: verifierDisabled,
+				onChange: async (value) => {
+					await save({ localVerifier: { pythonExecutable: value } });
+				},
+			},
+			{
+				key: "localVerifier.gppExecutable",
+				label: "g++ executable",
+				type: "text",
+				value: verifier.gppExecutable,
+				disabled: verifierDisabled,
+				onChange: async (value) => {
+					await save({ localVerifier: { gppExecutable: value } });
+				},
+			},
+			{
+				key: "localVerifier.timeoutMs",
+				label: "Local verifier timeout (ms)",
+				type: "number",
+				value: verifier.timeoutMs,
+				min: MIN_LOCAL_VERIFIER_TIMEOUT_MS,
+				max: MAX_LOCAL_VERIFIER_TIMEOUT_MS,
+				step: 1000,
+				disabled: verifierDisabled,
+				onChange: async (value) => {
+					await save({ localVerifier: { timeoutMs: Number(value) } });
+				},
+			},
+			{
+				key: "localVerifier.stdoutCapBytes",
+				label: "Stdout cap (bytes)",
+				type: "number",
+				value: verifier.stdoutCapBytes,
+				min: MIN_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+				max: MAX_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+				step: 1024,
+				disabled: verifierDisabled,
+				onChange: async (value) => {
+					await save({ localVerifier: { stdoutCapBytes: Number(value) } });
+				},
+			},
+			{
+				key: "localVerifier.stderrCapBytes",
+				label: "Stderr cap (bytes)",
+				type: "number",
+				value: verifier.stderrCapBytes,
+				min: MIN_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+				max: MAX_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
+				step: 1024,
+				disabled: verifierDisabled,
+				onChange: async (value) => {
+					await save({ localVerifier: { stderrCapBytes: Number(value) } });
+				},
+			},
+		);
 
 		return rows;
 	}
@@ -604,7 +709,7 @@ export function mountSettingsView(
 
 		const rows = buildSettingsRows(state.settings);
 		if (!rowsHandle) {
-			rowsHandle = widget(ctx.ui.mountSettingsRows(generalSection, { rows }, { signal }), signal);
+			rowsHandle = widget(ctx.ui.mountSettingsRows(settingsRowsHost, { rows }, { signal }), signal);
 		} else {
 			rowsHandle.update({ rows });
 		}

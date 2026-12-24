@@ -19,6 +19,7 @@ import {
 	recordAttemptCritique,
 	recordAttemptHint,
 	recordAttemptPostmortem,
+	recordAttemptVerificationObservation,
 	removeAttemptAttachment,
 	removeAttemptObservation,
 	resumeAttemptRecord,
@@ -57,6 +58,7 @@ import {
 	isValidSettings,
 	isValidSoloMinutesForTier,
 	normalizeModelOverrides,
+	normalizeStoredSettings,
 	renameSyllabusNode,
 	reorderSyllabusNode,
 	type OlympiadModelOverrides,
@@ -120,7 +122,23 @@ import type {
 	SubmitPlacementAnswerOutput,
 	CancelPlacementOutput,
 	UpdateTaskOutput,
+	GenerateWarmupTaskOutput,
+	CancelWarmupGenerationOutput,
+	LocalVerificationDecisionOutput,
 } from "./protocol.ts";
+import { defaultLocalVerifierSettings, mergeLocalVerifierSettings } from "./local-verifier.ts";
+import {
+	createVerificationGate,
+	tempRootForDataDirectory,
+	type PendingLocalVerification,
+	type VerificationOwner,
+} from "./verification-gate.ts";
+import type { VerificationObservation } from "./verification-records.ts";
+import {
+	assertWarmupGenerationAllowed,
+	buildWarmupGeneratorPrompt,
+	parseGeneratedWarmupDraft,
+} from "./warmup-generator.ts";
 import {
 	ERROR_TAXONOMY_BY_TAG,
 	dismissScheduledReattemptById,
@@ -549,11 +567,30 @@ export function activate(
 		}
 	}
 
+	let pendingLocalVerification: PendingLocalVerification | null = null;
+	const warmupObservations = new Map<string, VerificationObservation[]>();
+	let activeWarmupGenerationId: string | null = null;
+	let activeWarmupController: AbortController | null = null;
+
+	const verificationGate = createVerificationGate({
+		readSettings: () => normalizeStoredSettings(stores.loadAll().settings.value),
+		tempRoot: tempRootForDataDirectory(ctx.dataDirectory),
+		nowIso,
+		publishPending: (pending) => {
+			pendingLocalVerification = pending;
+			emitChanged({ kind: "verification" });
+		},
+		persistObservation: (owner, observation) => {
+			persistVerificationObservation(owner, observation);
+		},
+	});
+
 	const searchCoach = createSearchCoachService({
 		ctx,
 		stores,
 		nowIso,
 		assertActive,
+		verificationGate,
 		...(options?.coachTimeoutMs !== undefined ? { timeoutMs: options.coachTimeoutMs } : {}),
 	});
 
@@ -589,6 +626,38 @@ export function activate(
 	function emitChanged(notification: StudioChangedNotification): void {
 		if (!disposed && !ctx.signal.aborted) {
 			ctx.events.emit("changed", notification);
+		}
+	}
+
+	function persistVerificationObservation(
+		owner: VerificationOwner,
+		observation: VerificationObservation,
+	): void {
+		if (owner.kind === "warmup") {
+			const existing = warmupObservations.get(owner.generationId) ?? [];
+			warmupObservations.set(owner.generationId, [...existing, observation]);
+			return;
+		}
+		for (let attempt = 0; attempt < 4; attempt++) {
+			assertActive();
+			const current = stores.loadAll();
+			const target = current.attempts.value.find((entry) => entry.id === owner.attemptId);
+			if (!target) return;
+			const updated = recordAttemptVerificationObservation(target, observation, nowIso());
+			const next = current.attempts.value.map((entry) => (entry.id === owner.attemptId ? updated : entry));
+			try {
+				stores.attempts.write(current.attempts.revision, next);
+				emitChanged({
+					kind: "attempts",
+					trackId: target.trackId,
+					taskId: target.taskId,
+					attemptId: target.id,
+				});
+				return;
+			} catch (error) {
+				if (error instanceof VersionConflictError && attempt < 3) continue;
+				throw error;
+			}
 		}
 	}
 
@@ -631,7 +700,7 @@ export function activate(
 		return {
 			tracks: TRACK_IDS.map((id) => TRACK_PROFILES[id]),
 			tiers: TIER_IDS.map((id) => TIER_DEFINITIONS[id]),
-			settings: settings.value,
+			settings: normalizeStoredSettings(settings.value),
 			syllabi: syllabus.value,
 			coverage,
 			readiness,
@@ -644,6 +713,8 @@ export function activate(
 			placements: reconciledPlacement.placements,
 			placementDisplay: computePlacementDisplayByTrack(syllabus.value, reconciledPlacement.placements),
 			activePlacementRuns,
+			pendingLocalVerification,
+			activeWarmupGenerationId,
 			ledgers: {
 				tasksCount: tasks.value.length,
 				attemptsCount: attempts.value.length,
@@ -1147,7 +1218,7 @@ export function activate(
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["defaultTrack", "tierSoloMinutes", "modelOverrides", "expectedRevision"],
+				["defaultTrack", "tierSoloMinutes", "modelOverrides", "localVerifier", "expectedRevision"],
 				"save-settings",
 			);
 			const expectedRevision = requireExpectedRevision(record, "save-settings");
@@ -1210,26 +1281,35 @@ export function activate(
 				}
 			}
 
-			if (defaultTrack === undefined && !hasBudgetUpdate && !hasModelOverrideUpdate) {
+			const hasLocalVerifierUpdate = record.localVerifier !== undefined;
+			if (defaultTrack === undefined && !hasBudgetUpdate && !hasModelOverrideUpdate && !hasLocalVerifierUpdate) {
 				throw new Error(
-					'Invalid input for "save-settings": provide defaultTrack, tierSoloMinutes, or modelOverrides.',
+					'Invalid input for "save-settings": provide defaultTrack, tierSoloMinutes, modelOverrides, or localVerifier.',
 				);
 			}
 
 			const buildCandidateSettings = (existing: OlympiadSettings): OlympiadSettings => {
+				const current = normalizeStoredSettings(existing);
 				const mergedOverrides: OlympiadModelOverrides = {
-					...normalizeModelOverrides(existing.modelOverrides),
+					...normalizeModelOverrides(current.modelOverrides),
 					...overridePatch,
 				};
 				const candidate: OlympiadSettings = {
-					defaultTrack: defaultTrack ?? existing.defaultTrack,
+					defaultTrack: defaultTrack ?? current.defaultTrack,
 					tierSoloMinutes: {
-						...existing.tierSoloMinutes,
+						...current.tierSoloMinutes,
 						...budgetPatch,
 					},
 					modelOverrides: mergedOverrides,
+					localVerifier:
+						record.localVerifier === undefined
+							? (current.localVerifier ?? defaultLocalVerifierSettings())
+							: mergeLocalVerifierSettings(
+									current.localVerifier ?? defaultLocalVerifierSettings(),
+									record.localVerifier,
+								),
 				};
-				if (!isValidSettings(candidate)) {
+				if (!isValidSettings(candidate) || candidate.localVerifier === undefined) {
 					throw new Error("Updated Olympiad Studio settings failed validation.");
 				}
 				return candidate;
@@ -2323,11 +2403,33 @@ export function activate(
 					task, attempt: submitted, settings: current.settings.value, requestId, submittedAt,
 				});
 				assertActive();
-				return mutateAttempt(attemptId, expectedRevision, ({ current: latest }) => {
-					if (latest.tasks.revision !== current.tasks.revision) {
-						throw new VersionConflictError("tasks.json", current.tasks.revision, latest.tasks.revision);
-					}
-					const updated = recordAttemptCritique(task, submitted, {
+				const latest = stores.loadAll();
+				if (latest.tasks.revision !== current.tasks.revision) {
+					throw new VersionConflictError("tasks.json", current.tasks.revision, latest.tasks.revision);
+				}
+				const latestAttempt = latest.attempts.value.find((entry) => entry.id === attemptId);
+				if (!latestAttempt) {
+					throw new Error(`Attempt "${attemptId}" no longer exists.`);
+				}
+				const learnerWorkChanged =
+					latestAttempt.scratchpad !== attempt.scratchpad ||
+					latestAttempt.notes !== attempt.notes ||
+					JSON.stringify(latestAttempt.subpartAnswers) !== JSON.stringify(attempt.subpartAnswers) ||
+					JSON.stringify(latestAttempt.observations) !== JSON.stringify(attempt.observations) ||
+					JSON.stringify(latestAttempt.attachments) !== JSON.stringify(attempt.attachments);
+				if (learnerWorkChanged) {
+					throw new VersionConflictError(
+						"attempts.json",
+						expectedRevision,
+						latest.attempts.revision,
+					);
+				}
+				return mutateAttempt(attemptId, latest.attempts.revision, ({ attempt: committedAttempt }) => {
+					const submittedWithVerification = {
+						...submitted,
+						verificationObservations: committedAttempt.verificationObservations ?? [],
+					};
+					const updated = recordAttemptCritique(task, submittedWithVerification, {
 						submittedAt, critique: result.critique, coachSessionId: result.coachSessionId,
 					});
 					return {
@@ -3449,10 +3551,194 @@ export function activate(
 		}),
 	);
 
+	unregisters.push(
+		ctx.handle("approve-local-verification", (input): LocalVerificationDecisionOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["approvalId"], "approve-local-verification");
+			const approvalId = requireNonEmptyId(record.approvalId, "approvalId", "approve-local-verification");
+			verificationGate.approve(approvalId);
+			return { pending: null };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("deny-local-verification", (input): LocalVerificationDecisionOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["approvalId"], "deny-local-verification");
+			const approvalId = requireNonEmptyId(record.approvalId, "approvalId", "deny-local-verification");
+			verificationGate.deny(approvalId);
+			return { pending: null };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("cancel-warmup-generation", (input): CancelWarmupGenerationOutput => {
+			assertActive();
+			const record = requireInputObject(input, ["generationId"], "cancel-warmup-generation");
+			const generationId = requireNonEmptyId(record.generationId, "generationId", "cancel-warmup-generation");
+			if (activeWarmupGenerationId !== generationId || !activeWarmupController) {
+				return { cancelled: false };
+			}
+			verificationGate.cancelOwner({ kind: "warmup", generationId });
+			activeWarmupController.abort();
+			return { cancelled: true };
+		}),
+	);
+
+	unregisters.push(
+		ctx.handle("generate-warmup-task", async (input): Promise<GenerateWarmupTaskOutput> => {
+			assertActive();
+			const operation = "generate-warmup-task";
+			const record = requireInputObject(
+				input,
+				["trackId", "tier", "syllabusNodeId", "focus", "expectedRevision"],
+				operation,
+			);
+			const allowed = assertWarmupGenerationAllowed({
+				trackId: record.trackId,
+				tier: record.tier,
+				syllabusNodeId: record.syllabusNodeId,
+			});
+			const expectedRevision = requireExpectedRevision(record, operation);
+			if (record.focus !== undefined && typeof record.focus !== "string") {
+				throw new Error('Invalid input for "generate-warmup-task": focus must be a string.');
+			}
+			if (activeWarmupGenerationId) {
+				throw new Error("A warm-up generation is already in progress.");
+			}
+			const current = stores.loadAll();
+			if (current.tasks.revision !== expectedRevision) {
+				throw new VersionConflictError("tasks.json", expectedRevision, current.tasks.revision);
+			}
+			const node = findSyllabusNode(current.syllabus.value[allowed.trackId], allowed.syllabusNodeId);
+			if (!node) {
+				throw new Error(
+					`Syllabus node "${allowed.syllabusNodeId}" was not found in Track ${allowed.trackId}.`,
+				);
+			}
+
+			const generationId = `warmup_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+			const controller = new AbortController();
+			activeWarmupGenerationId = generationId;
+			activeWarmupController = controller;
+			warmupObservations.set(generationId, []);
+			emitChanged({ kind: "verification" });
+			const runSignal = AbortSignal.any([ctx.signal, controller.signal]);
+
+			try {
+				const catalog = await ctx.inference.catalog();
+				assertActive();
+				const coachModel = requireResolvedModelForRole("coach", current.settings.value, catalog);
+				const completion = await ctx.inference.complete({
+					model: coachModel.spec,
+					purpose: "user",
+					signal: runSignal,
+					context: {
+						systemPrompt:
+							"You generate original olympiad warm-up tasks. Return only JSON. Never include the reference solution in the statement.",
+						messages: [
+							{
+							role: "user",
+							timestamp: Date.now(),
+							content: buildWarmupGeneratorPrompt({
+									trackId: allowed.trackId,
+									tier: allowed.tier,
+									syllabusNodeId: allowed.syllabusNodeId,
+									syllabusTitle: node.title,
+									...(typeof record.focus === "string" && record.focus.trim()
+										? { focus: record.focus.trim() }
+										: {}),
+								}),
+							},
+						],
+					},
+				});
+				if (runSignal.aborted) {
+					throw new DOMException("Warm-up generation was cancelled.", "AbortError");
+				}
+				const textBlock = completion.content.find((block) => block.type === "text");
+				const draft = parseGeneratedWarmupDraft(textBlock && "text" in textBlock ? textBlock.text : "");
+
+				const settings = normalizeStoredSettings(stores.loadAll().settings.value);
+				let generationVerification: {
+					status: "skipped_off" | "not_applicable" | "ran";
+					observations: VerificationObservation[];
+				};
+				if (!settings.localVerifier?.enabled) {
+					generationVerification = { status: "skipped_off", observations: [] };
+				} else if (!draft.checkScript) {
+					generationVerification = { status: "not_applicable", observations: [] };
+				} else {
+					const observation = await verificationGate.requestRun(
+						{
+							owner: { kind: "warmup", generationId },
+							runtime: draft.checkRuntime ?? "python",
+							script: draft.checkScript,
+							purpose: "Warm-up generation check",
+						},
+						runSignal,
+					);
+					const observations = warmupObservations.get(generationId) ?? [];
+					const verified =
+						observation.spawned &&
+						observation.process?.status === "exited" &&
+						observation.process.exitCode === 0;
+					if (!verified) {
+						throw new Error("Warm-up local verification did not succeed.");
+					}
+					generationVerification = {
+						status: "ran",
+						observations,
+					};
+				}
+
+				const latest = stores.loadAll();
+				if (latest.tasks.revision !== expectedRevision) {
+					throw new VersionConflictError("tasks.json", expectedRevision, latest.tasks.revision);
+				}
+				const createdAt = nowIso();
+				const taskRecord = createTaskRecord({
+					id: `task_${randomUUID()}`,
+					trackId: allowed.trackId,
+					tier: allowed.tier,
+					title: draft.title,
+					statement: draft.statement,
+					subparts: draft.subparts,
+					syllabusNodeIds: [allowed.syllabusNodeId],
+					sourceKind: "ai_generated",
+					originFormat: "ai_generated",
+					soloMinutes: latest.settings.value.tierSoloMinutes[allowed.tier],
+					spoilerVault: {
+						referenceSolution: draft.referenceSolution,
+						...(draft.markingScheme !== undefined ? { markingScheme: draft.markingScheme } : {}),
+					},
+					generationVerification,
+					createdAt,
+					syllabi: latest.syllabus.value,
+				});
+				stores.tasks.write(expectedRevision, [...latest.tasks.value, taskRecord]);
+				emitChanged({ kind: "tasks", trackId: taskRecord.trackId, taskId: taskRecord.id });
+				return {
+					state: buildState(),
+					task: toPublicTaskView(taskRecord, latest.attempts.value),
+				};
+			} finally {
+				warmupObservations.delete(generationId);
+				if (activeWarmupGenerationId === generationId) {
+					activeWarmupGenerationId = null;
+					activeWarmupController = null;
+				}
+				emitChanged({ kind: "verification" });
+			}
+		}),
+	);
+
 	const dispose = (): void => {
 		if (disposed) return;
 		disposed = true;
 		searchCoach.dispose();
+		verificationGate.dispose();
+		activeWarmupController?.abort();
 		inFlightHints.clear();
 		inFlightCritiques.clear();
 		unlockTokens.clear();

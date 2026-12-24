@@ -768,6 +768,7 @@ describe("disk boundary validation and legacy #55 hydration", () => {
 		assert.equal(active.timer.wallTimeMs, 12 * 60_000);
 		assert.equal(active.timer.pausedAt, plusMinutes(12));
 		assert.equal(active.scratchpad, "");
+		assert.deepEqual(active.verificationObservations, []);
 
 		const daysLaterSnap = computeTimerSnapshot(active.timer, T0_MS + 72 * 3_600_000);
 		assert.equal(daysLaterSnap.activeTimeMs, 0, "legacy active hydration must not invent phantom active time");

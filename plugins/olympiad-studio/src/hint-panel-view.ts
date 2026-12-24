@@ -27,6 +27,7 @@ import {
 	wrapField,
 	type ButtonController,
 } from "./ui-helpers.ts";
+import { startPendingVerificationWatch } from "./verification-approval-dialog.ts";
 
 export interface HintPanelDeps {
 	readonly ctx: PluginFrontendContext;
@@ -294,13 +295,28 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 						subpartSelect && subpartSelect.value ? subpartSelect.value : undefined;
 
 					backendRequestDispatched = true;
-					const result = await ctx.call<RequestStagedHintOutput>("request-staged-hint", {
-						attemptId: freshAttempt.id,
-						rung: freshGate.nextRung,
-						...(selectedSubpartId ? { subpartId: selectedSubpartId } : {}),
-						requestId,
-						expectedRevision: latest.revisions.attempts,
+					const stopWatch = startPendingVerificationWatch({
+						ctx,
+						signal,
+						getSnapshot,
+						publish,
+						onCancel: async () => {
+							cancelRequested = true;
+							await ctx.call("cancel-staged-hint", { attemptId: latestAttempt.id });
+						},
 					});
+					let result: RequestStagedHintOutput;
+					try {
+						result = await ctx.call<RequestStagedHintOutput>("request-staged-hint", {
+							attemptId: freshAttempt.id,
+							rung: freshGate.nextRung,
+							...(selectedSubpartId ? { subpartId: selectedSubpartId } : {}),
+							requestId,
+							expectedRevision: latest.revisions.attempts,
+						});
+					} finally {
+						stopWatch();
+					}
 					if (signal.aborted) return;
 					syncClockOffset(result.serverNow);
 					publish(result.state);
@@ -420,8 +436,14 @@ export function mountHintPanel(deps: HintPanelDeps): HintPanelController {
 					"span",
 					hint.groundingSource === "ai_presolve"
 						? "os-pill os-pill-ungrounded"
-						: "os-pill os-pill-official",
-					hint.groundingSource === "ai_presolve" ? "AI-derived" : "Official reference",
+						: hint.groundingSource === "generated_reference"
+							? "os-pill os-pill-ai"
+							: "os-pill os-pill-official",
+					hint.groundingSource === "ai_presolve"
+						? "AI-derived"
+						: hint.groundingSource === "generated_reference"
+							? "AI-generated reference"
+							: "Official reference",
 				),
 			);
 

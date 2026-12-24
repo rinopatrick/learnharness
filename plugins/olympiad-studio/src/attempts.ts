@@ -58,6 +58,12 @@ import {
 	type ErrorTaxonomyTag,
 } from "./postmortem.ts";
 import type { StoredTaskRecord } from "./tasks.ts";
+import {
+	appendVerificationObservation,
+	cloneVerificationObservation,
+	isValidVerificationObservationList,
+	type VerificationObservation,
+} from "./verification-records.ts";
 
 export const ATTEMPT_PROVENANCES = ["blind_solo", "re_attempt_after_solution"] as const;
 export type AttemptProvenance = (typeof ATTEMPT_PROVENANCES)[number];
@@ -217,6 +223,7 @@ export interface AttemptRecordBase {
 	scratchpad: string;
 	notes: string;
 	observations: AttemptObservation[];
+	verificationObservations: VerificationObservation[];
 	attachments: AttemptAttachment[];
 	subpartAnswers: SubpartAnswerEntry[];
 	createdAt: string;
@@ -453,6 +460,7 @@ const ATTEMPT_CURRENT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	"coachSessionId",
 	"critique",
 	"postmortem",
+	"verificationObservations",
 ]);
 
 const LEGACY_ATTEMPT_V55_KEYS = [
@@ -610,6 +618,7 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 		scratchpad: attempt.scratchpad,
 		notes: attempt.notes,
 		observations: attempt.observations.map(cloneObservation),
+		verificationObservations: (attempt.verificationObservations ?? []).map(cloneVerificationObservation),
 		attachments: attempt.attachments.map(cloneAttachment),
 		subpartAnswers: attempt.subpartAnswers.map(cloneSubpartAnswer),
 		createdAt: attempt.createdAt,
@@ -879,6 +888,7 @@ export function createAttemptRecord(
 		scratchpad: "",
 		notes,
 		observations: [],
+		verificationObservations: [],
 		attachments: [],
 		subpartAnswers: [],
 		timer,
@@ -1337,7 +1347,9 @@ export function recordAttemptHint(
 		}
 		presolveId = input.presolveId;
 	} else if (input.presolveId !== undefined) {
-		throw new Error('Hints grounded in "official_reference" must not include a presolveId.');
+		throw new Error(
+			`Hints grounded in "${input.groundingSource}" must not include a presolveId.`,
+		);
 	}
 
 	const subpartId =
@@ -2057,6 +2069,12 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 	if (value.postmortem !== undefined && !isValidAttemptPostmortemRecord(value.postmortem)) {
 		return false;
 	}
+	if (
+		value.verificationObservations !== undefined &&
+		!isValidVerificationObservationList(value.verificationObservations)
+	) {
+		return false;
+	}
 	return true;
 }
 
@@ -2134,7 +2152,11 @@ export function normalizeStoredAttemptRecord(
 	task?: Pick<StoredTaskRecord, "soloMinutes">,
 ): AttemptRecord {
 	if (isValidAttemptRecord(record)) {
-		return cloneAttemptRecord(record);
+		const cloned = cloneAttemptRecord(record);
+		if (cloned.verificationObservations === undefined) {
+			return { ...cloned, verificationObservations: [] };
+		}
+		return cloned;
 	}
 	if (isValidLegacyAttemptRecordV56(record)) {
 		const base: AttemptRecordBase = {
@@ -2147,6 +2169,7 @@ export function normalizeStoredAttemptRecord(
 			scratchpad: record.scratchpad,
 			notes: record.notes,
 			observations: record.observations.map(cloneObservation),
+			verificationObservations: [],
 			attachments: record.attachments.map(cloneAttachment),
 			subpartAnswers: record.subpartAnswers.map(cloneSubpartAnswer),
 			createdAt: record.createdAt,
@@ -2200,6 +2223,7 @@ export function normalizeStoredAttemptRecord(
 		scratchpad: "",
 		notes: record.notes,
 		observations: [],
+		verificationObservations: [],
 		attachments: [],
 		subpartAnswers: [],
 		createdAt: record.createdAt,
@@ -2262,6 +2286,23 @@ export function normalizeStoredAttemptRecord(
 		timer: stoppedTimer,
 		completedAt,
 	};
+}
+
+export function recordAttemptVerificationObservation(
+	attempt: AttemptRecord,
+	observation: VerificationObservation,
+	updatedAt: string,
+): AttemptRecord {
+	const base = cloneAttemptBase(attempt);
+	base.verificationObservations = appendVerificationObservation(
+		base.verificationObservations,
+		observation,
+	);
+	return {
+		...cloneAttemptRecord(attempt),
+		...base,
+		updatedAt,
+	} as AttemptRecord;
 }
 
 export function normalizeStoredAttemptList(
