@@ -113,6 +113,12 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
 		return () => { for (const off of offs) off(); };
 	}, [hub, manager]);
 	const snapshot = useSyncExternalStore(manager?.subscribe ?? emptySubscribe, manager?.getSnapshot ?? emptySnapshot, emptySnapshot);
+	useEffect(() => {
+		if (!manager || snapshot.loading) return;
+		return window.lh?.onModuleLink?.(id => {
+			routerRef.current.push("/plugins/interactive-learning/explore?" + new URLSearchParams({ moduleId: id }));
+		});
+	}, [manager, snapshot.loading]);
 	return <PluginsContext.Provider value={{ manager, snapshot, uiStore }}>{children}</PluginsContext.Provider>;
 }
 

@@ -39,7 +39,8 @@ test("opens without a file, replaces UTF-8 atomically, and never mixes saved tea
   assert.equal((await store.save("teach", "", prior.revision)).status, "saved");
   assert.equal((await store.read("teach")).text, "");
   assert.equal((await store.read("practice")).text, "# Separate");
-  assert.deepEqual((await readdir(store.dataDirectory)).sort(), ["practice.md", "teach.md"]);
+  assert.deepEqual((await readdir(store.dataDirectory)).sort(), ["practice.md", "teach.md", "teach.md.bak"]);
+  assert.equal(await readFile(path.join(store.dataDirectory, "teach.md.bak"), "utf8"), first);
 });
 
 test("racing writers cannot silently overwrite a different note; queued reads see the outcome", async t => {

@@ -18,6 +18,7 @@ import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { ComposerActions, NodePickerControl } from "@/components/composer-actions";
 import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { SessionStarter } from "@/components/start-session";
+import { takePluginDraft } from "./plugin-draft";
 import type { ChatSettings, GraphSnapshot } from "@/src/core";
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
@@ -245,7 +246,7 @@ export function DraftShell({
 	);
 }
 
-export function NewSession({ initialConfigured, mode = "teach" }: { initialConfigured: boolean; mode?: "teach" | "practice" }) {
+export function NewSession({ initialConfigured, mode = "teach", draftId }: { initialConfigured: boolean; mode?: "teach" | "practice"; draftId?: string }) {
 	const router = useRouter();
 	const [text, setText] = useState("");
 	/* The draft MIRROR ("nothing gets lost" round, 2026-10-01): the shell's
@@ -266,6 +267,14 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	// is fetched on FIRST open only, then reused.
 	const [picks, setPicks] = useState<DraftPick[]>([]);
 	const picksRef = useRef<DraftPick[]>([]);
+	const [incoming, setIncoming] = useState<string>();
+	useEffect(() => {
+		if (!draftId) return;
+		const value = takePluginDraft(draftId, mode);
+		if (!value) return;
+		if (textRef.current || picksRef.current.length) setIncoming(value);
+		else applyText(value);
+	}, [draftId, mode]);
 	const applyPicks = (next: DraftPick[]) => {
 		picksRef.current = next;
 		setPicks(next);
@@ -372,7 +381,15 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 					/>
 				}
 				setupCta={
-					zeroKeys ? (
+					incoming ? (
+						<div className="flex items-center gap-3 text-xs">
+							<button type="button" onClick={() => {
+								applyText([textRef.current, incoming].filter(Boolean).join("\n\n"));
+								setIncoming(undefined);
+							}}>Insert plugin draft</button>
+							<button type="button" onClick={() => setIncoming(undefined)}>Dismiss</button>
+						</div>
+					) : zeroKeys ? (
 						<ZeroKeysPill inline onOpen={() => setSetupOpen(true)} />
 					) : (
 						!configured && (

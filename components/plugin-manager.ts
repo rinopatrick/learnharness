@@ -9,6 +9,7 @@ import type {
 import { preparePluginShortcut, copyPluginSubmissionTarget, preparePluginSubmissionInterceptor, type PluginSubmissionInterceptor, type PluginSubmissionTarget } from "../src/core/index.ts";
 import { orderSubmissionInterceptors, type SubmissionInterceptorRegistration } from "./plugin-submission-runner.ts";
 import { bindPluginContentScope } from "./plugin-content-scope";
+import { preparePluginDraft } from "./plugin-draft";
 
 export type PluginMount = (container: HTMLElement, signal: AbortSignal) => ReturnType<PluginView["mount"]>;
 export interface PluginRendererRegistration<T> {
@@ -661,7 +662,12 @@ export class PluginFrontendManager {
 				pathname: () => this.host.pathname(),
 				openHome: () => { if (this.current(life)) this.host.navigate("/"); },
 				openSession: id => { if (this.current(life)) this.host.navigate(`/chat/${encodeURIComponent(id)}`); },
-				openView: id => { if (this.current(life)) this.host.navigate(pluginViewPath(info.id, id)); },
+				openView: (id, query) => {
+					if (!this.current(life)) return;
+					const params = new URLSearchParams(query).toString();
+					this.host.navigate(pluginViewPath(info.id, id) + (params ? "?" + params : ""));
+				},
+				openDraft: draft => { if (this.current(life)) this.host.navigate(preparePluginDraft(draft)); },
 				openSettings: () => { if (this.current(life)) this.host.openSettings?.(info.id); },
 			},
 		};

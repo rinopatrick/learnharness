@@ -164,7 +164,7 @@ Always use `ctx.directory` for code and `ctx.dataDirectory` for writable records
 infer one from the other. Core plugins update with the app and are managed in
 **Settings → Core plugins**; they start disabled, existing explicit choices survive
 updates, and disabling never deletes data. Their IDs (`flashcards`, `coding-questions`,
-`drawing-pad`, `rich-code-blocks`, `session-notes`) are reserved even if a core package is broken/missing.
+`drawing-pad`, `rich-code-blocks`, `session-notes`, `interactive-learning`, `olympiad-studio`) are reserved even if a core package is broken/missing.
 Conflicting community folders are skipped with a diagnostic and are not modified.
 
 Repository source stays in `plugins/`. `npm run plugins:build-core` builds the selected
@@ -278,9 +278,14 @@ the document, top bar or sidebar. Plugins may still provide their own bounded
 scrollers; content that fits does not create a second host scrollbar. Page-body
 surfaces are separate overlay siblings, not children of the background scroll viewport.
 
-`ctx.app` exposes `pathname()`, `openSession(id)`, `openHome()`, `openView(id)` and
-`openSettings()`; the latter two target this plugin. It exposes no private React context
-or graph-selection internals.
+`ctx.app` exposes `pathname()`, `openSession(id)`, `openHome()`, `openView(id, query?)` and
+`openSettings()`. The latter two target this plugin. Pass query keys and values as
+strings, separately from the view ID. They are visible in the URL.
+
+`ctx.app.openDraft({ mode, text })` opens an editable Teach or Practice composer
+in this window with nonempty text. Use `"teach"` or `"practice"` for the mode.
+The host transfers the text once in memory. Reloading cannot recover an unsent
+transfer. Only the learner's explicit submission creates a Session.
 
 ### Actions
 

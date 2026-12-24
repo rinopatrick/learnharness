@@ -44,6 +44,12 @@ ipcRenderer.on("lh:open-settings", (_event, section) => {
 
 contextBridge.exposeInMainWorld("lh", {
 	platform: process.platform,
+	onModuleLink: cb => {
+		const receive = (_event, id) => cb(id);
+		ipcRenderer.on("lh:module-link", receive);
+		ipcRenderer.send("lh:module-links-ready");
+		return () => ipcRenderer.removeListener("lh:module-link", receive);
+	},
 	takeStartupMessage: () => ipcRenderer.invoke("lh:startup-message:take"),
 	dismissStartupMessage: (id) => ipcRenderer.invoke("lh:startup-message:dismiss", id),
 	// Resolve only a renderer-supplied, OS-backed File. No filesystem API,

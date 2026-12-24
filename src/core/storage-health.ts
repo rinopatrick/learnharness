@@ -5,7 +5,10 @@ export type StorageStoreName =
 	| "auth"
 	| "study-schedule"
 	| "source-organization"
-	| "graph-ledger";
+	| "graph-ledger"
+	| "plugins-state"
+	| "plugin-agents"
+	| "plugin-tasks";
 
 export type StorageIncidentKind =
 	| "restored_from_backup"
@@ -28,4 +31,23 @@ export interface StorageHealthIncident {
 export interface StorageHealthSnapshot {
 	incidents: StorageHealthIncident[];
 	lockHeld: boolean;
+}
+
+export type ProfileBackupTrigger = "auto" | "manual";
+
+export interface ProfileBackupSummary {
+	id: string;
+	createdAt: string;
+	trigger: ProfileBackupTrigger;
+	appVersion: string;
+	fileCount: number;
+	totalBytes: number;
+	includesPluginData: boolean;
+	verified: boolean;
+}
+
+export interface ProfileBackupsSnapshot {
+	backups: ProfileBackupSummary[];
+	retentionLimit: number;
+	backupSubdirectory: string;
 }

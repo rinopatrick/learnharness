@@ -9,6 +9,42 @@ import { mountPluginChrome, pluginInfo } from "./helpers/plugin-chrome.tsx";
 import { parseHTML } from "linkedom";
 
 describe("plugin view host shell", () => {
+	it("limits the launcher and experiments to Electron and remounts on module changes", async () => {
+		const pluginId = "interactive-learning";
+		const page = (moduleId?: string, launcher = false) =>
+			<PluginViewScreen pluginId={pluginId} viewId="explore" moduleId={moduleId} launcher={launcher} />;
+		for (const desktop of [false, true]) {
+			let mounted = 0, ended = 0;
+			const f = await mountPluginChrome({ activate(ctx) {
+				ctx.registerView({ id: "explore", name: "Interactive Learning", mount(_element, signal) {
+					mounted++;
+					signal.addEventListener("abort", () => { ended++; });
+				} });
+			} }, page(undefined, true), {
+				pathname: "/modules",
+				prepareDom({ window }) {
+					if (desktop) window.lh = { platform: "win32", expandWindow() {} };
+					return () => { delete window.lh; };
+				},
+				catalogFetch: async () => Response.json({ plugins: [{ ...pluginInfo(pluginId), origin: "core" }] }),
+			});
+			try {
+				assert.equal(mounted, desktop ? 1 : 0);
+				await f.render(page("double-slit"));
+				await f.render(page("another"));
+				assert.equal(mounted, desktop ? 3 : 0);
+				await f.render(page());
+				assert.equal(ended, mounted);
+				assert.match(f.document.body.textContent!, desktop ? /Invalid module link/ : /desktop app/);
+				await React.act(async () => {
+					f.owner.manager.reconcile([{ ...pluginInfo(pluginId), origin: "core", enabled: false, status: "disabled" }]);
+				});
+				await f.render(page(undefined, true));
+				assert.equal(f.document.body.textContent!.includes("Open Core plugins"), desktop);
+			} finally { await f.close(); }
+		}
+	});
+
 	it("uses the shared session-sized title, drag/WCO header and sidebar reopen even while loading", () => {
 		const html = renderToStaticMarkup(<PluginViewScreen pluginId="fixture" viewId="overview" />);
 		assert.ok(html.includes("lh-wco-gutter"));

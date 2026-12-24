@@ -20,12 +20,20 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 // Only the picker’s builtin API-key chat providers. Existing dynamic/connected
 // routes (e.g. Radius, OAuth, Claude Code and user endpoints) are not pi.dev shards.
+// Computed lazily so importing this module does not evaluate every provider catalog
+// when no cached overlay file exists yet.
 const keyProviders = new Set(AUTH_PROVIDER_KEYS.map(({ id }) => id));
-const builtins = new Map(builtinProviders().flatMap((provider) => {
-	const models = provider.getModels();
-	return keyProviders.has(provider.id) && !provider.refreshModels && models.length > 0
-		? [[provider.id, models] as const] : [];
-}));
+let builtinsCache: Map<string, readonly Model<Api>[]> | undefined;
+function getBuiltins(): Map<string, readonly Model<Api>[]> {
+	if (!builtinsCache) {
+		builtinsCache = new Map(builtinProviders().flatMap((provider) => {
+			const models = provider.getModels();
+			return keyProviders.has(provider.id) && !provider.refreshModels && models.length > 0
+				? [[provider.id, models] as const] : [];
+		}));
+	}
+	return builtinsCache;
+}
 
 const id = z.string().min(1).max(256).regex(/^[\w.~:@-]+(?:\/[\w.~:@-]+)*$/)
 	.refine((value) => !value.split("/").some((part) => part === "." || part === ".."));
@@ -143,7 +151,7 @@ function checkedCompat(api: Api, baselines: readonly Model<Api>[], raw: unknown)
 }
 
 function checkedModels(provider: string, rows: readonly unknown[]): Model<Api>[] {
-	const baseline = builtins.get(provider);
+	const baseline = getBuiltins().get(provider);
 	if (!baseline) return [];
 	const known = new Set(baseline.map((model) => model.id));
 	const models = new Map<string, Model<Api>>();
@@ -185,7 +193,8 @@ function restoreSnapshot(): Catalog {
 		if (fs.statSync(FILE).size > MAX_SNAPSHOT_BYTES) return new Map();
 		const saved: unknown = JSON.parse(fs.readFileSync(FILE, "utf-8"));
 		if (record(saved) && saved.version === 1 && record(saved.providers)) {
-			return new Map([...builtins.keys()].flatMap((provider) => {
+			const builtinMap = getBuiltins();
+			return new Map([...builtinMap.keys()].flatMap((provider) => {
 				const rows = saved.providers as Record<string, unknown>;
 				const models = Array.isArray(rows[provider]) ? checkedModels(provider, catalogRows(rows[provider])) : [];
 				return models.length ? [[provider, models] as const] : [];
@@ -219,7 +228,8 @@ async function fetchShard(provider: string, signal: AbortSignal): Promise<Model<
 }
 
 async function refresh(state: State): Promise<ModelCatalogRefreshOutcome> {
-	const configured = AUTH_PROVIDER_KEYS.filter(({ id }) => builtins.has(id) && providerKeyPresent(id));
+	const builtinMap = getBuiltins();
+	const configured = AUTH_PROVIDER_KEYS.filter(({ id }) => builtinMap.has(id) && providerKeyPresent(id));
 	if (!configured.length) return "no-providers";
 	const controller = new AbortController();
 	const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);

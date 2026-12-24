@@ -1,0 +1,29 @@
+{
+	"name": "learnharness-olympiad-studio",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"license": "AGPL-3.0-only",
+	"scripts": {
+		"sdk": "node ../../scripts/build-plugin-types.mjs .sdk",
+		"build": "node scripts/build.mjs",
+		"typecheck": "tsc --noEmit",
+		"test": "tsx --test tests/*.test.ts"
+	},
+	"devDependencies": {
+		"@types/node": "24.13.3",
+		"esbuild": "0.28.2",
+		"learnharness-plugin-api": "file:.sdk",
+		"linkedom": "0.18.13",
+		"tsx": "4.23.12",
+		"typescript": "5.9.3"
+	},
+	"dependencies": {
+		"@codemirror/commands": "6.11.1",
+		"@codemirror/lang-cpp": "6.0.3",
+		"@codemirror/lang-python": "6.2.1",
+		"@codemirror/language": "6.13.1",
+		"@codemirror/state": "6.7.6",
+		"@codemirror/view": "6.43.15"
+	}
+}

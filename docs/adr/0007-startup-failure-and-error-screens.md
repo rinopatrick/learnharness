@@ -23,7 +23,7 @@ Two user-facing resilience gaps existed across the LearnHarness desktop shell an
 Implement an editorial-minimalist resilience surface matching LearnHarness's tokens (`#141414`, `#1c1c1c`, `#434343`, `#e6e6e6`, `#8d8d8d`, `--lh-error`), Next.js 16 conventions, and single-instance desktop recovery semantics:
 
 1. **Packaged Electron startup recovery (`electron/startup-recovery.cjs`, `electron/main.cjs`):**
-   - Extract `waitForPackagedServer(url, child, { signal, timeoutMs = 30000, retryMs = 200, httpModule })` so polling aborts immediately if `child` emits `"exit"`, emits `"error"`, or has already exited, or if `AbortSignal` fires (e.g. on `before-quit`) or the `30s` deadline elapses.
+   - `waitForPackagedServer` stops immediately on child exit, spawn failure, or cancellation. As of 2026-12-16, allow 30 seconds for the first TCP connection and 120 seconds total for Home to respond with HTTP 200. Next.js can listen while its handlers are still initializing. A connected request stays in flight across the 30-second mark. Reconnecting does not reset the total deadline. Record connection and response times without page content. A non-200 response enters the existing recovery flow.
    - Format promise rejections cleanly without leaking secrets (`formatRejectionReason`) and attach `process.on("unhandledRejection", ...)` logging to `<userData>/logs/main.log`.
    - Wrap packaged startup inside `main()` with a `before-quit` `AbortController` and recovery loop using `promptStartupFailure(...)` (`Retry`, `Open log folder`, `Quit`):
      - **Retry:** cleanly stops any leftover child (`killServer()`), re-spawns, and re-waits.

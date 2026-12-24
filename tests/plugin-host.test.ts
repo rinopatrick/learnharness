@@ -465,3 +465,40 @@ test("document conversion preserves ordinary conversion errors and host disposal
 	await f.host.dispose(); assert.equal(captured.aborted, true);
 	pending.resolve(documentResult); await rejected;
 });
+
+test("snapshot hashes nested assets deterministically and rejects nested symlinks", async t => {
+	const f = fixture(t);
+	const dir = f.plugin("nested", { backend: undefined, main: "main.js" });
+	fs.writeFileSync(path.join(dir, "main.js"), "export function activate() {}");
+	fs.mkdirSync(path.join(dir, "assets", "deep", "sub"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "assets", "deep", "sub", "data.txt"), "hello nested");
+	await f.host.initialize();
+	await f.host.setEnabled("nested", true);
+	const revision = f.host.list().find(p => p.id === "nested")!.revision;
+	assert.equal(revision.length, 64);
+	assert.equal(Buffer.from(f.host.asset("nested", ["assets", "deep", "sub", "data.txt"]).bytes).toString(), "hello nested");
+
+	// Replacing a nested directory or file with a symlink must fail closed on discovery.
+	const outside = path.join(f.root, "outside.txt");
+	fs.writeFileSync(outside, "secret");
+	const f2 = fixture(t);
+	const dir2 = f2.plugin("bad-nested-file", { backend: undefined, main: "main.js" });
+	fs.writeFileSync(path.join(dir2, "main.js"), "export function activate() {}");
+	fs.mkdirSync(path.join(dir2, "assets", "deep"), { recursive: true });
+	fs.symlinkSync(outside, path.join(dir2, "assets", "deep", "leak.txt"));
+	await f2.host.initialize();
+	assert.equal(f2.host.list().find(p => p.id === "bad-nested-file")?.status, "error");
+	assert.match(f2.host.list().find(p => p.id === "bad-nested-file")!.error!, /Symlinks/);
+
+	const f3 = fixture(t);
+	const dir3 = f3.plugin("bad-nested-dir", { backend: undefined, main: "main.js" });
+	fs.writeFileSync(path.join(dir3, "main.js"), "export function activate() {}");
+	fs.mkdirSync(path.join(dir3, "assets"), { recursive: true });
+	const outsideDir = path.join(f3.root, "outside-dir");
+	fs.mkdirSync(outsideDir);
+	fs.writeFileSync(path.join(outsideDir, "a.txt"), "secret");
+	fs.symlinkSync(outsideDir, path.join(dir3, "assets", "escape"));
+	await f3.host.initialize();
+	assert.equal(f3.host.list().find(p => p.id === "bad-nested-dir")?.status, "error");
+	assert.match(f3.host.list().find(p => p.id === "bad-nested-dir")!.error!, /Symlinks/);
+});

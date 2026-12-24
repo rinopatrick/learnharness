@@ -27,7 +27,7 @@ test('failed mutation and atomic write leave memory and persisted store unchange
   } finally { rename.mock.restore(); }
   assert.deepEqual(store.get(), before);
   assert.equal(fs.readFileSync(file, 'utf8'), bytes);
-  assert.deepEqual(fs.readdirSync(dir), ['flashcards.json']);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['flashcards.json', 'flashcards.json.bak']);
   assert.deepEqual(openStore(dir).get(), before);
   store.change(s => { s.decks[0].name = 'Next successful write'; });
   assert.equal(openStore(dir).get().decks[0].name, 'Next successful write');
@@ -76,7 +76,7 @@ test('legacy cleanup is atomic, retains live manual cues and text-free receipts,
   const bytes = fs.readFileSync(file, 'utf8'), rename = t.mock.method(fs, 'renameSync', () => { throw new Error('Migration save unavailable'); });
   try { assert.throws(() => openStore(dir), /Migration save unavailable/); }
   finally { rename.mock.restore(); }
-  assert.equal(fs.readFileSync(file, 'utf8'), bytes); assert.deepEqual(fs.readdirSync(dir), ['flashcards.json']);
+  assert.equal(fs.readFileSync(file, 'utf8'), bytes); assert.deepEqual(fs.readdirSync(dir).sort(), ['flashcards.json', 'flashcards.json.bak']);
   const migrated = openStore(dir).get(); assert.equal(migrated.revision, original.get().revision + 1);
   assert.deepEqual(migrated.propositions.p.cues, [{ id: 'kept', question: 'Kept question', answer: 'Kept answer' }]);
   assert.equal(migrated.propositions.p.learningCueId, null); assert.equal(migrated.propositions.p.version, 2);

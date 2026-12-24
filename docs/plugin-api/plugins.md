@@ -716,7 +716,11 @@ export interface PluginFrontendContext {
         pathname(): string;
         openSession(id: string): void;
         openHome(): void;
-        openView(id: string): void;
+        openView(id: string, query?: Record<string, string>): void;
+        openDraft(draft: {
+            mode: "teach" | "practice";
+            text: string;
+        }): void;
         openSettings(): void;
     };
 }
@@ -755,6 +759,7 @@ export interface PluginFrontendContext {
 - [app.openSession](#pluginfrontendcontext-appopensession)
 - [app.openHome](#pluginfrontendcontext-appopenhome)
 - [app.openView](#pluginfrontendcontext-appopenview)
+- [app.openDraft](#pluginfrontendcontext-appopendraft)
 - [app.openSettings](#pluginfrontendcontext-appopensettings)
 
 ### PluginFrontendContext manifest
@@ -1145,7 +1150,11 @@ app: {
     pathname(): string;
     openSession(id: string): void;
     openHome(): void;
-    openView(id: string): void;
+    openView(id: string, query?: Record<string, string>): void;
+    openDraft(draft: {
+        mode: "teach" | "practice";
+        text: string;
+    }): void;
     openSettings(): void;
 };
 ```
@@ -1186,15 +1195,33 @@ openHome(): void;
 
 ### PluginFrontendContext app.openView
 
-Navigate to this plugin's registered view ID, not another plugin's view.
+Navigate within this plugin. Query values are encoded separately from the view ID.
 
 ```ts
-openView(id: string): void;
+openView(id: string, query?: Record<string, string>): void;
 ```
 
 | Parameter | Type |
 | --- | --- |
 | `id` | `string` |
+| `query?` | `Record<string, string>` |
+
+**Returns:** `void`.
+
+### PluginFrontendContext app.openDraft
+
+Prefill the editable composer in this window. Only manual submission creates a Session.
+
+```ts
+openDraft(draft: {
+    mode: "teach" | "practice";
+    text: string;
+}): void;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `draft` | `{             mode: "teach" \| "practice";             text: string;         }` |
 
 **Returns:** `void`.
 

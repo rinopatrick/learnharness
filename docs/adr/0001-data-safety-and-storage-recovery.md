@@ -21,8 +21,14 @@
    - Incidents are exposed via `GET/POST /api/storage/health` and SSE event `storage-health-changed`, surfaced in a dismissible `StorageHealthBanner` showing only store names, basenames, quarantine filenames, and counts—never file contents or secrets.
 
 4. **Store coverage & security invariants (`2.4`)**
-   - Covered JSON stores: `sources.json`, `chats/*.json` (with `listChats` separating directory read errors from empty folders), `settings.json`, `auth.json`, `study-schedule.json` (fork-only), and `source-organization.json`.
+   - Covered JSON stores: `sources.json`, `chats/*.json` (with `listChats` separating directory read errors from empty folders), `settings.json`, `auth.json`, `study-schedule.json` (fork-only), `source-organization.json`, host-managed plugin stores (`plugins-state.json`, `plugin-agent-records`, `plugin-task-records`), and Core plugin durable stores (`flashcards.json`, `session-notes/*.md`, `drawing-pad/settings.json`, `rich-code-blocks/settings.json`, `interactive-learning/*.json`, `olympiad-studio/*.json`).
    - **Security invariants preserved:**
      - `readFileAccessSettings()` continues failing closed directly against `settings.json` (never trusting `.bak` to relax restrictions), and `.bak` recovery of `settings.json` clamps missing/unrestricted `fileAccess` fail-closed.
+     - `plugins-state.json` keeps a validated rolling `.bak` and surfaces corruption in `StorageHealthBanner`, but fails closed without auto-restoring `.bak` so a corrupt file can never silently re-enable disabled plugins or Community plugin mode.
      - `auth.json`, `auth.json.bak`, and `auth.json.corrupt-*` use `0o600` permissions on POSIX and are denied by `isSensitivePath()` in `src/agent/tools/fs-shared.ts`.
    - **Upstream candidacy:** Core storage safety primitives, lockfile, health endpoint/banner, and upstream store hardening (excluding fork-only `study-schedule.json`) are structured cleanly to propose upstream via a GitHub Discussion first.
+
+5. **Host-managed profile snapshot backups (`2.5`, 2026-12-16)**
+   - `<DATA_ROOT>/backups/` stores atomic, SHA-256-verified snapshots covering durable core learning data (`chats/`, `graph/`, `settings.json`, `plugins-state.json`, `study-schedule.json`, `themes/`, `prompts/`, `jobs/`, `model-catalog.json`) and plugin data (`core-plugin-data/<id>/**`, `plugins/<id>/data/**`).
+   - Snapshots strictly exclude all host and plugin credentials (`auth.json*`, `*-credentials.json*`, `.env*`, plugin `credentials.json*`), symlinks, `.lock`, `*.tmp`, `backups/`, `debug/`, `core-plugin-data/coding-questions/runs/`, `plugins/<id>/dist/`, and `plugins/.catalog-stage*`.
+   - Automatic snapshots run at most once every 24 hours inside deferred background startup (`instrumentation.ts`, never blocking `GET /`), retaining the last 5 verified snapshots; manual creation and deletion are exposed through `GET/POST /api/storage/backups`, `DELETE /api/storage/backups/[id]`, and **Settings → General → Backups** (inspection/manual recovery only, no live in-app restore).
