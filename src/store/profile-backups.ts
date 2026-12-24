@@ -87,6 +87,13 @@ function isPluginDataPath(relPosix: string): boolean {
 	return relPosix.startsWith("core-plugin-data/") || /^plugins\/[^/]+\/data\//.test(relPosix);
 }
 
+function isRunnerWorkspace(parts: string[]): boolean {
+	return parts[0] === "core-plugin-data" && (
+		(parts[1] === "coding-questions" && parts[2] === "runs") ||
+		(parts[1] === "olympiad-studio" && parts[2] === "local-verifier-runs")
+	);
+}
+
 function isExcludedRelativeFile(relPosix: string): boolean {
 	const parts = relPosix.split("/");
 	const name = parts[parts.length - 1] ?? "";
@@ -104,7 +111,7 @@ function isExcludedRelativeFile(relPosix: string): boolean {
 	if (top === "core-plugin-data") {
 		// core-plugin-data/<pluginId>/...
 		if (parts.length < 3) return true;
-		if (parts[1] === "coding-questions" && parts[2] === "runs") return true;
+		if (isRunnerWorkspace(parts)) return true;
 		if (parts.length === 3 && PLUGIN_SECRET_RE.test(name)) return true;
 		return false;
 	}
@@ -124,9 +131,7 @@ function shouldEnterDirectory(relPosix: string): boolean {
 	const parts = relPosix.split("/");
 	const top = parts[0]!;
 	if (top === PROFILE_BACKUP_SUBDIR || top === "debug") return false;
-	if (top === "core-plugin-data" && parts.length === 3 && parts[1] === "coding-questions" && parts[2] === "runs") {
-		return false;
-	}
+	if (isRunnerWorkspace(parts)) return false;
 	if (top === "plugins") {
 		// Allow descending plugins/ -> plugins/<id>/ -> plugins/<id>/data/** only.
 		if (parts.length === 1) return true;

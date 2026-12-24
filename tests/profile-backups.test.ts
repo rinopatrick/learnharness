@@ -59,6 +59,7 @@ describe("host profile snapshot backups", () => {
 		// Included Core & Community plugin data
 		write(dir, "core-plugin-data/flashcards/flashcards.json", '{"version":1,"decks":[]}');
 		write(dir, "core-plugin-data/interactive-learning/double-slit.json", '{"version":1,"revision":1}');
+		write(dir, "core-plugin-data/olympiad-studio/attempts.json", '{"version":1,"revision":1}');
 		write(dir, "core-plugin-data/session-notes/chat_1.md", "# My notes");
 		write(dir, "plugins/community-x/data/state.json", '{"saved":true}');
 
@@ -76,6 +77,8 @@ describe("host profile snapshot backups", () => {
 		write(dir, "core-plugin-data/listening/credentials.json", '{"apiKey":"secret"}');
 		write(dir, "core-plugin-data/listening/.credentials.json-11111111-2222-4333-8444-555555555555.tmp", '{"apiKey":"secret"}');
 		write(dir, "core-plugin-data/coding-questions/runs/run_1/main.py", "print(1)");
+		write(dir, "core-plugin-data/olympiad-studio/local-verifier-runs/verify-x/solution.cpp", "int main() {}");
+		write(dir, "core-plugin-data/olympiad-studio/local-verifier-runs/verify-x/solution.exe", "temporary binary");
 		write(dir, "plugins/community-x/data/credentials.json", '{"token":"secret"}');
 		write(dir, "plugins/community-x/dist/backend.cjs", "exports.activate = () => {}");
 		write(dir, "plugins/.catalog-stage-abc/manifest.json", "{}");
@@ -94,7 +97,7 @@ describe("host profile snapshot backups", () => {
 		assert.equal(summary.appVersion, "0.9.0");
 		assert.equal(summary.includesPluginData, true);
 		assert.equal(summary.verified, true);
-		assert.equal(summary.fileCount, 8);
+		assert.equal(summary.fileCount, 9);
 
 		const snapDir = path.join(backupsDirectoryFor(dir), summary.id);
 		const manifest = JSON.parse(fs.readFileSync(path.join(snapDir, "manifest.json"), "utf8"));
@@ -103,6 +106,7 @@ describe("host profile snapshot backups", () => {
 			"chats/chat_1.json",
 			"core-plugin-data/flashcards/flashcards.json",
 			"core-plugin-data/interactive-learning/double-slit.json",
+			"core-plugin-data/olympiad-studio/attempts.json",
 			"core-plugin-data/session-notes/chat_1.md",
 			"graph/nodes.jsonl",
 			"plugins-state.json",
