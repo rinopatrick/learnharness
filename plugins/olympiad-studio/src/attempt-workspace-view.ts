@@ -17,12 +17,14 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import { isCritiqueTrackId } from "./critique.ts";
+import { contestAllocationMs, contestDeadlineMs, contestMembers } from "./contest.ts";
+import { mountContestReview } from "./contest-workspace-view.ts";
 import { mountCritiqueReview } from "./critique-postmortem-view.ts";
 import type { TrackId } from "./domain.ts";
 import { HINT_LADDER } from "./hints.ts";
 import { mountHintPanel } from "./hint-panel-view.ts";
 import { checkIcon, pauseIcon, penIcon, playIcon, uploadIcon } from "./icon.ts";
-import { mountIaioWorkspace } from "./iaio-workspace-view.ts";
+import { mountIaioWorkspace, type IaioFields } from "./iaio-workspace-view.ts";
 import type { IoiDraft } from "./ioi.ts";
 import { mountIoiWorkspace } from "./ioi-workspace-view.ts";
 import { ALLOWED_DIAGRAM_MIME_TYPES, isValidCspImageSrc } from "./media.ts";
@@ -31,12 +33,13 @@ import type {
 	AddAttemptObservationOutput,
 	AttemptMutationOutput,
 	CompleteAttemptOutput,
+	ContestOutput,
 	StudioState,
 	SubmitAttemptCritiqueOutput,
 } from "./protocol.ts";
 import { openSketchPadDialog } from "./sketch-pad.ts";
 import { startPendingVerificationWatch } from "./verification-approval-dialog.ts";
-import type { PublicTaskView, TaskSubpart } from "./tasks.ts";
+import { TASK_PROVENANCE_LABELS, type PublicTaskView, type TaskSubpart } from "./tasks.ts";
 import {
 	createClientRequestId,
 	el,
@@ -65,7 +68,7 @@ export interface AttemptWorkspaceController {
 	readonly element: HTMLElement;
 	update(state: StudioState): void;
 	openAttempt(attemptId: string): void;
-	flushDirtyDrafts(): Promise<void>;
+	flushDirtyDrafts(rethrow?: boolean): Promise<void>;
 	setVisible(visible: boolean): void;
 }
 
@@ -83,11 +86,20 @@ interface SubpartDraft {
 	localRev: number;
 }
 
+interface ContestWorkspaceDraft {
+	partId?: string;
+	scratchpadMode?: "split" | "write" | "preview";
+	observation?: { kind: string; text: string; subpartId?: string };
+	attachment?: { caption: string; subpartId?: string };
+	iaio?: IaioFields;
+}
+
 interface ActiveShellHandles {
 	readonly attemptId: string;
 	readonly taskId: string;
 	readonly readOnly: boolean;
 	readonly status: AttemptRecord["status"];
+	readonly hasCritique: boolean;
 	readonly subpartsKey: string;
 	readonly scope: AbortController;
 	readonly setDraftStatus: (text: string) => void;
@@ -111,6 +123,8 @@ function mediaHeadingForTrack(trackId: TrackId): string {
 }
 
 function formatAttemptStageBadge(attempt: AttemptRecord): string {
+	if (attempt.contest?.status === "active") return "Mock Contest";
+	if (attempt.contest?.status === "aborted") return "Contest aborted";
 	if (attempt.status === "in_progress") {
 		switch (attempt.stage) {
 			case "solo":
@@ -215,7 +229,8 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	const switcherBar = el("div", "os-attempt-switcher");
 	switcherBar.hidden = true;
 	const switcherLabel = el("label", "os-attempt-switcher-field");
-	switcherLabel.append(el("span", "os-label", "Attempt"));
+	const switcherTitle = el("span", "os-label", "Attempt");
+	switcherLabel.append(switcherTitle);
 	const switcherSelect = el("select", "os-input os-attempt-switcher-select");
 	switcherSelect.name = "attemptSwitcher";
 	switcherSelect.setAttribute("aria-label", "Switch attempt");
@@ -225,7 +240,8 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	const workspaceError = el("p", "os-error");
 	const contentHost = el("div", "os-attempt-content");
 
-	root.append(switcherBar, workspaceError, contentHost);
+	const contestReview = mountContestReview(deps, openAttempt);
+	root.append(switcherBar, workspaceError, contestReview.element, contentHost);
 
 	let currentState: StudioState | null = null;
 	let selectedAttemptId: string | null = null;
@@ -239,11 +255,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	let scratchpadDraft: ScratchpadDraft = { value: "", dirty: false, localRev: 0 };
 	let dirtyIoiDraft: IoiDraft | undefined;
 	const subpartDrafts = new Map<string, SubpartDraft>();
+	const contestDrafts = new Map<string, ContestWorkspaceDraft>();
+	const pendingPhotos = new Set<Promise<unknown>>();
 
 	let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
 	let tickInterval: ReturnType<typeof setInterval> | null = null;
 	let mutationTail: Promise<void> = Promise.resolve();
 	let lastSwitcherSignature = "";
+	let changingContest = false;
 
 	function setWorkspaceError(message: string): void {
 		if (signal.aborted) return;
@@ -255,10 +274,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		}
 	}
 
-	function publishAttemptResult(result: AttemptMutationOutput): void {
+	function publishAttemptResult(result: { state: StudioState }): void {
 		const current = getSnapshot();
 		if (current && result.state.revisions.attempts < current.revisions.attempts) return;
-		syncClockOffset(result.serverNow);
 		publish(result.state);
 	}
 
@@ -289,26 +307,30 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	}
 
 	function syncTimerInterval(): void {
-		if (signal.aborted || !isVisible || !currentState || !activeShell || activeShell.readOnly) {
+		if (signal.aborted || !currentState || !activeShell || activeShell.readOnly) {
 			stopTimerInterval();
 			return;
 		}
 		if (tickInterval !== null) return;
 		tickInterval = setInterval(() => {
-			if (signal.aborted || !isVisible || !currentState || !activeShell || activeShell.readOnly) {
+			if (signal.aborted || !currentState || !activeShell || activeShell.readOnly) {
 				stopTimerInterval();
 				return;
 			}
 			const liveAttempt = currentState.attempts.find((entry) => entry.id === activeShell?.attemptId);
-			if (!liveAttempt || liveAttempt.status !== "in_progress") {
+			if (!liveAttempt || liveAttempt.status !== "in_progress" || (!isVisible && !liveAttempt.contest)) {
 				stopTimerInterval();
 				return;
 			}
 			activeShell.updateTimer(liveAttempt);
+			if (liveAttempt.contest?.status === "active" && effectiveNowMs() >= contestDeadlineMs(liveAttempt)) {
+				void changeContest(liveAttempt, "expire");
+			}
 		}, TIMER_TICK_MS);
 	}
 
 	function setVisible(visible: boolean): void {
+		const justOpened = visible && !isVisible;
 		isVisible = visible;
 		if (signal.aborted) {
 			stopTimerInterval();
@@ -318,6 +340,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			const liveAttempt = currentState.attempts.find((entry) => entry.id === activeShell?.attemptId);
 			if (liveAttempt) {
 				activeShell.updateTimer(liveAttempt);
+				if (justOpened) contestReview.update(currentState, liveAttempt, true);
 			}
 		}
 		syncTimerInterval();
@@ -351,11 +374,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 	function scheduleAutosave(): void {
 		if (signal.aborted || !activeShell || activeShell.readOnly) return;
+		const contest = currentState?.attempts.find(a => a.id === activeShell?.attemptId)?.contest;
+		if (contest?.status === "active" && autosaveTimer !== null) return;
 		clearAutosaveTimer();
 		autosaveTimer = setTimeout(() => {
 			autosaveTimer = null;
 			void flushDirtyDraftsInternal(false);
-		}, AUTOSAVE_DEBOUNCE_MS);
+		}, contest?.status === "active" ? 0 : AUTOSAVE_DEBOUNCE_MS);
 	}
 
 	function flushDirtyDraftsInternal(rethrow: boolean): Promise<void> {
@@ -478,8 +503,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		});
 	}
 
-	function flushDirtyDrafts(): Promise<void> {
-		return flushDirtyDraftsInternal(false);
+	async function flushDirtyDrafts(rethrow = false): Promise<void> {
+		const save = flushDirtyDraftsInternal(rethrow);
+		if (rethrow) {
+			await Promise.all([save, ...pendingPhotos]);
+			if (hasDirtyEdits()) throw new Error("Your work changed during save. Try again.");
+		} else {
+			await save;
+		}
 	}
 
 	function teardownActiveShell(): void {
@@ -501,7 +532,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			return;
 		}
 		switcherBar.hidden = false;
-		const sorted = sortAttemptsForSwitcher(state.attempts);
+		const active = state.attempts.find(a => a.contest?.status === "active")?.contest;
+		const sorted = active ? contestMembers(state.attempts, active.id) : sortAttemptsForSwitcher(state.attempts);
+		switcherTitle.textContent = active ? "Contest task" : "Attempt";
+		switcherSelect.setAttribute("aria-label", active ? "Switch contest task" : "Switch attempt");
 		const sig = sorted
 			.map((att) => `${att.id}:${att.status}:${att.outcome}:${att.timer.state}`)
 			.join("|") + `::${selectedAttemptId ?? ""}`;
@@ -519,7 +553,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			const statusText = attempt.stage === "postmortem"
 				? "Post-mortem"
 				: attempt.timer.state === "paused" ? "Paused" : formatAttemptOutcomeLabel(attempt.outcome);
-			const option = el("option", undefined, `${title} (${attempt.trackId} · ${statusText})`);
+			const label = attempt.contest?.status === "active"
+				? `${attempt.contest.position + 1}. ${title}`
+				: `${title} (${attempt.trackId} · ${attempt.contest ? "Mock Contest · " : ""}${statusText})`;
+			const option = el("option", undefined, label);
 			option.value = attempt.id;
 			if (attempt.id === selectedAttemptId) {
 				option.selected = true;
@@ -725,6 +762,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const shellScope = lifetime(signal);
 		const shellSignal = shellScope.signal;
 		const readOnly = initialAttempt.timer.state === "stopped";
+		const inContest = initialAttempt.contest?.status === "active";
+		const localDraft = inContest ? contestDrafts.get(initialAttempt.id) ?? {} : undefined;
+		if (localDraft) contestDrafts.set(initialAttempt.id, localDraft);
 		const showUnits = initialTask.trackId === "IPhO";
 
 		scratchpadDraft = { value: initialAttempt.scratchpad, dirty: false, localRev: 0 };
@@ -774,6 +814,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				formatAttemptProvenanceBadge(attempt),
 				attempt.timer.strictTimed ? "Strict Timed" : "Flexible",
 			];
+			if (attempt.contest && task.provenance === "ungrounded") texts.push(TASK_PROVENANCE_LABELS[task.provenance]);
 			const key = texts.join("|");
 			if (key === lastBadgesKey) return;
 			lastBadgesKey = key;
@@ -793,7 +834,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			"Solo mode — AI coach remains silent until you explicitly request a hint or submit for critique.",
 		);
 
-		const timerBar = el("div", "os-timer-bar");
+		const timerBar = el("div", inContest ? "os-timer-bar os-contest-clock" : "os-timer-bar");
 		const timerMetrics = el("div", "os-timer-metrics");
 
 		const createMetric = (labelText: string, key: string): { labelEl: HTMLElement; valueEl: HTMLElement } => {
@@ -806,10 +847,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			return { labelEl, valueEl };
 		};
 
-		const activeMetric = createMetric("Active", "active");
-		const wallMetric = createMetric("Wall", "wall");
-		const budgetMetric = createMetric("Budget", "budget");
-		const remainingMetric = createMetric("Remaining", "remaining");
+		const activeMetric = createMetric(inContest ? "On this task" : "Active", "active");
+		const wallMetric = inContest ? null : createMetric("Wall", "wall");
+		const budgetMetric = inContest ? null : createMetric("Budget", "budget");
+		const remainingMetric = createMetric(inContest ? "Time remaining" : "Remaining", "remaining");
+		if (inContest) {
+			timerMetrics.prepend(el("strong", "os-section-heading", "Mock Contest"));
+			remainingMetric.valueEl.setAttribute("role", "timer");
+		}
 
 		const timerControls = el("div", "os-timer-controls");
 		const timerModeSlot = el("div", "os-actions");
@@ -848,6 +893,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		let lastTimerButtonState: string | null = null;
 
 		const syncTimerModeControls = (attempt: AttemptRecord): void => {
+			if (attempt.contest) return;
 			if (readOnly) {
 				if (lastTimerButtonState !== "readonly") {
 					lastTimerButtonState = "readonly";
@@ -940,6 +986,13 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				shellSignal,
 				{ variant: "outline" },
 			);
+		}
+		if (inContest) {
+			mountButton(ctx.ui, attemptActionsSlot, "Submit contest", () => changeContest(latestAttempt, "submit"),
+				shellSignal, { variant: "default", icon: checkIcon });
+			mountButton(ctx.ui, attemptActionsSlot, "Abort contest", () => changeContest(latestAttempt, "abort"),
+				shellSignal, { variant: "ghost" });
+		} else if (!readOnly) {
 			mountButton(
 				ctx.ui,
 				attemptActionsSlot,
@@ -976,10 +1029,17 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		};
 
 		const updateTimer = (attempt: AttemptRecord): void => {
+			if (attempt.contest) {
+				timerBar.hidden = !inContest;
+				const now = effectiveNowMs();
+				activeMetric.valueEl.textContent = formatDurationMs(contestAllocationMs(attempt, now));
+				remainingMetric.valueEl.textContent = formatDurationMs(Math.ceil((contestDeadlineMs(attempt) - now) / 1000) * 1000);
+				return;
+			}
 			const snap = computeTimerSnapshot(attempt.timer, effectiveNowMs());
 			activeMetric.valueEl.textContent = formatDurationMs(snap.activeTimeMs);
-			wallMetric.valueEl.textContent = formatDurationMs(snap.wallTimeMs);
-			budgetMetric.valueEl.textContent = formatDurationMs(snap.budgetMs);
+			if (wallMetric) wallMetric.valueEl.textContent = formatDurationMs(snap.wallTimeMs);
+			if (budgetMetric) budgetMetric.valueEl.textContent = formatDurationMs(snap.budgetMs);
 			if (snap.budgetElapsed) {
 				remainingMetric.labelEl.textContent = "Overtime";
 				remainingMetric.valueEl.textContent = `+${formatDurationMs(snap.overtimeMs)}`;
@@ -1066,7 +1126,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		referenceBody.append(refDiagramsHost);
 		referenceDetails.append(referenceSummary, referenceBody);
 
-		let activeSubpartId: string | null = initialTask.subparts[0]?.id ?? null;
+		let activeSubpartId: string | null = localDraft?.partId ?? initialTask.subparts[0]?.id ?? null;
 		let syncSubpartsFromAttempt: ((attempt: AttemptRecord, task: PublicTaskView) => void) | null = null;
 		let subpartsSection: HTMLElement | null = null;
 
@@ -1192,6 +1252,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				if (!activePart) return;
 				const effectiveIndex = index >= 0 ? index : 0;
 				activeSubpartId = activePart.id;
+				if (localDraft) localDraft.partId = activePart.id;
 
 				for (const [id, ref] of tabButtons.entries()) {
 					const selected = id === activePart.id;
@@ -1344,7 +1405,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const scratchpadModeSlot = el("div", "os-scratchpad-mode");
 		scratchpadHeader.append(scratchpadModeSlot);
 
-		let scratchpadViewMode: "split" | "write" | "preview" = "split";
+		let scratchpadViewMode = localDraft?.scratchpadMode ?? "split";
 		const scratchpadGrid = el("div", "os-scratchpad-grid");
 		scratchpadGrid.dataset.viewMode = scratchpadViewMode;
 
@@ -1388,7 +1449,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				scratchpadModeSlot,
 				{
 					label: "Scratchpad view",
-					value: "split",
+					value: scratchpadViewMode,
 					options: [
 						{ value: "split", label: "Split" },
 						{ value: "write", label: "Write" },
@@ -1398,6 +1459,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 						if (shellSignal.aborted) return;
 						if (value !== "split" && value !== "write" && value !== "preview") return;
 						scratchpadViewMode = value;
+						if (localDraft) localDraft.scratchpadMode = value;
 						modeControl.update({ value });
 						applyScratchpadViewMode();
 					},
@@ -1464,6 +1526,17 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			textarea.setAttribute("aria-label", "Observation text");
 			textarea.placeholder = "Log an invariant, dead end, hypothesis, or intermediate sub-result...";
 			obsTextarea = textarea;
+			if (localDraft) {
+				const prior = localDraft.observation;
+				if (prior) {
+					textarea.value = prior.text;
+					setSelectValue(kindSelect, prior.kind);
+					if (obsSubpartSelect && prior.subpartId) setSelectValue(obsSubpartSelect, prior.subpartId);
+				}
+				shellSignal.addEventListener("abort", () => {
+					localDraft.observation = { text: textarea.value, kind: kindSelect.value, subpartId: obsSubpartSelect?.value };
+				}, { once: true });
+			}
 
 			const obsActions = el("div", "os-actions");
 			mountButton(
@@ -1638,6 +1711,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				);
 			}
 
+			if (localDraft) {
+				const prior = localDraft.attachment;
+				captionInput.value = prior?.caption ?? "";
+				if (mediaSubpartSelect && prior?.subpartId) setSelectValue(mediaSubpartSelect, prior.subpartId);
+				shellSignal.addEventListener("abort", () => {
+					localDraft.attachment = { caption: captionInput.value, subpartId: mediaSubpartSelect?.value };
+				}, { once: true });
+			}
 			const photoInput = el("input", "os-file-input");
 			photoInput.type = "file";
 			photoInput.name = "attemptPhotoFile";
@@ -1654,7 +1735,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					const caption = captionInput.value.trim();
 					const subpartId =
 						mediaSubpartSelect && mediaSubpartSelect.value ? mediaSubpartSelect.value : undefined;
-					void readImageFileAsDataUrl(file, shellSignal, "Attachment")
+					const upload = readImageFileAsDataUrl(file, shellSignal, "Attachment")
 						.then(({ mimeType, dataUrl }) =>
 							runAttemptMutation<AddAttemptAttachmentOutput>(
 								"add-attempt-attachment",
@@ -1671,13 +1752,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 									captionInput.value = "";
 								},
 							),
-						)
-						.catch((cause) => {
-							if (!shellSignal.aborted) {
-								mediaError.textContent = errorMessage(cause);
-								mediaError.setAttribute("role", "alert");
-							}
-						});
+						);
+					pendingPhotos.add(upload);
+					void upload.catch((cause) => {
+						if (!shellSignal.aborted) {
+							mediaError.textContent = errorMessage(cause);
+							mediaError.setAttribute("role", "alert");
+						}
+					}).finally(() => pendingPhotos.delete(upload));
 				},
 				{ signal: shellSignal },
 			);
@@ -1831,7 +1913,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 		};
 
-		const hintPanel = mountHintPanel({
+		const hintPanel = initialAttempt.contest ? null : mountHintPanel({
 			ctx,
 			signal: shellSignal,
 			readOnly,
@@ -1853,6 +1935,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const iaio = initialTask.trackId === "IAIO" ? mountIaioWorkspace({
 			ctx, signal: shellSignal, initialAttempt, readOnly, getSnapshot,
 			defaultDirectory: initialTask.workspaceLinks?.iaioWorkspacePath,
+			localDraft,
 			flush: () => flushDirtyDraftsInternal(true),
 			publish: publishAttemptResult,
 		}) : null;
@@ -1877,7 +1960,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				publishAttemptResult(result);
 			},
 		}) : null;
-		if (!readOnly && isCritiqueTrackId(initialTask.trackId)) {
+		if (!readOnly && !inContest && isCritiqueTrackId(initialTask.trackId)) {
 			const pending = el("div", "os-actions");
 			pending.hidden = true;
 			const message = el("p", "os-muted");
@@ -1911,7 +1994,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					setWorkspaceError("Bind the updated workspace before submitting.");
 					return;
 				}
-				if (hintPanel.pending) {
+				if (hintPanel?.pending) {
 					setWorkspaceError("Wait for the current hint or cancel it before submitting.");
 					return;
 				}
@@ -1965,7 +2048,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		}
 		if (ioi) shellRoot.append(ioi.element);
 		if (iaio) shellRoot.append(iaio.element);
-		shellRoot.append(scratchpadSection, observationsSection, verificationSection, hintPanel.element, mediaSection);
+		shellRoot.append(scratchpadSection, observationsSection, verificationSection);
+		if (hintPanel) shellRoot.append(hintPanel.element);
+		shellRoot.append(mediaSection);
 		contentHost.append(shellRoot);
 
 		const sync = (attempt: AttemptRecord, task: PublicTaskView): void => {
@@ -1975,7 +2060,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			titleEl.textContent = task.title;
 			renderBadges(attempt, task);
 			if (readOnly) {
+				soloBanner.textContent = "";
 				soloBanner.hidden = true;
+			} else if (inContest) {
+				soloBanner.textContent = "The shared clock keeps running when you switch tasks or leave. Hints and solutions are locked. Grading starts on submission or expiry.";
 			} else {
 				soloBanner.hidden = false;
 				const nextSoloBanner =
@@ -2008,7 +2096,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			syncSubpartsFromAttempt?.(attempt, task);
 			renderObservations(attempt, task);
 			renderVerificationObservations(attempt);
-			hintPanel.update(attempt, task);
+			hintPanel?.update(attempt, task);
 			renderAttachments(attempt, task);
 		};
 
@@ -2018,6 +2106,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			attemptId: initialAttempt.id,
 			taskId: initialTask.id,
 			status: initialAttempt.status,
+			hasCritique: !!initialAttempt.critique,
 			readOnly,
 			subpartsKey: subpartSignature(initialTask.subparts),
 			scope: shellScope,
@@ -2031,10 +2120,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		};
 	}
 
-	function renderWorkspace(): void {
+	function renderWorkspace(contestEnded = false): void {
 		if (signal.aborted || !currentState) return;
 		const state = currentState;
 
+		const focused = state.attempts.find(a => a.contest?.status === "active" && a.contest.selectedAt !== null);
+		if (focused) selectedAttemptId = focused.id;
 		if (
 			!selectedAttemptId ||
 			!state.attempts.some((entry) => entry.id === selectedAttemptId)
@@ -2063,6 +2154,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			activeShell.attemptId === attempt.id &&
 			activeShell.taskId === task.id &&
 			activeShell.status === attempt.status &&
+			activeShell.hasCritique === !!attempt.critique &&
 			activeShell.readOnly === readOnly &&
 			activeShell.subpartsKey === subpartsKey;
 
@@ -2073,10 +2165,48 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		}
 
 		syncTimerInterval();
+		contestReview.update(state, attempt, isVisible || contestEnded);
+	}
+
+	async function changeContest(attempt: AttemptRecord, action: "submit" | "abort" | "expire" | { attemptId: string }) {
+		const contest = attempt.contest;
+		if (changingContest || signal.aborted || contest?.status !== "active") return;
+		changingContest = true;
+		contentHost.inert = true;
+		switcherSelect.disabled = true;
+		setWorkspaceError("");
+		try {
+			if (action === "expire") {
+				const state = await ctx.call<StudioState>("get-state");
+				if (!signal.aborted) publishAttemptResult({ state });
+				return;
+			}
+			await flushDirtyDrafts(true);
+			const state = getSnapshot();
+			if (!state || signal.aborted || activeShell?.attemptId !== attempt.id || activeShell.readOnly) return;
+			const current = { contestId: contest.id, expectedRevision: state.revisions.attempts };
+			const result = typeof action === "object"
+				? await ctx.call<ContestOutput>("switch-contest-task", { ...current, attemptId: action.attemptId })
+				: await ctx.call<ContestOutput>("finish-contest", { ...current, action });
+			if (!signal.aborted) publishAttemptResult(result);
+		} catch (cause) {
+			setWorkspaceError(errorMessage(cause));
+		} finally {
+			contentHost.inert = false;
+			switcherSelect.disabled = false;
+			changingContest = false;
+		}
 	}
 
 	async function openAttempt(attemptId: string): Promise<void> {
 		if (signal.aborted) return;
+		const focused = currentState?.attempts.find(a => a.contest?.status === "active" && a.contest.selectedAt !== null);
+		if (focused && focused.id !== attemptId) {
+			setSelectValue(switcherSelect, focused.id);
+			const target = currentState?.attempts.find(a => a.id === attemptId);
+			if (target?.contest?.id === focused.contest?.id) await changeContest(focused, { attemptId });
+			return;
+		}
 		if (activeShell && activeShell.attemptId !== attemptId && !activeShell.readOnly && hasDirtyEdits()) {
 			const previous = activeShell;
 			setSelectValue(switcherSelect, previous.attemptId);
@@ -2098,9 +2228,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		element: root,
 		update(state: StudioState): void {
 			if (signal.aborted) return;
+			const running = currentState?.attempts.find(a => a.contest?.status === "active")?.contest;
+			const contestEnded = !!running && !state.attempts.some(a => a.contest?.id === running.id && a.contest.status === "active");
+			if (contestEnded) contestDrafts.clear();
 			currentState = state;
 			syncClockOffset(state.serverNow);
-			renderWorkspace();
+			renderWorkspace(contestEnded);
 		},
 		openAttempt,
 		flushDirtyDrafts,

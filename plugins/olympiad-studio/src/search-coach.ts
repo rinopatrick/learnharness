@@ -7,7 +7,7 @@ import type {
 	PluginBackendContext,
 	PluginModelSpec,
 } from "learnharness-plugin-api";
-import { computeTimerSnapshot, type AttemptObservation, type AttemptRecord } from "./attempts.ts";
+import { computeTimerSnapshot, hasSubmittableAttemptWork, type AttemptObservation, type AttemptRecord } from "./attempts.ts";
 import {
 	IMO_GAP_KINDS,
 	IMO_GAP_SEVERITIES,
@@ -16,6 +16,7 @@ import {
 	deriveCritiqueUncertaintyNotices,
 	isCritiqueTrackId,
 	parseCritiqueAgentOutput,
+	scoreUnansweredContestTask,
 	type AttemptCritiqueRecord,
 	type ParsedCritiqueOutput,
 } from "./critique.ts";
@@ -692,6 +693,9 @@ function buildCoachPrompt(
 
 	if ("submittedAt" in input) {
 		lines.push(rubricRequirements(input.task));
+		if (input.attempt.contest && !hasSubmittableAttemptWork(input.attempt)) {
+			lines.push("This contest task is unanswered. Return the full rubric with zero credit and a partial outcome.");
+		}
 		return lines.join("\n\n");
 	}
 
@@ -737,7 +741,9 @@ function gradeResponse(
 		}
 	}
 
-	const { modelUncertaintyNotes, ...scores } = parsed;
+	const { modelUncertaintyNotes, ...scores } = attempt.contest && !hasSubmittableAttemptWork(attempt)
+		? scoreUnansweredContestTask(parsed)
+		: parsed;
 	const localVerification = critiqueVerificationSpawned(verificationObservations) ? "ran" : "disabled";
 	return {
 		...scores,

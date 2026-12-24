@@ -1,3 +1,4 @@
+import { contestAllocationMs, isValidContestEntry, isValidContestLedger, type ContestEntry } from "./contest.ts";
 import { isIaioWorkspace, isIaioRunList, type IaioWorkspace, type IaioRun } from "./iaio.ts";
 import { isIoiDraft, isIoiRunList, updateIoiDraft, type IoiDraft, type IoiRun } from "./ioi.ts";
 import {
@@ -216,6 +217,7 @@ export interface AttemptRecordBase {
 	id: string;
 	taskId: string;
 	trackId: TrackId;
+	contest?: ContestEntry;
 	provenance: AttemptProvenance;
 	hintsUsed: number;
 	hints: AttemptHintRecord[];
@@ -253,7 +255,16 @@ export interface ActivePostmortemAttemptRecord extends AttemptRecordBase {
 	completedAt: null;
 }
 
-export type ActiveAttemptRecord = ActiveSolvingAttemptRecord | ActivePostmortemAttemptRecord;
+interface PendingContestAttemptRecord extends AttemptRecordBase {
+	contest: ContestEntry & { status: "submitted" | "expired" };
+	stage: "critique";
+	status: "in_progress";
+	outcome: "in_progress";
+	timer: StoppedAttemptTimer;
+	completedAt: null;
+}
+
+export type ActiveAttemptRecord = ActiveSolvingAttemptRecord | ActivePostmortemAttemptRecord | PendingContestAttemptRecord;
 
 export interface CompletedAttemptRecord extends AttemptRecordBase {
 	stage: "completed";
@@ -465,6 +476,7 @@ const ATTEMPT_V56_KEYS = [
 const ATTEMPT_CURRENT_REQUIRED_KEYS = [...ATTEMPT_V56_KEYS, "hints"] as const;
 const ATTEMPT_CURRENT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	...ATTEMPT_CURRENT_REQUIRED_KEYS,
+	"contest",
 	"coachSessionId",
 	"critique",
 	"postmortem",
@@ -617,6 +629,7 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 		id: attempt.id,
 		taskId: attempt.taskId,
 		trackId: attempt.trackId,
+		...(attempt.contest && { contest: { ...attempt.contest } }),
 		provenance: attempt.provenance,
 		hintsUsed: attempt.hintsUsed,
 		hints: attempt.hints.map(cloneAttemptHintRecord),
@@ -642,7 +655,12 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 	};
 }
 
+function isPendingContestCritique(attempt: AttemptRecord): attempt is PendingContestAttemptRecord {
+	return attempt.stage === "critique" && attempt.timer.state === "stopped";
+}
+
 function cloneAttemptRecord(attempt: AttemptRecord): AttemptRecord {
+	if (isPendingContestCritique(attempt)) return structuredClone(attempt);
 	const base = cloneAttemptBase(attempt);
 	if (attempt.status === "in_progress") {
 		if (attempt.stage === "postmortem") {
@@ -844,6 +862,18 @@ export function computeTimerSnapshot(timer: AttemptTimer, nowMs: number): Attemp
 	};
 }
 
+export function computeAttemptTimerSnapshot(attempt: AttemptRecord, nowMs: number): AttemptTimerSnapshot {
+	const snapshot = computeTimerSnapshot(attempt.timer, nowMs);
+	if (!attempt.contest) return snapshot;
+	const { budgetMs, wallTimeMs } = snapshot;
+	return {
+		...snapshot,
+		activeTimeMs: contestAllocationMs(attempt, nowMs),
+		remainingMs: Math.max(0, budgetMs - wallTimeMs),
+		budgetElapsed: wallTimeMs >= budgetMs,
+	};
+}
+
 export function createAttemptRecord(
 	task: Pick<StoredTaskRecord, "id" | "trackId" | "soloMinutes" | "solutionViewedAt">,
 	input: CreateAttemptRecordInput,
@@ -918,6 +948,7 @@ function assertStillSolving(attempt: ActiveAttemptRecord): asserts attempt is Ac
 	if (attempt.stage === "postmortem") {
 		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique and is in postmortem.`);
 	}
+	if (attempt.timer.state === "stopped") throw new Error("The contest has ended. Work is frozen.");
 }
 
 export function pauseAttemptRecord(
@@ -1118,7 +1149,7 @@ export function addAttemptObservation(
 		throw new Error("Observation createdAt must be a valid ISO-8601 timestamp.");
 	}
 
-	const activeTimeMsAtLog = computeTimerSnapshot(attempt.timer, Date.parse(input.createdAt)).activeTimeMs;
+	const activeTimeMsAtLog = computeAttemptTimerSnapshot(attempt, Date.parse(input.createdAt)).activeTimeMs;
 	const observation: AttemptObservation = {
 		id: input.id,
 		kind: input.kind,
@@ -1308,6 +1339,7 @@ export function recordAttemptHint(
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status} and cannot receive hints.`);
 	}
+	if (attempt.contest) throw new Error("Hints are disabled for contest attempts.");
 	assertStillSolving(attempt);
 
 	const gate = computeHintGateState(attempt);
@@ -1573,8 +1605,16 @@ export function recordAttemptCritique(
 	if (attempt.stage === "postmortem" || attempt.critique !== undefined) {
 		throw new Error(`Attempt "${attempt.id}" has already been submitted for critique.`);
 	}
+	if (attempt.contest) {
+		if (!isPendingContestCritique(attempt)) throw new Error("Finish the contest before grading.");
+		if (input.scratchpad !== undefined || input.notes !== undefined || input.subpartAnswers !== undefined) {
+			throw new Error("Submitted contest work is frozen.");
+		}
+	}
 
-	const submittedAt = input.submittedAt ?? input.critique.submittedAt;
+	const submittedAt = isPendingContestCritique(attempt)
+		? attempt.contest.endedAt
+		: input.submittedAt ?? input.critique.submittedAt;
 	if (!isValidIsoTimestamp(submittedAt)) {
 		throw new Error("Critique submittedAt must be a valid ISO-8601 timestamp.");
 	}
@@ -1609,7 +1649,7 @@ export function recordAttemptCritique(
 			: attempt.subpartAnswers.map(cloneSubpartAnswer);
 
 	if (
-		!hasSubmittableAttemptWork({
+		!attempt.contest && !hasSubmittableAttemptWork({
 			ioiDraft: attempt.ioiDraft,
 			iaioWorkspace: attempt.iaioWorkspace,
 			iaioRuns: attempt.iaioRuns,
@@ -1625,7 +1665,9 @@ export function recordAttemptCritique(
 		);
 	}
 
-	const stoppedTimer = stopSolvingTimer(attempt.timer, submittedAt);
+	const stoppedTimer = attempt.timer.state === "stopped"
+		? cloneStoppedTimer(attempt.timer)
+		: stopSolvingTimer(attempt.timer, submittedAt);
 
 	const alignedCritique = cloneAttemptCritiqueRecord({
 		...input.critique,
@@ -1638,7 +1680,7 @@ export function recordAttemptCritique(
 		base.coachSessionId = input.coachSessionId;
 	}
 	const provenance: AttemptProvenance =
-		task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance;
+		!attempt.contest && task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance;
 
 	return {
 		...base,
@@ -1651,7 +1693,7 @@ export function recordAttemptCritique(
 		status: "in_progress",
 		outcome: "in_progress",
 		timer: stoppedTimer,
-		updatedAt: submittedAt,
+		updatedAt: attempt.contest ? attempt.updatedAt : submittedAt,
 		completedAt: null,
 	};
 }
@@ -1730,12 +1772,15 @@ export function recordAttemptPostmortem(
 	if (attempt.status === "in_progress") {
 		if (input.finalize === true) {
 			const outcome = input.outcome ?? attempt.critique.suggestedOutcome;
+			if (attempt.contest && outcome === "solved" && !hasSubmittableAttemptWork(attempt)) {
+				throw new Error("An unanswered contest task cannot be marked solved.");
+			}
 			const provenance: AttemptProvenance =
-				task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance;
+				!attempt.contest && task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance;
 			const stoppedTimer: StoppedAttemptTimer = {
 				...cloneStoppedTimer(attempt.timer),
 				wallTimeMs: Math.max(attempt.timer.wallTimeMs, attempt.timer.activeTimeMs),
-				wallEndAt: input.updatedAt,
+				wallEndAt: attempt.contest ? attempt.timer.wallEndAt : input.updatedAt,
 			};
 			return {
 				...base,
@@ -1745,7 +1790,7 @@ export function recordAttemptPostmortem(
 				outcome,
 				timer: stoppedTimer,
 				updatedAt: input.updatedAt,
-				completedAt: input.updatedAt,
+				completedAt: stoppedTimer.wallEndAt,
 			};
 		}
 
@@ -1791,6 +1836,9 @@ export function completeAttemptRecord(
 ): CompletedAttemptRecord | AbandonedAttemptRecord {
 	if (attempt.taskId !== task.id) {
 		throw new Error(`Attempt "${attempt.id}" does not belong to task "${task.id}".`);
+	}
+	if (attempt.contest) {
+		throw new Error("Finish the whole contest, then finalize each task in its post-mortem.");
 	}
 	if (attempt.status !== "in_progress") {
 		throw new Error(`Attempt "${attempt.id}" is already ${attempt.status}.`);
@@ -2028,13 +2076,25 @@ function hasValidAttemptCoreFields(
 	}
 
 	if (!isValidAttemptTimer(timer)) return false;
+	const contest = value.contest;
+	if (contest !== undefined) {
+		if (!isValidContestEntry(contest) || !timer.strictTimed || timer.wallStartAt !== createdAt || hintsUsed !== 0) return false;
+		if (contest.status === "active") {
+			if (stage !== "solo" || timer.state !== "running") return false;
+		} else {
+			if (timer.state !== "stopped" || timer.activeTimeMs !== contest.allocatedMs ||
+				timer.wallEndAt !== contest.endedAt || timer.wallTimeMs !== Date.parse(contest.endedAt) - Date.parse(createdAt)) return false;
+			if (contest.status === "aborted" ? stage !== "abandoned" :
+				stage !== "critique" && stage !== "postmortem" && stage !== "completed") return false;
+		}
+	}
 
 	if (status === "in_progress") {
 		if (outcome !== "in_progress" || completedAt !== null) return false;
 		if (stage === "postmortem") {
 			if (!options.allowPostmortemStage || timer.state !== "stopped") return false;
 		} else if (isAttemptSolvingStage(stage)) {
-			if (timer.state === "stopped") return false;
+			if (timer.state === "stopped" && !contest) return false;
 		} else {
 			return false;
 		}
@@ -2087,6 +2147,7 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 		if (!isValidAttemptCritiqueRecord(value.critique)) return false;
 		if (value.critique.trackId !== value.trackId) return false;
 	}
+	if (value.contest && value.stage === "completed" && !value.critique) return false;
 	if (value.stage === "postmortem" && value.critique === undefined) {
 		return false;
 	}
@@ -2157,7 +2218,7 @@ export function isValidAttemptList(value: unknown): value is AttemptRecord[] {
 		if (!isValidAttemptRecord(item) || seen.has(item.id)) return false;
 		seen.add(item.id);
 	}
-	return true;
+	return isValidContestLedger(value);
 }
 
 export function isValidStoredAttemptList(value: unknown): value is StoredAttemptRecord[] {
@@ -2174,7 +2235,7 @@ export function isValidStoredAttemptList(value: unknown): value is StoredAttempt
 		}
 		seen.add(item.id);
 	}
-	return true;
+	return isValidContestLedger(value);
 }
 
 export function normalizeStoredAttemptRecord(

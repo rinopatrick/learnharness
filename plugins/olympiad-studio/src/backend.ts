@@ -14,7 +14,7 @@ import {
 	addAttemptAttachment,
 	addAttemptObservation,
 	completeAttemptRecord,
-	computeTimerSnapshot,
+	computeAttemptTimerSnapshot,
 	createAttemptRecord,
 	hasSubmittableAttemptWork,
 	isAttemptAttachmentKind,
@@ -33,6 +33,7 @@ import {
 	type SubpartAnswerPatch,
 } from "./attempts.ts";
 import { computeGraphCoverageByTrack } from "./coverage.ts";
+import { contestDeadlineMs, contestMembers, finishContest, switchContestTask } from "./contest.ts";
 import { isCritiqueTrackId, isValidCritiqueRequestId } from "./critique.ts";
 import {
 	HINT_RUNGS,
@@ -104,6 +105,7 @@ import type {
 	CommitParserDraftOutput,
 	CompleteAttemptOutput,
 	ConfirmTaskSpoilerUnlockOutput,
+	ContestOutput,
 	CreateTaskOutput,
 	GetAttemptOutput,
 	GetParserDraftOutput,
@@ -551,7 +553,8 @@ export function activate(
 	const nowMs = (): number => options?.clock?.nowMs() ?? Date.now();
 	const nowIso = (): string => new Date(nowMs()).toISOString();
 
-	const stores = createOlympiadStores(ctx.dataDirectory);
+	const storage = createOlympiadStores(ctx.dataDirectory);
+	const stores = { ...storage, loadAll: loadCurrent };
 	try {
 		stores.seedMissingStoresSafely();
 	} catch {
@@ -565,6 +568,7 @@ export function activate(
 	const localRuns = new Map<string, { requestId: string; controller: AbortController }>();
 	const inFlightHints = new Set<string>();
 	const inFlightCritiques = new Set<string>();
+	const contestGrades = new Map<string, Promise<ContestOutput>>();
 	const inFlightPlacement = new Set<string>();
 	const unregisters: Array<() => void> = [];
 
@@ -687,6 +691,51 @@ export function activate(
 		}
 	}
 
+	function closeContest(
+		current: LoadedOlympiadStores,
+		contestId: string,
+		status: "submitted" | "expired" | "aborted",
+		endedAt: string,
+	): void {
+		const attempts = finishContest(current.attempts.value, contestId, status, endedAt);
+		const members = contestMembers(attempts, contestId);
+		const end = members[0]!.contest!;
+		let reminders = current.reattempts.value;
+		if (end.status === "expired" || end.status === "submitted") {
+			for (const attempt of members) {
+				if (reminders.some(r => r.taskId === attempt.taskId && r.status === "scheduled" && r.dueDate <= isoToCalendarDate(end.endedAt))) {
+					reminders = resolveScheduledReattemptForTask(reminders, {
+						taskId: attempt.taskId, status: "completed", resolvedAt: end.endedAt, resolvedByAttemptId: attempt.id,
+					}).records;
+				}
+			}
+		}
+		writeAttempts(current, attempts, reminders === current.reattempts.value ? undefined : reminders);
+		for (const attempt of members) localRuns.get(attempt.id)?.controller.abort();
+		emitChanged({ kind: "attempts", trackId: members[0]!.trackId });
+	}
+
+	function loadCurrent(): LoadedOlympiadStores {
+		const current = storage.loadAll();
+		const active = current.attempts.value.find(a => a.contest?.status === "active");
+		if (!active?.contest || nowMs() < contestDeadlineMs(active)) return current;
+		closeContest(current, active.contest.id, "expired", new Date(contestDeadlineMs(active)).toISOString());
+		return storage.loadAll();
+	}
+
+	function requireContestFocus(attempt: AttemptRecord): void {
+		const entry = attempt.contest;
+		if (!entry) return;
+		if (entry.status !== "active") throw new Error("Contest work is frozen.");
+		if (!entry.selectedAt) throw new Error("Switch to this contest task before editing it.");
+	}
+
+	function requireNoActiveContest(current: LoadedOlympiadStores): void {
+		if (current.attempts.value.some(a => a.contest?.status === "active")) {
+			throw new Error("Finish the active mock contest first.");
+		}
+	}
+
 	function buildState(serverNowIso = nowIso()): StudioState {
 		assertActive();
 		const { settings, syllabus, tasks, attempts, drafts, reattempts, placement, recoveryNotices } =
@@ -800,6 +849,7 @@ export function activate(
 		}
 		const { attempt, task } = findAttemptAndTask(current, attemptId);
 
+		if (isAttemptSolvingStage(attempt.stage)) requireContestFocus(attempt);
 		const currentNowMs = nowMs();
 		const currentNowIso = new Date(currentNowMs).toISOString();
 		const result = transform({
@@ -825,7 +875,7 @@ export function activate(
 			state,
 			attempt: updated,
 			task: toPublicTaskView(task, nextAttempts),
-			timerSnapshot: computeTimerSnapshot(updated.timer, currentNowMs),
+			timerSnapshot: computeAttemptTimerSnapshot(updated, currentNowMs),
 			serverNow: currentNowIso,
 		};
 		return "updated" in result ? { ...output, ...result.extra } : output;
@@ -1621,6 +1671,9 @@ export function activate(
 
 			const current = stores.loadAll();
 			const existing = current.tasks.value.find((task) => task.id === taskId);
+			if (current.attempts.value.some(a => a.taskId === taskId && a.contest && a.status === "in_progress")) {
+				throw new Error("Finish this contest task before editing it.");
+			}
 			if (!existing) {
 				throw new Error(`Task "${taskId}" not found.`);
 			}
@@ -1743,6 +1796,7 @@ export function activate(
 			const expectedRevision = requireExpectedRevision(record, "request-task-spoiler-unlock");
 
 			const current = stores.loadAll();
+			requireNoActiveContest(current);
 			if (current.tasks.revision !== expectedRevision) {
 				throw new VersionConflictError("tasks.json", expectedRevision, current.tasks.revision);
 			}
@@ -1810,6 +1864,7 @@ export function activate(
 			}
 
 			const current = stores.loadAll();
+			requireNoActiveContest(current);
 			if (current.tasks.revision !== expectedRevision) {
 				throw new VersionConflictError("tasks.json", expectedRevision, current.tasks.revision);
 			}
@@ -1852,6 +1907,7 @@ export function activate(
 			const record = requireInputObject(input, ["taskId"], "read-task-spoiler");
 			const taskId = requireNonEmptyId(record.taskId, "taskId", "read-task-spoiler");
 			const current = stores.loadAll();
+			requireNoActiveContest(current);
 			const task = current.tasks.value.find((entry) => entry.id === taskId);
 			if (!task) {
 				throw new Error(`Task "${taskId}" not found.`);
@@ -1859,6 +1915,131 @@ export function activate(
 			return {
 				spoiler: getRevealedSpoiler(task),
 			};
+		}),
+	);
+
+	async function gradeContest(contestId: string): Promise<ContestOutput> {
+		const members = contestMembers(stores.loadAll().attempts.value, contestId);
+		const entry = members[0]?.contest;
+		if (!entry) throw new Error("Contest not found.");
+		if (entry.status === "active" || entry.status === "aborted") {
+			throw new Error(`Cannot grade an ${entry.status} contest.`);
+		}
+		for (const member of members) {
+			if (member.critique) continue;
+			assertActive();
+			const current = stores.loadAll();
+			const { attempt, task } = findAttemptAndTask(current, member.id);
+			if (attempt.stage !== "critique") continue;
+			inFlightCritiques.add(member.id);
+			try {
+				const result = await searchCoach.submitAttemptCritique({
+					task, attempt, settings: current.settings.value, requestId: `grade_${member.id}`, submittedAt: entry.endedAt,
+				});
+				assertActive();
+				const latest = stores.loadAll();
+				const frozen = findAttemptAndTask(latest, member.id).attempt;
+				if (frozen.stage !== "critique") continue;
+				const graded = recordAttemptCritique(task, frozen, {
+					submittedAt: entry.endedAt, critique: result.critique, coachSessionId: result.coachSessionId,
+				});
+				writeAttempts(latest, latest.attempts.value.map(a => a.id === member.id ? graded : a));
+				emitChanged({ kind: "attempts", attemptId: member.id, taskId: task.id, trackId: task.trackId });
+			} finally {
+				inFlightCritiques.delete(member.id);
+			}
+		}
+		return { state: buildState(), contestId };
+	}
+
+	unregisters.push(
+		ctx.handle("grade-contest", (input): Promise<ContestOutput> => {
+			assertActive();
+			const op = "grade-contest";
+			const record = requireInputObject(input, ["contestId"], op);
+			const contestId = requireNonEmptyId(record.contestId, "contestId", op);
+			const pending = contestGrades.get(contestId);
+			if (pending) return pending;
+			const grading = gradeContest(contestId).finally(() => contestGrades.delete(contestId));
+			contestGrades.set(contestId, grading);
+			return grading;
+		}),
+		ctx.handle("start-contest", (input): ContestOutput => {
+			assertActive();
+			const op = "start-contest";
+			const record = requireInputObject(input, ["taskIds", "durationMinutes", "expectedRevision", "expectedTasksRevision"], op);
+			const { taskIds, durationMinutes } = record;
+			if (!Array.isArray(taskIds) || taskIds.length < 2 || taskIds.length > 4 ||
+				!taskIds.every(isValidNodeId) || new Set(taskIds).size !== taskIds.length) {
+				throw new Error("Select 2 to 4 distinct imported tasks.");
+			}
+			if (!isValidNodeSoloMinutes(durationMinutes)) throw new Error("Contest duration must be 5 to 600 whole minutes.");
+			const current = stores.loadAll();
+			const expected = requireExpectedRevision(record, op);
+			const expectedTasks = requireRevisionField(record, "expectedTasksRevision", op);
+			if (expected !== current.attempts.revision) throw new VersionConflictError("attempts.json", expected, current.attempts.revision);
+			if (expectedTasks !== current.tasks.revision) throw new VersionConflictError("tasks.json", expectedTasks, current.tasks.revision);
+			requireNoActiveContest(current);
+			const tasks = taskIds.map(id => {
+				const task = current.tasks.value.find(t => t.id === id);
+				if (!task || task.sourceKind === "ai_generated") throw new Error("Choose imported tasks only.");
+				if (current.attempts.value.some(a => a.taskId === id && a.status === "in_progress")) {
+					throw new Error("A selected task already has an in-progress attempt.");
+				}
+				return task;
+			});
+			const trackId = tasks[0]!.trackId;
+			if (tasks.some(t => t.trackId !== trackId)) throw new Error("Choose tasks from one track.");
+			const contestId = `contest_${randomUUID()}`;
+			const createdAt = nowIso();
+			const members = tasks.map((task, position) => {
+				const attempt = createAttemptRecord(task, {
+					id: `attempt_${randomUUID()}`, createdAt, strictTimed: true, budgetMinutes: durationMinutes,
+				});
+				attempt.contest = {
+					id: contestId, position, allocatedMs: 0, status: "active", selectedAt: position === 0 ? createdAt : null,
+				};
+				return attempt;
+			});
+			writeAttempts(current, [...current.attempts.value, ...members]);
+			unlockTokens.clear();
+			emitChanged({ kind: "attempts", trackId });
+			return { state: buildState(createdAt), contestId };
+		}),
+		ctx.handle("switch-contest-task", (input): ContestOutput => {
+			assertActive();
+			const op = "switch-contest-task";
+			const record = requireInputObject(input, ["contestId", "attemptId", "expectedRevision"], op);
+			const contestId = requireNonEmptyId(record.contestId, "contestId", op);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", op);
+			const revision = requireExpectedRevision(record, op);
+			const current = stores.loadAll();
+			if (current.attempts.revision !== revision) throw new VersionConflictError("attempts.json", revision, current.attempts.revision);
+			const attempts = switchContestTask(current.attempts.value, contestId, attemptId, nowIso());
+			writeAttempts(current, attempts);
+			const members = contestMembers(attempts, contestId);
+			for (const member of members) {
+				if (member.id !== attemptId) localRuns.get(member.id)?.controller.abort();
+			}
+			emitChanged({ kind: "attempts", trackId: members[0]!.trackId, attemptId });
+			return { state: buildState(), contestId };
+		}),
+		ctx.handle("finish-contest", (input): ContestOutput => {
+			assertActive();
+			const op = "finish-contest";
+			const record = requireInputObject(input, ["contestId", "action", "expectedRevision"], op);
+			const contestId = requireNonEmptyId(record.contestId, "contestId", op);
+			const revision = requireExpectedRevision(record, op);
+			const { action } = record;
+			if (action !== "submit" && action !== "abort") throw new Error("Submit or abort the contest.");
+			const current = stores.loadAll();
+			const first = current.attempts.value.find(a => a.contest?.id === contestId);
+			if (!first) throw new Error("Contest not found.");
+			if (first.contest?.status === "active") {
+				if (current.attempts.revision !== revision) throw new VersionConflictError("attempts.json", revision, current.attempts.revision);
+				closeContest(current, contestId, action === "submit" ? "submitted" : "aborted", nowIso());
+			}
+			return { state: buildState(), contestId };
 		}),
 	);
 
@@ -1926,7 +2107,7 @@ export function activate(
 				state,
 				attempt,
 				task: toPublicTaskView(task, nextAttempts),
-				timerSnapshot: computeTimerSnapshot(attempt.timer, currentNowMs),
+				timerSnapshot: computeAttemptTimerSnapshot(attempt, currentNowMs),
 				serverNow: currentNowIso,
 			};
 		}),
@@ -1952,7 +2133,7 @@ export function activate(
 			return {
 				attempt,
 				task: toPublicTaskView(task, taskAttempts),
-				timerSnapshot: computeTimerSnapshot(attempt.timer, currentNowMs),
+				timerSnapshot: computeAttemptTimerSnapshot(attempt, currentNowMs),
 				serverNow: currentNowIso,
 				attemptsRevision: current.attempts.revision,
 			};
@@ -1990,6 +2171,7 @@ export function activate(
 	}
 
 	function requireIaioAttempt(attempt: AttemptRecord) {
+		requireContestFocus(attempt);
 		if (attempt.trackId !== "IAIO" || !isAttemptSolvingStage(attempt.stage)) {
 			throw new Error("Open an active IAIO attempt first.");
 		}
@@ -2062,6 +2244,7 @@ export function activate(
 				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
 			}
 			const { attempt, task } = findAttemptAndTask(current, attemptId);
+			requireContestFocus(attempt);
 			if (task.trackId !== "IOI" || attempt.trackId !== "IOI" ||
 				(attempt.stage !== "solo" && attempt.stage !== "hinting") || !attempt.ioiDraft) {
 				throw new Error("Save code in an active IOI attempt before running tests.");
@@ -2309,7 +2492,9 @@ export function activate(
 			}
 
 			const current = stores.loadAll();
+			requireNoActiveContest(current);
 			const { attempt, task } = findAttemptAndTask(current, attemptId);
+			if (attempt.contest) throw new Error("Staged hints are unavailable for contest attempts.");
 
 			const existingByRequest = attempt.hints.find((entry) => entry.requestId === requestId);
 			if (existingByRequest) {
@@ -2329,7 +2514,7 @@ export function activate(
 					state: buildState(replayNowIso),
 					attempt,
 					task: toPublicTaskView(task, current.attempts.value),
-					timerSnapshot: computeTimerSnapshot(attempt.timer, replayNowMs),
+					timerSnapshot: computeAttemptTimerSnapshot(attempt, replayNowMs),
 					serverNow: replayNowIso,
 					hint: cloneAttemptHintRecord(existingByRequest),
 					hintGate: computeHintGateState(attempt),
@@ -2463,7 +2648,7 @@ export function activate(
 						state,
 						attempt: updatedAttempt,
 						task: toPublicTaskView(latestTask, nextAttempts),
-						timerSnapshot: computeTimerSnapshot(updatedAttempt.timer, commitNowMs),
+						timerSnapshot: computeAttemptTimerSnapshot(updatedAttempt, commitNowMs),
 						serverNow: commitNowIso,
 						hint,
 						hintGate: computeHintGateState(updatedAttempt),
@@ -2511,13 +2696,14 @@ export function activate(
 			}
 			const current = stores.loadAll();
 			const { attempt, task } = findAttemptAndTask(current, attemptId);
+			if (attempt.contest) throw new Error("Submit the full contest for critique.");
 			const submittedAt = nowIso();
 			if (attempt.critique?.requestId === requestId) {
 				return {
 					state: buildState(submittedAt),
 					attempt,
 					task: toPublicTaskView(task, current.attempts.value),
-					timerSnapshot: computeTimerSnapshot(attempt.timer, Date.parse(submittedAt)),
+					timerSnapshot: computeAttemptTimerSnapshot(attempt, Date.parse(submittedAt)),
 					serverNow: submittedAt,
 					critique: attempt.critique,
 					presolveGenerated: false,

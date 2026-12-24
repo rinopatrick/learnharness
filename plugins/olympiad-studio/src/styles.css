@@ -1032,6 +1032,24 @@ textarea.os-input {
 	cursor: pointer;
 }
 
+.os-contest-tasks {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+	max-height: min(32vh, 300px);
+	overflow-y: auto;
+	border: 1px solid var(--border, #8885);
+	border-radius: 8px;
+	padding: 10px;
+	margin: 0;
+}
+
+.os-contest-tasks .os-checkbox-label {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	overflow-wrap: anywhere;
+}
+
 .os-attempt-launch {
 	border: 1px solid var(--border, #8884);
 	border-radius: 8px;
@@ -1672,6 +1690,7 @@ textarea.os-input {
 	margin: 0;
 }
 
+.os-contest-review,
 .os-critique,
 .os-postmortem {
 	overflow-wrap: anywhere;

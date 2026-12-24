@@ -27,17 +27,24 @@ function renderRun(run: IaioRun, binding: IaioWorkspace | undefined, latest: boo
 	return item;
 }
 
+export interface IaioFields {
+	directory: string;
+	script: string;
+}
+
 export function mountIaioWorkspace(options: {
 	ctx: PluginFrontendContext;
 	signal: AbortSignal;
 	initialAttempt: AttemptRecord;
 	defaultDirectory?: string;
+	localDraft?: { iaio?: IaioFields };
 	readOnly: boolean;
 	getSnapshot(): StudioState | null;
 	flush(): Promise<void>;
 	publish(result: AttemptMutationOutput): void;
 }) {
 	const { ctx, initialAttempt, signal, readOnly } = options;
+	const draft = options.localDraft?.iaio;
 	let binding = initialAttempt.iaioWorkspace;
 	let pending: "binding" | "evaluating" | undefined;
 	let requestId: string | undefined;
@@ -46,15 +53,16 @@ export function mountIaioWorkspace(options: {
 	element.append(el("h4", "os-section-heading", "Local ML project"));
 	const directory = el("input", "os-input");
 	directory.name = "iaioDirectory";
-	directory.value = binding?.directory ?? options.defaultDirectory ?? "";
+	directory.value = draft?.directory ?? binding?.directory ?? options.defaultDirectory ?? "";
 	directory.placeholder = "Absolute path to your project";
 	const script = el("input", "os-input");
 	script.name = "iaioScript";
-	script.value = binding?.script ?? "";
+	script.value = draft?.script ?? binding?.script ?? "";
 	script.placeholder = "e.g. scripts/evaluate.py";
 	for (const input of [directory, script]) {
 		input.maxLength = MAX_WORKSPACE_PATH_LENGTH;
 		input.addEventListener("input", () => {
+			if (options.localDraft) options.localDraft.iaio = { directory: directory.value, script: script.value };
 			status.textContent = "";
 			refresh();
 		}, { signal });
@@ -152,6 +160,7 @@ export function mountIaioWorkspace(options: {
 		sync(attempt: AttemptRecord) {
 			const changed = JSON.stringify(binding) !== JSON.stringify(attempt.iaioWorkspace);
 			if (changed && (pending === "binding" || matchesBinding())) {
+				if (options.localDraft) delete options.localDraft.iaio;
 				directory.value = attempt.iaioWorkspace?.directory ?? "";
 				script.value = attempt.iaioWorkspace?.script ?? "";
 			}

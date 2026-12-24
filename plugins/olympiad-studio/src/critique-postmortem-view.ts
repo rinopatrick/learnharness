@@ -1,6 +1,6 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
 import type { AttemptWorkspaceDeps } from "./attempt-workspace-view.ts";
-import type { AttemptRecord } from "./attempts.ts";
+import { hasSubmittableAttemptWork, type AttemptRecord } from "./attempts.ts";
 import { formatCritiqueScoreLabel, type AttemptCritiqueRecord } from "./critique.ts";
 import {
 	ERROR_TAXONOMY_BY_TAG,
@@ -120,6 +120,8 @@ export function mountCritiqueReview(
 	parent.append(renderCritique(ctx, critique, signal));
 	const panel = el("section", "os-attempt-section os-postmortem");
 	panel.append(el("h4", "os-section-heading", "Stage 4 · Post-mortem"));
+	const unanswered = !!attempt.contest && !hasSubmittableAttemptWork(attempt);
+	if (unanswered) panel.append(el("p", "os-notice-text", "Unanswered. This task received zero credit."));
 	parent.append(panel);
 
 	const error = el("p", "os-error");
@@ -171,7 +173,8 @@ export function mountCritiqueReview(
 		const options = el("div", "os-postmortem-options");
 		const outcome = el("select", "os-input");
 		outcome.name = "postmortemOutcome";
-		for (const value of ["solved", "partial"]) {
+		outcome.disabled = unanswered;
+		for (const value of unanswered ? ["partial"] : ["solved", "partial"]) {
 			const option = el("option", undefined, value === "solved" ? "Solved" : "Partial progress");
 			option.value = value;
 			option.selected = value === critique.suggestedOutcome;
@@ -191,7 +194,7 @@ export function mountCritiqueReview(
 			const input: SaveAttemptPostmortemInput = {
 				attemptId: attempt.id,
 				...readFields(),
-				outcome: outcome.value === "solved" ? "solved" : "partial",
+				outcome: !unanswered && outcome.value === "solved" ? "solved" : "partial",
 				finalize: true,
 				expectedAttemptsRevision: state.revisions.attempts,
 				...(date.value ? {

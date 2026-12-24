@@ -1,5 +1,6 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { computeTimerSnapshot, type AttemptRecord } from "./attempts.ts";
+import { computeAttemptTimerSnapshot, type AttemptRecord } from "./attempts.ts";
+import { openContestSetup } from "./contest-setup-view.ts";
 import {
 	TIER_IDS,
 	TRACK_IDS,
@@ -171,7 +172,13 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	);
 
 	const summaryLine = el("p", "os-muted os-task-summary");
-	const generateSlot = el("div", "os-warmup-generate");
+	const generateSlot = el("div", "os-actions os-warmup-generate");
+	const contestButton = mountButton(ctx.ui, generateSlot, "Mock Contest", () => {
+		if (!currentState) return;
+		const selected = currentState.attempts.find(a => a.contest?.status === "active" && a.contest.selectedAt);
+		if (selected) onOpenAttempt(selected.id);
+		else openContestSetup(deps, filterTrack === "ALL" ? currentState.settings.defaultTrack : filterTrack);
+	}, signal);
 	mountButton(ctx.ui, generateSlot, "Generate Warm-up Task", () => openGenerateWarmupDialog(), signal, {
 		variant: "default",
 	});
@@ -213,6 +220,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 	let draftsScope = lifetime(signal);
 	let listScope = lifetime(signal);
 	let detailScope = lifetime(signal);
+	let spoilerScope = lifetime(signal);
 
 	const revealedSpoilers = new Map<string, RevealedSpoilerPayload>();
 	const inFlightSpoilers = new Map<string, Promise<RevealedSpoilerPayload>>();
@@ -377,8 +385,10 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		const promise = ctx
 			.call<ReadTaskSpoilerOutput>("read-task-spoiler", { taskId: task.id })
 			.then((res) => {
-				invalidateSpoilerCacheForTask(task.id);
-				revealedSpoilers.set(key, res.spoiler);
+				if (inFlightSpoilers.get(key) === promise) {
+					invalidateSpoilerCacheForTask(task.id);
+					revealedSpoilers.set(key, res.spoiler);
+				}
 				return res.spoiler;
 			})
 			.finally(() => {
@@ -535,14 +545,18 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			.filter((entry) => entry.taskId === task.id)
 			.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 		const activeAttempt = taskAttempts.find((entry) => entry.status === "in_progress");
+		const inContest = activeAttempt?.contest?.status === "active";
+		const contestRunning = currentState.attempts.some(a => a.contest?.status === "active");
 
 		const launchBox = el("div", "os-attempt-launch");
 		const launchError = el("p", "os-error");
-		if (activeAttempt) {
-			const modeText = activeAttempt.timer.strictTimed ? "Strict Timed" : "Flexible";
-			const timerText = activeAttempt.stage === "postmortem"
-				? "Post-mortem"
-				: activeAttempt.timer.state === "paused" ? "Paused" : "Running";
+		if (contestRunning && !inContest) {
+			launchBox.append(el("p", "os-muted", "The contest clock is running. Submit or abort the contest before opening other attempts."));
+		} else if (activeAttempt) {
+			const modeText = activeAttempt.contest ? "Mock Contest" : activeAttempt.timer.strictTimed ? "Strict Timed" : "Flexible";
+			const timerText = activeAttempt.stage === "postmortem" ? "Post-mortem"
+				: activeAttempt.stage === "critique" ? "Awaiting critique"
+					: activeAttempt.timer.state === "paused" ? "Paused" : "Running";
 			launchBox.append(
 				el("p", "os-attempt-launch-status", `In progress · ${modeText} · ${timerText}`),
 			);
@@ -550,7 +564,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			mountButton(
 				ctx.ui,
 				launchActions,
-				activeAttempt.stage === "postmortem" ? "Open post-mortem" : "Resume Solo Attempt",
+				activeAttempt.contest ? "Open contest task" : activeAttempt.stage === "postmortem" ? "Open post-mortem" : "Resume Solo Attempt",
 				() => {
 					onOpenAttempt(activeAttempt.id);
 				},
@@ -617,6 +631,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			const effectiveNow = Number.isFinite(refNowMs) ? refNowMs : Date.now();
 			const formatOutcome = (att: AttemptRecord): string => {
 				if (att.stage === "postmortem") return "Post-mortem";
+				if (att.stage === "critique") return "Awaiting critique";
 				if (att.status === "in_progress") {
 					return att.timer.state === "paused" ? "Paused" : "In progress";
 				}
@@ -627,7 +642,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 			for (const att of taskAttempts) {
 				const row = el("div", "os-attempt-history-row");
 				row.dataset.osAttemptId = att.id;
-				const snap = computeTimerSnapshot(att.timer, effectiveNow);
+				const snap = computeAttemptTimerSnapshot(att, effectiveNow);
 				const meta = el("div", "os-attempt-history-meta");
 				meta.append(
 					el(
@@ -635,7 +650,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 						"os-pill",
 						att.provenance === "blind_solo" ? "Blind solo" : "Re-attempt (after solution)",
 					),
-					el("span", "os-pill", att.timer.strictTimed ? "Strict Timed" : "Flexible"),
+					el("span", "os-pill", att.contest ? "Mock Contest" : att.timer.strictTimed ? "Strict Timed" : "Flexible"),
 					el("span", "os-pill", formatOutcome(att)),
 					el(
 						"span",
@@ -650,7 +665,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 					"Open",
 					() => onOpenAttempt(att.id),
 					detailSignal,
-					{ variant: "outline" },
+					{ variant: "outline", disabled: contestRunning && att.contest?.status !== "active" },
 				);
 				row.append(meta, rowActions);
 				historyList.append(row);
@@ -748,7 +763,9 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 		const spoilerSection = el("section", "os-task-detail-section os-spoiler-section");
 		spoilerSection.append(el("h4", "os-section-heading", "Reference solution & marking scheme"));
 
-		if (task.spoilerLock.state === "none") {
+		if (contestRunning) {
+			spoilerSection.append(el("p", "os-muted", "Solutions and marking schemes are hidden until the contest ends."));
+		} else if (task.spoilerLock.state === "none") {
 			const note =
 				task.provenance === "ai_generated"
 					? "No official reference solution or marking scheme is attached to this AI-generated warm-up task."
@@ -791,8 +808,7 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 						ctx,
 						getSnapshot,
 						publish,
-						// Scope modal to the view signal so background detail re-renders do not close it.
-						parentSignal: signal,
+						parentSignal: spoilerScope.signal,
 						task: {
 							id: task.id,
 							title: task.title,
@@ -976,6 +992,9 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 
 	function render(): void {
 		if (signal.aborted || !currentState) return;
+		contestButton.update({
+			label: currentState.attempts.some(a => a.contest?.status === "active") ? "Resume contest" : "Mock Contest",
+		});
 		renderDraftsBanner();
 		rebuildSyllabusOptions(currentState.syllabi, currentState.revisions.syllabus);
 
@@ -1072,6 +1091,13 @@ export function mountTaskBankView(deps: TaskBankViewDeps): TaskBankController {
 				lastRenderedRevs.draftsCount === state.drafts.length;
 			currentState = state;
 			if (unchanged) return;
+			if (state.attempts.some(a => a.contest?.status === "active")) {
+				spoilerScope.abort();
+				revealedSpoilers.clear();
+				inFlightSpoilers.clear();
+			} else if (spoilerScope.signal.aborted) {
+				spoilerScope = lifetime(signal);
+			}
 			lastRenderedServerNow = state.serverNow;
 			lastRenderedRevs = {
 				tasks: state.revisions.tasks,
