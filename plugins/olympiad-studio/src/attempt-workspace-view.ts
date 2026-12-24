@@ -22,6 +22,7 @@ import type { TrackId } from "./domain.ts";
 import { HINT_LADDER } from "./hints.ts";
 import { mountHintPanel } from "./hint-panel-view.ts";
 import { checkIcon, pauseIcon, penIcon, playIcon, uploadIcon } from "./icon.ts";
+import { mountIaioWorkspace } from "./iaio-workspace-view.ts";
 import type { IoiDraft } from "./ioi.ts";
 import { mountIoiWorkspace } from "./ioi-workspace-view.ts";
 import { ALLOWED_DIAGRAM_MIME_TYPES, isValidCspImageSrc } from "./media.ts";
@@ -1337,7 +1338,9 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const scratchpadSection = el("section", "os-attempt-section os-scratchpad-section");
 		const scratchpadHeader = el("div", "os-attempt-section-header");
-		scratchpadHeader.append(el("h4", "os-section-heading", "Scratchpad (Markdown + LaTeX)"));
+		const scratchpadTitle = initialTask.trackId === "IAIO"
+			? "ML theory and experiment notes (Markdown + LaTeX)" : "Scratchpad (Markdown + LaTeX)";
+		scratchpadHeader.append(el("h4", "os-section-heading", scratchpadTitle));
 		const scratchpadModeSlot = el("div", "os-scratchpad-mode");
 		scratchpadHeader.append(scratchpadModeSlot);
 
@@ -1348,9 +1351,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		const scratchpadWritePane = el("div", "os-editor-pane");
 		const scratchpadTextarea = el("textarea", "os-input os-editor-textarea");
 		scratchpadTextarea.name = "attemptScratchpad";
-		scratchpadTextarea.setAttribute("aria-label", "Scratchpad (Markdown + LaTeX)");
-		scratchpadTextarea.placeholder =
-			"Work through proofs, algebraic reductions ($...$, $$...$$), and key lemmas...";
+		scratchpadTextarea.setAttribute("aria-label", scratchpadTitle);
+		scratchpadTextarea.placeholder = initialTask.trackId === "IAIO"
+			? "Derive the objective, explain model choices, and record validation splits and hyperparameters…"
+			: "Work through proofs, algebraic reductions ($...$, $$...$$), and key lemmas...";
 		scratchpadTextarea.value = initialAttempt.scratchpad;
 		scratchpadTextarea.disabled = readOnly;
 		scratchpadTextarea.readOnly = readOnly;
@@ -1846,6 +1850,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const shellRoot = el("div", "os-attempt-shell");
 		shellRoot.append(headerCard);
+		const iaio = initialTask.trackId === "IAIO" ? mountIaioWorkspace({
+			ctx, signal: shellSignal, initialAttempt, readOnly, getSnapshot,
+			defaultDirectory: initialTask.workspaceLinks?.iaioWorkspacePath,
+			flush: () => flushDirtyDraftsInternal(true),
+			publish: publishAttemptResult,
+		}) : null;
 		const ioi = initialTask.trackId === "IOI" ? mountIoiWorkspace({
 			ctx, signal: shellSignal, initialAttempt, readOnly,
 			onChange: (draft) => {
@@ -1893,8 +1903,12 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				}
 			}, { once: true });
 			mountButton(ctx.ui, attemptActionsSlot, "Submit for critique", async () => {
-				if (ioi?.running) {
+				if (ioi?.running || iaio?.running) {
 					setWorkspaceError("Wait for the local run or cancel it before submitting.");
+					return;
+				}
+				if (iaio?.unboundChanges) {
+					setWorkspaceError("Bind the updated workspace before submitting.");
 					return;
 				}
 				if (hintPanel.pending) {
@@ -1950,6 +1964,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			shellRoot.append(subpartsSection);
 		}
 		if (ioi) shellRoot.append(ioi.element);
+		if (iaio) shellRoot.append(iaio.element);
 		shellRoot.append(scratchpadSection, observationsSection, verificationSection, hintPanel.element, mediaSection);
 		contentHost.append(shellRoot);
 
@@ -1982,6 +1997,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 			renderReferenceDiagrams(task);
 			ioi?.sync(attempt, task.workspaceLinks?.ioiTestdataPath, dirtyIoiDraft);
+			iaio?.sync(attempt);
 
 			if (!scratchpadDraft.dirty && scratchpadTextarea.value !== attempt.scratchpad) {
 				scratchpadDraft.value = attempt.scratchpad;

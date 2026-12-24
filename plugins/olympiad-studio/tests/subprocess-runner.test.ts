@@ -34,15 +34,15 @@ async function assertEmptyTempRoot(tempRoot: string): Promise<void> {
 }
 
 function assertDead(pid: number): void {
+	if (process.platform === "linux") {
+		const observation = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+		if (observation.stdout.trim().startsWith("Z")) return;
+	}
 	try {
 		process.kill(pid, 0);
 	} catch (error) {
 		assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
 		return;
-	}
-	if (process.platform === "linux") {
-		const observation = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-		if (observation.stdout.trim().startsWith("Z")) return;
 	}
 	assert.fail(`Process ${pid} is still running`);
 }

@@ -290,6 +290,7 @@ export interface StartAttemptInput {
 }
 
 export type StartAttemptOutput = AttemptMutationOutput;
+export type RunIaioEvaluationOutput = AttemptMutationOutput | { cancelled: true };
 
 export interface CompleteAttemptInput {
 	attemptId: string;

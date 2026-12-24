@@ -868,6 +868,12 @@ export function buildAttemptHandoffContext(params: {
 			for (const gap of attempt.critique.logicalGaps.slice(0, 4)) {
 				gapHighlights.push(`[${gap.severity}] ${gap.location}: ${gap.description}`);
 			}
+		} else if (attempt.critique.trackId === "IAIO") {
+			const { theory, modeling, leakage, validation, experiments } = attempt.critique;
+			for (const item of theory.filter(item => item.awardedPoints < item.maxPoints).slice(0, 2)) {
+				gapHighlights.push(`${item.title} (${item.awardedPoints}/${item.maxPoints}): ${item.evidence}`);
+			}
+			gapHighlights.push(experiments, validation, leakage, modeling);
 		} else if (attempt.critique.trackId === "IOI") {
 			const { timeComplexity, spaceComplexity, edgeCases, subtaskProgress } = attempt.critique;
 			gapHighlights.push(timeComplexity, spaceComplexity, edgeCases, subtaskProgress);

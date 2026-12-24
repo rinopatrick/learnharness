@@ -1,3 +1,5 @@
+import { MAX_IAIO_RUNS } from "./iaio.ts";
+import { bindIaioWorkspace, runIaioEvaluation } from "./iaio-runner.ts";
 import { IOI_TIMING_DISCLAIMER, ioiInputsChanged, isIoiDraft, isIoiMode, type IoiRun } from "./ioi.ts";
 import { runIoiTests } from "./ioi-runner.ts";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -16,6 +18,7 @@ import {
 	createAttemptRecord,
 	hasSubmittableAttemptWork,
 	isAttemptAttachmentKind,
+	isAttemptSolvingStage,
 	isObservationKind,
 	pauseAttemptRecord,
 	recordAttemptCritique,
@@ -95,6 +98,7 @@ import type {
 	AddAttemptObservationOutput,
 	AddNodeOutput,
 	AttemptMutationOutput,
+	RunIaioEvaluationOutput,
 	CancelAttemptCritiqueOutput,
 	CancelStagedHintOutput,
 	CommitParserDraftOutput,
@@ -558,7 +562,7 @@ export function activate(
 	const unlockTokens = new Map<string, PendingSpoilerUnlockToken>();
 	const activeDraftWatchers = new Map<string, () => void>();
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
-	const inFlightIoi = new Map<string, { requestId: string; controller: AbortController }>();
+	const localRuns = new Map<string, { requestId: string; controller: AbortController }>();
 	const inFlightHints = new Set<string>();
 	const inFlightCritiques = new Set<string>();
 	const inFlightPlacement = new Set<string>();
@@ -1979,7 +1983,69 @@ export function activate(
 		}),
 	);
 
+	function requireIdleAttempt(attemptId: string) {
+		if (localRuns.has(attemptId) || inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
+			throw new Error("A local run, hint or critique is already in progress for this attempt.");
+		}
+	}
+
+	function requireIaioAttempt(attempt: AttemptRecord) {
+		if (attempt.trackId !== "IAIO" || !isAttemptSolvingStage(attempt.stage)) {
+			throw new Error("Open an active IAIO attempt first.");
+		}
+	}
+
 	unregisters.push(
+		ctx.handle("bind-iaio-workspace", async (input): Promise<AttemptMutationOutput> => {
+			assertActive();
+			const op = "bind-iaio-workspace";
+			const record = requireInputObject(input, ["attemptId", "expectedRevision", "directory", "script"], op);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", op);
+			const revision = requireExpectedRevision(record, op);
+			requireIdleAttempt(attemptId);
+			requireIaioAttempt(findAttemptAndTask(stores.loadAll(), attemptId).attempt);
+			const iaioWorkspace = await bindIaioWorkspace(record.directory, record.script ?? "");
+			assertActive();
+			requireIdleAttempt(attemptId);
+			return mutateAttempt(attemptId, revision, ({ attempt, nowIso }) => ({
+				...attempt, updatedAt: nowIso, iaioWorkspace,
+			}));
+		}),
+		ctx.handle("run-iaio-evaluation", async (input): Promise<RunIaioEvaluationOutput> => {
+			assertActive();
+			const op = "run-iaio-evaluation";
+			const record = requireInputObject(input, ["attemptId", "expectedRevision", "requestId"], op);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", op);
+			const expectedRevision = requireExpectedRevision(record, op);
+			const { requestId } = record;
+			if (!isValidCritiqueRequestId(requestId)) throw new Error("Invalid evaluation requestId.");
+			requireIdleAttempt(attemptId);
+			const current = stores.loadAll();
+			if (current.attempts.revision !== expectedRevision) {
+				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
+			}
+			const { attempt } = findAttemptAndTask(current, attemptId);
+			requireIaioAttempt(attempt);
+			if (!attempt.iaioWorkspace) throw new Error("Bind a project directory before evaluating.");
+			const controller = new AbortController();
+			localRuns.set(attemptId, { requestId, controller });
+			try {
+				const settings = current.settings.value.localVerifier ?? defaultLocalVerifierSettings();
+				const run = await runIaioEvaluation(attempt.iaioWorkspace, settings, controller.signal);
+				controller.signal.throwIfAborted();
+				assertActive();
+				return mutateAttempt(attemptId, stores.loadAll().attempts.revision, ({ attempt, nowIso }) => {
+					requireIaioAttempt(attempt);
+					const runs = [...(attempt.iaioRuns ?? []), { ...run, createdAt: nowIso }];
+					return { ...attempt, updatedAt: nowIso, iaioWorkspace: run.workspace, iaioRuns: runs.slice(-MAX_IAIO_RUNS) };
+				});
+			} catch (error) {
+				if (controller.signal.aborted) return { cancelled: true };
+				throw error;
+			} finally {
+				localRuns.delete(attemptId);
+			}
+		}),
 		ctx.handle("run-ioi-tests", async (input): Promise<AttemptMutationOutput> => {
 			assertActive();
 			const op = "run-ioi-tests";
@@ -1990,9 +2056,7 @@ export function activate(
 			if (!isIoiMode(mode) || !isValidCritiqueRequestId(requestId)) {
 				throw new Error("Invalid IOI run mode or requestId.");
 			}
-			if (inFlightIoi.has(attemptId) || inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
-				throw new Error("A local run, hint or critique is already in progress for this attempt.");
-			}
+			requireIdleAttempt(attemptId);
 			const current = stores.loadAll();
 			if (current.attempts.revision !== expectedRevision) {
 				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
@@ -2010,7 +2074,7 @@ export function activate(
 			}
 			const draft = attempt.ioiDraft;
 			const controller = new AbortController();
-			inFlightIoi.set(attemptId, { requestId, controller });
+			localRuns.set(attemptId, { requestId, controller });
 			try {
 				const cases = await runIoiTests({
 					draft: attempt.ioiDraft,
@@ -2038,18 +2102,17 @@ export function activate(
 					return { ...attempt, updatedAt: nowIso, ioiRuns: [...runs, run] };
 				});
 			} finally {
-				inFlightIoi.delete(attemptId);
+				localRuns.delete(attemptId);
 			}
 		}),
-		ctx.handle("cancel-ioi-tests", (input) => {
+		...["cancel-ioi-tests", "cancel-iaio-evaluation"].map(op => ctx.handle(op, (input) => {
 			assertActive();
-			const op = "cancel-ioi-tests";
 			const record = requireInputObject(input, ["attemptId", "requestId"], op);
-			const run = inFlightIoi.get(requireNonEmptyId(record.attemptId, "attemptId", op));
+			const run = localRuns.get(requireNonEmptyId(record.attemptId, "attemptId", op));
 			if (!run || run.requestId !== record.requestId) return { cancelled: false };
 			run.controller.abort();
 			return { cancelled: true };
-		}),
+		})),
 	);
 
 	unregisters.push(
@@ -2235,7 +2298,7 @@ export function activate(
 				requestId = `hint_${randomUUID().replace(/-/g, "")}`;
 			}
 
-			if (inFlightIoi.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
+			if (localRuns.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
 			if (inFlightCritiques.has(attemptId)) {
 				throw new Error(`Rubric critique already in progress for attempt "${attemptId}".`);
 			}
@@ -2442,7 +2505,7 @@ export function activate(
 				throw new Error("Invalid critique requestId. Use 1-96 letters, digits, underscores or hyphens.");
 			}
 			const requestId = record.requestId ?? `critique_${randomUUID()}`;
-			if (inFlightIoi.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
+			if (localRuns.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
 			if (inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
 				throw new Error(`A hint or critique is already in progress for attempt "${attemptId}".`);
 			}
@@ -2464,7 +2527,7 @@ export function activate(
 				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
 			}
 			if (!isCritiqueTrackId(task.trackId)) {
-				throw new Error("Rubric critique is only supported for IMO, IPhO and IOI.");
+				throw new Error("Unknown rubric critique Track.");
 			}
 			if (attempt.status !== "in_progress" || attempt.critique) {
 				throw new Error(`Attempt "${attemptId}" was already submitted or finalized.`);
@@ -2493,6 +2556,8 @@ export function activate(
 					throw new Error(`Attempt "${attemptId}" no longer exists.`);
 				}
 				const learnerWorkChanged =
+					JSON.stringify(latestAttempt.iaioWorkspace) !== JSON.stringify(attempt.iaioWorkspace) ||
+					JSON.stringify(latestAttempt.iaioRuns) !== JSON.stringify(attempt.iaioRuns) ||
 					JSON.stringify(latestAttempt.ioiDraft) !== JSON.stringify(attempt.ioiDraft) ||
 					JSON.stringify(latestAttempt.ioiRuns) !== JSON.stringify(attempt.ioiRuns) ||
 					latestAttempt.scratchpad !== attempt.scratchpad ||
@@ -2690,7 +2755,7 @@ export function activate(
 					}),
 			);
 			searchCoach.cancelAttemptHint(attemptId);
-			inFlightIoi.get(attemptId)?.controller.abort();
+			localRuns.get(attemptId)?.controller.abort();
 			if (inFlightCritiques.has(attemptId)) searchCoach.cancelAttemptCritique(attemptId);
 			return result;
 		}),
@@ -3823,8 +3888,8 @@ export function activate(
 		searchCoach.dispose();
 		verificationGate.dispose();
 		activeWarmupController?.abort();
-		for (const run of inFlightIoi.values()) run.controller.abort();
-		inFlightIoi.clear();
+		for (const run of localRuns.values()) run.controller.abort();
+		localRuns.clear();
 		inFlightHints.clear();
 		inFlightCritiques.clear();
 		unlockTokens.clear();

@@ -39,6 +39,28 @@ current code, current verdicts and timings, and any recorded stress
 counterexample with the coach. Review the complexity and subtask feedback,
 then edit the suggested error tags before saving your post-mortem.
 
+## IAIO local evaluation
+
+In an IAIO Attempt, enter an absolute project directory and an optional
+script path relative to it, such as `scripts/evaluate.py`. Choose **Bind
+workspace** to capture code excerpts. Write your ML theory and experiment
+notes in the Markdown and LaTeX editor.
+
+**Run Local Evaluation** runs the script in the project directory using
+the Python executable, timeout and output limits in Plugin Settings.
+Only run trusted scripts. They run with your OS permissions without a
+sandbox, even when AI Local Verifier is off. Print a JSON object of finite
+numeric metrics on the last stdout line, for example `{"accuracy":0.94,"f1":0.88}`.
+The Attempt keeps the last ten evaluations and their bounded logs.
+**Cancel run** discards an interrupted evaluation.
+
+Rebind or rerun after changing files. Review **Code excerpts for critique**
+before submitting. The snapshot samples up to six top-level Python files
+and notebooks, capped at 6,000 characters in total. **Submit for critique**
+shares those excerpts and matching local metrics with the coach alongside
+your writeup. Review the theory scores and experiment feedback, then edit
+the suggested error tags and continue in Teach or Practice.
+
 ## Development
 
 Run `npm run sdk` before installing dependencies in this directory, or run

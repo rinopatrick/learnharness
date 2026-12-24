@@ -72,9 +72,9 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-async function observeProcess(
+export async function observeProcess(
 	cwd: string,
-	input: RunLocalProcessInput & RunLocalProcessStep,
+	input: Pick<RunLocalProcessInput, "timeoutMs" | "stdoutCapBytes" | "stderrCapBytes" | "signal"> & RunLocalProcessStep,
 ): Promise<LocalProcessObservation> {
 	const { signal } = input;
 	checkAbort(signal);

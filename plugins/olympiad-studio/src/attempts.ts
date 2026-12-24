@@ -1,3 +1,4 @@
+import { isIaioWorkspace, isIaioRunList, type IaioWorkspace, type IaioRun } from "./iaio.ts";
 import { isIoiDraft, isIoiRunList, updateIoiDraft, type IoiDraft, type IoiRun } from "./ioi.ts";
 import {
 	cloneAttemptCritiqueRecord,
@@ -223,6 +224,8 @@ export interface AttemptRecordBase {
 	postmortem?: AttemptPostmortemRecord;
 	ioiDraft?: IoiDraft;
 	ioiRuns?: IoiRun[];
+	iaioWorkspace?: IaioWorkspace;
+	iaioRuns?: IaioRun[];
 	scratchpad: string;
 	notes: string;
 	observations: AttemptObservation[];
@@ -467,6 +470,8 @@ const ATTEMPT_CURRENT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	"postmortem",
 	"ioiDraft",
 	"ioiRuns",
+	"iaioWorkspace",
+	"iaioRuns",
 	"verificationObservations",
 ]);
 
@@ -624,6 +629,8 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 			: {}),
 		...(attempt.ioiDraft && { ioiDraft: structuredClone(attempt.ioiDraft) }),
 		...(attempt.ioiRuns && { ioiRuns: structuredClone(attempt.ioiRuns) }),
+		...(attempt.iaioWorkspace && { iaioWorkspace: structuredClone(attempt.iaioWorkspace) }),
+		...(attempt.iaioRuns && { iaioRuns: structuredClone(attempt.iaioRuns) }),
 		scratchpad: attempt.scratchpad,
 		notes: attempt.notes,
 		observations: attempt.observations.map(cloneObservation),
@@ -1515,10 +1522,11 @@ export function recordAttemptHint(
 export function hasSubmittableAttemptWork(
 	attempt: Pick<
 		AttemptRecord,
-		"ioiDraft" | "scratchpad" | "notes" | "observations" | "attachments" | "subpartAnswers"
+		"ioiDraft" | "iaioWorkspace" | "iaioRuns" | "scratchpad" | "notes" | "observations" | "attachments" | "subpartAnswers"
 	>,
 ): boolean {
 	if (attempt.ioiDraft?.source.trim()) return true;
+	if (attempt.iaioWorkspace?.codeSummary || attempt.iaioRuns?.length) return true;
 	if (attempt.scratchpad.trim().length > 0) return true;
 	if (attempt.notes.trim().length > 0) return true;
 	if (attempt.observations.length > 0) return true;
@@ -1556,7 +1564,7 @@ export function recordAttemptCritique(
 	}
 	if (!isCritiqueTrackId(task.trackId) || attempt.trackId !== task.trackId) {
 		throw new Error(
-			`Rubric critique is only supported for Tracks IMO, IPhO and IOI (received Track ${task.trackId}).`,
+			`Invalid critique Track ${task.trackId} for attempt ${attempt.id}.`,
 		);
 	}
 	if (attempt.status !== "in_progress") {
@@ -1603,6 +1611,8 @@ export function recordAttemptCritique(
 	if (
 		!hasSubmittableAttemptWork({
 			ioiDraft: attempt.ioiDraft,
+			iaioWorkspace: attempt.iaioWorkspace,
+			iaioRuns: attempt.iaioRuns,
 			scratchpad,
 			notes,
 			observations: attempt.observations,
@@ -2084,6 +2094,8 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 		return false;
 	}
 	if (
+		(value.iaioWorkspace !== undefined && (value.trackId !== "IAIO" || !isIaioWorkspace(value.iaioWorkspace))) ||
+		(value.iaioRuns !== undefined && (!value.iaioWorkspace || !isIaioRunList(value.iaioRuns))) ||
 		(value.ioiDraft !== undefined && (value.trackId !== "IOI" || !isIoiDraft(value.ioiDraft))) ||
 		(value.ioiRuns !== undefined && (!value.ioiDraft || !isIoiRunList(value.ioiRuns)))
 	) return false;
