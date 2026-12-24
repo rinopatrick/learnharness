@@ -1349,6 +1349,22 @@ textarea.os-input {
 	padding: 10px 12px;
 }
 
+.os-iaio pre {
+	max-height: 16rem;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.os-iaio-run {
+	overflow-wrap: anywhere;
+	padding-block: 0.5rem;
+}
+
+.os-iaio summary {
+	cursor: pointer;
+}
+
 .os-ioi .os-attempt-section-header select {
 	width: auto;
 	min-width: 8rem;

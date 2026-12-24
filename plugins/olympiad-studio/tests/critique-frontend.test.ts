@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { EditorView } from "@codemirror/view";
 import type { RequestTaskSpoilerUnlockOutput, StudioState } from "../src/protocol.ts";
@@ -39,7 +41,7 @@ const proof = {
 	suggestedErrorTags: ["proof_rigor_gap"],
 };
 
-async function start(t: TestContext, trackId: "IMO" | "IPhO" | "IOI", response: unknown) {
+async function start(t: TestContext, trackId: "IMO" | "IPhO" | "IOI" | "IAIO", response: unknown) {
 	const dataDirectory = makeTempDir();
 	const clock = new FakeClock();
 	const agentService = new FakePluginAgentService(async (turn) => {
@@ -58,15 +60,19 @@ async function start(t: TestContext, trackId: "IMO" | "IPhO" | "IOI", response: 
 		cleanupDir(dataDirectory);
 	});
 	const state = await h.callBackend<StudioState>("get-state");
-	if (trackId === "IOI") {
-		await h.callBackend("save-settings", { defaultTrack: trackId, expectedRevision: state.revisions.settings });
+	if (trackId === "IOI" || trackId === "IAIO") {
+		await h.callBackend("save-settings", {
+			defaultTrack: trackId, expectedRevision: state.revisions.settings,
+			...(trackId === "IAIO" && { localVerifier: { pythonExecutable: process.execPath } }),
+		});
 	}
 	const topic = state.syllabi[trackId][0]!;
 	await h.callBackend("create-task", {
 		trackId,
 		tier: topic.tier,
-		title: { IMO: "Bound the sum", IPhO: "Oscillator", IOI: "Distinct values" }[trackId],
-		statement: { IMO: "Prove the bound and find equality.", IPhO: "Study an oscillator.", IOI: "Count distinct values." }[trackId],
+		title: { IMO: "Bound the sum", IPhO: "Oscillator", IOI: "Distinct values", IAIO: "Classify" }[trackId],
+		statement: { IMO: "Prove the bound and find equality.", IPhO: "Study an oscillator.", IOI: "Count distinct values.", IAIO: "Estimate risk." }[trackId],
+		...(trackId === "IAIO" && { workspaceLinks: { iaioWorkspacePath: dataDirectory } }),
 		syllabusNodeIds: [topic.id],
 		sourceKind: "curated_external",
 		originFormat: "manual",
@@ -82,8 +88,54 @@ async function start(t: TestContext, trackId: "IMO" | "IPhO" | "IOI", response: 
 	switchSection(h.app, "tasks");
 	clickButton(h.app, "Start Solo Attempt");
 	await settleUi();
-	return { ...h, clock, topic };
+	return { ...h, clock, topic, dataDirectory };
 }
+
+test("IAIO binds a folder, cancels and reruns locally, then displays combined feedback and opens both drafts", async t => {
+	const h = await start(t, "IAIO", {
+		theory: [{ title: "Risk", awardedPoints: 2, maxPoints: 3, evidence: "Check independence." }],
+		summary: "Refine your split.", modeling: "Explain assumptions.", leakage: "Fit on train only.",
+		validation: "Stratify folds.", experiments: "Record the seed.", suggestedOutcome: "partial",
+		suggestedErrorTags: ["missing_lemma", "experiment_metric_flaw", "implementation_bug"],
+	});
+	const input = (name: string) => h.app.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+	assert.equal(input("iaioDirectory").value, h.dataDirectory);
+	assert.match(h.app.textContent!, /ML theory.*experiment notes/);
+	setFieldValue(input("attemptScratchpad"), "Derive $R$ with a held-out split.");
+	const script = path.join(h.dataDirectory, "evaluate.js");
+	fs.writeFileSync(script, 'require("node:fs").writeFileSync("started", "1"); setInterval(() => {}, 1000)');
+	setFieldValue(input("iaioScript"), "evaluate.js");
+	clickButton(h.app, "Bind workspace");
+	await waitFor(() => !findButton(h.app, "Run Local Evaluation").disabled, "workspace bound");
+	assert.ok(!fs.existsSync(path.join(h.dataDirectory, "started")));
+	clickButton(h.app, "Run Local Evaluation");
+	await waitFor(() => fs.existsSync(path.join(h.dataDirectory, "started")), "script started");
+	clickButton(h.app, "Cancel run");
+	await waitFor(() => h.app.textContent!.includes("Run cancelled"), "evaluation cancelled");
+	fs.writeFileSync(script, 'console.log(JSON.stringify({accuracy:0.857}))');
+	clickButton(h.app, "Run Local Evaluation");
+	await waitFor(() => h.app.textContent!.includes("accuracy: 0.857"), "local readout");
+	assert.equal(h.agents.sendCalls.length, 0);
+	clickButton(h.app, "Submit for critique");
+	await waitFor(() => !!h.app.querySelector(".os-critique"), "IAIO critique");
+	const review = h.app.querySelector(".os-critique")!.textContent!;
+	for (const text of ["2 / 3", "Check independence.", "Explain assumptions.", "Fit on train only.",
+		"Stratify folds.", "Record the seed.", "Local metrics"]) assert.ok(review.includes(text), text);
+	clickButton(h.app, "Save post-mortem");
+	await waitFor(() => !!h.app.querySelector(".os-postmortem-saved"), "IAIO post-mortem");
+	const tags = h.app.querySelector(".os-postmortem-saved")!.textContent!;
+	for (const label of ["Missing lemma", "Experiment / metric flaw", "Implementation bug"]) assert.ok(tags.includes(label));
+	clickButton(h.app, "Continue in Teach");
+	clickButton(h.app, "Continue in Practice");
+	await settleUi();
+	assert.deepEqual(h.drafts.map(d => d.mode), ["teach", "practice"]);
+	for (const draft of h.drafts) {
+		assert.match(draft.text, /Record the seed/);
+		assert.match(draft.text, /Check independence/);
+		assert.ok(!draft.text.includes(h.dataDirectory));
+	}
+	assertNoSecretsInDomOrRpc(h.document, h.calls);
+});
 
 test("submits the latest proof, shows an alternative strategy, milestones and gaps, and freezes the work", async (t) => {
 	const h = await start(t, "IMO", proof);

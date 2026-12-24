@@ -120,7 +120,7 @@ export function mountSettingsView(
 
 	const generalSection = el("section", "os-settings-section");
 	const verifierNotice = el("p", "os-local-verifier-notice",
-		`${LOCAL_VERIFIER_NON_SANDBOX_NOTICE} IOI runs use the same executables and limits when you click Run, even with the AI verifier off.`);
+		`${LOCAL_VERIFIER_NON_SANDBOX_NOTICE} IOI and IAIO runs use the same executables and limits when you click Run, even with the AI verifier off.`);
 	verifierNotice.setAttribute("role", "note");
 	const settingsRowsHost = el("div", "os-settings-rows");
 	generalSection.append(verifierNotice, settingsRowsHost);
