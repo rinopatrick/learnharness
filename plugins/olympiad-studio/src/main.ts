@@ -311,7 +311,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 					options: [
 						{ value: "syllabus", label: "Syllabus" },
 						{ value: "tasks", label: "Task Bank" },
-						{ value: "attempt", label: "Solo Attempt" },
+						{ value: "attempt", label: "Attempt" },
 					],
 					onChange: (value) => {
 						if (signal.aborted) return;
@@ -388,13 +388,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 			signal,
 			onOpenImport: () => openImport(),
 			onResumeDraft: (draftId) => openImport(draftId),
-			beforeStartAttempt: () => attemptWorkspace.flushDirtyDrafts(),
+			beforeStartAttempt: () => attemptWorkspace.flushDirtyDrafts(true),
 			onOpenAttempt: (attemptId) => {
 				if (signal.aborted) return;
 				activeSection = "attempt";
 				setActionError("");
-				applySectionVisibility();
 				attemptWorkspace.openAttempt(attemptId);
+				applySectionVisibility();
 			},
 		});
 		tasksSection.append(taskBank.element);
@@ -1167,10 +1167,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
 				setActionError("");
 				return;
 			}
+			const resume = !currentState && state.attempts.find(a => a.contest?.status === "active" && a.contest.selectedAt);
+			if (resume) activeSection = "attempt";
 			currentState = state;
 			recovery.hide();
 			workspace.hidden = false;
 			render();
+			if (resume) attemptWorkspace.openAttempt(resume.id);
 		}, signal);
 
 		return () => {

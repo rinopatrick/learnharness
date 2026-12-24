@@ -9,6 +9,31 @@ your core Knowledge graph without modifying core records or calling any model.
 All writable records persist atomically inside `<learning data>/core-plugin-data/olympiad-studio/`.
 Corrupt or unsupported store files surface a recovery error instead of resetting saved data.
 
+## Mock Contest
+
+In **Task Bank**, choose **Mock Contest** and select two to four imported
+Tasks from one Track. Finish any open Attempt on those Tasks first.
+The shared timer defaults to 270 minutes for IMO and 300 for the other
+Tracks. You can set a duration from 5 to 600 whole minutes.
+
+After you choose **Start contest**, the clock runs even when you close
+the app. Time away counts toward the selected Task. Switch Tasks to save
+your work and move the clock to the next Task. Bind an IAIO workspace
+before closing the app to keep its project settings. You cannot pause
+the clock, request hints, or reveal solutions during the contest.
+
+**Submit contest** or the deadline freezes your work and starts a coach
+critique for each Task. If time runs out while the app is closed, reopen
+the contest to start grading. **Retry grading** skips saved critiques.
+**Abort contest** keeps drafts in the Attempt Ledger, skips grading, and
+leaves readiness and due Re-attempts unchanged.
+
+The scorecard shows points for IMO and IPhO, Tasks solved for IOI, and
+theory points alongside experiment feedback for IAIO. Unanswered Tasks
+earn zero credit. Review each Task to edit error tags and schedule a
+Re-attempt. Use the contest post-mortem to open an editable **Teach** or
+**Practice** draft about your pacing and priority gaps.
+
 ## IOI local runs
 
 Set the Python 3 and g++ executable paths, timeout and output limits in Plugin
