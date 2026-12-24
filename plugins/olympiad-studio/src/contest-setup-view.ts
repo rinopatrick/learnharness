@@ -2,6 +2,7 @@ import {
 	MAX_NODE_SOLO_MINUTES, MIN_NODE_SOLO_MINUTES, isValidNodeSoloMinutes, type TrackId,
 } from "./domain.ts";
 import type { ContestOutput } from "./protocol.ts";
+import { TASK_PROVENANCE_LABELS } from "./tasks.ts";
 import type { TaskBankViewDeps } from "./task-bank-view.ts";
 import { createTrackSelect, el, mountButton, openStudioDialog, wrapField } from "./ui-helpers.ts";
 
@@ -66,6 +67,9 @@ export function openContestSetup(deps: TaskBankViewDeps, initialTrack: TrackId):
 				const row = el("label", "os-checkbox-label");
 				row.append(input, el("span", undefined, task.title), el("span", "os-muted",
 					task.solutionViewedAt ? `${task.tier} · Solution viewed` : task.tier));
+				if (task.provenance === "ungrounded") {
+					row.append(el("span", "os-pill os-pill-ungrounded", TASK_PROVENANCE_LABELS[task.provenance]));
+				}
 				tasks.append(row);
 				choices.push(input);
 			}

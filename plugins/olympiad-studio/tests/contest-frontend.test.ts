@@ -8,7 +8,7 @@ import {
 	findButton, makeTempDir, setFieldValue, settleUi, switchSection, waitFor,
 } from "./coach-ui-fixture.ts";
 
-async function setup(t: TestContext, count = 2, trackId: TrackId = "IMO") {
+async function setup(t: TestContext, count = 2, trackId: TrackId = "IMO", ungroundedTask?: number) {
 	const dataDirectory = makeTempDir();
 	const clock = new FakeClock();
 	const agentService = new FakePluginAgentService(async turn => {
@@ -37,7 +37,7 @@ async function setup(t: TestContext, count = 2, trackId: TrackId = "IMO") {
 		await h.callBackend("create-task", {
 			trackId, tier: "T3", title: `Proof ${i}`, statement: `Prove claim ${i}.`,
 			sourceKind: "curated_external", originFormat: "manual",
-			spoilerVault: { markingScheme: SECRET_MARKING_SCHEME },
+			...(i !== ungroundedTask && { spoilerVault: { markingScheme: SECRET_MARKING_SCHEME } }),
 			expectedRevision: state.revisions.tasks,
 		});
 	}
@@ -95,6 +95,24 @@ test("Mock Contest setup filters by track, applies duration presets and allows t
 	assert.equal(choices()[4]?.disabled, true);
 	toggle(0);
 	assert.equal(choices()[4]?.disabled, false);
+});
+
+test("tasks without official solutions are marked in contest setup and while solving", async t => {
+	const { h, dialog, choices, toggle } = await setup(t, 2, "IMO", 1);
+	const label = "Ungrounded (AI-derived)";
+	assert.ok(choices()[0]!.closest("label")!.textContent!.includes(label));
+	assert.ok(!choices()[1]!.closest("label")!.textContent!.includes(label));
+	toggle(0);
+	toggle(1);
+	clickButton(dialog, "Start contest");
+	const header = () => h.app.querySelector(".os-attempt-header")?.textContent;
+	await waitFor(() => !!header()?.includes("Proof 1"), "first task");
+	assert.ok(header()!.includes(label));
+	const switcher = h.app.querySelector<HTMLSelectElement>('[aria-label="Switch contest task"]')!;
+	setFieldValue(switcher, switcher.options[1]!.value);
+	await waitFor(() => !!header()?.includes("Proof 2"), "second task");
+	assert.ok(!header()!.includes(label));
+	assert.equal(h.agents.sendCalls.length, 0);
 });
 
 test("switching and reopening keeps drafts and the shared clock, locks hints and spoilers, and abort skips grading", async t => {

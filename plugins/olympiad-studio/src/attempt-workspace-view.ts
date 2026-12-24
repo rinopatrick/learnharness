@@ -39,7 +39,7 @@ import type {
 } from "./protocol.ts";
 import { openSketchPadDialog } from "./sketch-pad.ts";
 import { startPendingVerificationWatch } from "./verification-approval-dialog.ts";
-import type { PublicTaskView, TaskSubpart } from "./tasks.ts";
+import { TASK_PROVENANCE_LABELS, type PublicTaskView, type TaskSubpart } from "./tasks.ts";
 import {
 	createClientRequestId,
 	el,
@@ -814,6 +814,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				formatAttemptProvenanceBadge(attempt),
 				attempt.timer.strictTimed ? "Strict Timed" : "Flexible",
 			];
+			if (attempt.contest && task.provenance === "ungrounded") texts.push(TASK_PROVENANCE_LABELS[task.provenance]);
 			const key = texts.join("|");
 			if (key === lastBadgesKey) return;
 			lastBadgesKey = key;
