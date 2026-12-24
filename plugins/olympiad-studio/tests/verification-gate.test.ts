@@ -137,6 +137,26 @@ test("confirm mode publishes the exact command and waits for approve or deny", a
 		assert.equal(approved.approval, "approved");
 		assert.equal(approved.spawned, true);
 		assert.equal(approved.process?.stdout, "ok");
+
+		const original = settings.localVerifier;
+		for (const change of [{ pythonExecutable: "different" }, { timeoutMs: 2_000 }]) {
+			settings.localVerifier = original;
+			const stale = gate.requestRun(
+				{
+					owner: { kind: "attempt", attemptId: "att_confirm", phase: "critique" },
+					runtime: "python",
+					script: "process.stdout.write('ok')",
+					purpose: "verify after a settings change",
+				},
+				new AbortController().signal,
+			);
+			const request = gate.pending();
+			assert.ok(request);
+			settings.localVerifier = { ...original, ...change };
+			gate.approve(request.approvalId);
+			await assert.rejects(stale, /settings changed/);
+			assert.equal(gate.spawnCount(), 1);
+		}
 	} finally {
 		gate.dispose();
 		await rm(tempRoot, { recursive: true, force: true });

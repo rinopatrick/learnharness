@@ -364,6 +364,31 @@ test("confirm mode pauses until approve, records denial without spawning, and ca
 	assert.equal(afterCancel.attempts.find((entry) => entry.id === cancelStart.attemptId)?.critique, undefined);
 });
 
+test("turning verification off invalidates a pending approval before it can launch", async (t) => {
+	const { call } = setup(t, async (turn) => {
+		const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+		await turn.callTool("read_task_grounding", { attemptId });
+		await turn.callTool("read_learner_work", { attemptId });
+		await turn.callTool("run_local_verification", {
+			attemptId, runtime: "python", script: "process.stdout.write('ran')", purpose: "check",
+		});
+		return imoResponse;
+	});
+	await enableVerifier(call, "confirm");
+	const { attemptId, expectedRevision } = await startGroundedImo(call);
+	const critique = call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
+		attemptId, expectedRevision, scratchpad: "Proof by descent.",
+	});
+	const { approvalId } = await waitForPending(call);
+	const state = await call<StudioState>("get-state");
+	await call("save-settings", { localVerifier: { enabled: false }, expectedRevision: state.revisions.settings });
+	await call("approve-local-verification", { approvalId });
+	const result = await critique;
+	assert.equal(result.attempt.verificationObservations[0]?.spawned, false);
+	assert.equal(result.attempt.verificationObservations[0]?.approval, "refused_off");
+	assert.equal(result.critique.localVerification, "disabled");
+});
+
 test("generate-warmup-task mints spoiler-locked AI-generated T1-T2 tasks for every Track and rejects T3-T5", async (t) => {
 	let completeCalls = 0;
 	const { call } = setup(t, async () => "unused", {
