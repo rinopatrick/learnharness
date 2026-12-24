@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import type {
+	AttemptMutationOutput, CreateTaskOutput, StartAttemptOutput, StudioState,
+} from "../src/protocol.ts";
+import { cleanupDir, createHarness, FakeClock, makeTempDir } from "./coach-harness.ts";
+
+async function fixture(t: TestContext, executable = process.execPath) {
+	const dataDirectory = makeTempDir();
+	const directory = path.join(dataDirectory, "my project");
+	fs.mkdirSync(directory);
+	const h = createHarness({ dataDirectory, clock: new FakeClock() });
+	t.after(async () => {
+		await h.deactivate();
+		cleanupDir(dataDirectory);
+	});
+	const state = await h.call<StudioState>("get-state");
+	await h.call("save-settings", {
+		localVerifier: { pythonExecutable: executable, timeoutMs: 1000, stdoutCapBytes: 1024, stderrCapBytes: 1024 },
+		expectedRevision: state.revisions.settings,
+	});
+	const task = await h.call<CreateTaskOutput>("create-task", {
+		trackId: "IAIO", tier: "T3", title: "Validation", statement: "Estimate F1.",
+		sourceKind: "curated_external", originFormat: "manual", expectedRevision: state.revisions.tasks,
+	});
+	const { attempt } = await h.call<StartAttemptOutput>("start-attempt", {
+		taskId: task.task.id, expectedRevision: task.state.revisions.attempts,
+	});
+	const attemptId = attempt.id;
+	async function invoke(operation: string, fields: object) {
+		const current = await h.call<StudioState>("get-state");
+		return h.call<AttemptMutationOutput>(operation, {
+			attemptId, expectedRevision: current.revisions.attempts, ...fields,
+		});
+	}
+	return {
+		...h, directory, dataDirectory, attemptId,
+		bind: (script = "", folder = directory) => invoke("bind-iaio-workspace", { directory: folder, script }),
+		run: () => invoke("run-iaio-evaluation", { requestId: "eval_1" }),
+		write: (source: string) => fs.writeFileSync(path.join(directory, "eval.js"), source),
+	};
+}
+
+test("binding alone never executes code, local metrics and bounded logs survive reload without AI", async (t) => {
+	const h = await fixture(t);
+	h.write(`require("node:fs").writeFileSync("marker", "ran");
+		console.error("x".repeat(2048));
+		console.log("Epoch 1");
+		console.log(JSON.stringify({metrics:{accuracy:0.9, F1:0, custom_score:-1.2}}))`);
+	await h.bind();
+	await assert.rejects(h.run(), /script/i);
+	await h.bind("eval.js");
+	assert.equal(fs.existsSync(path.join(h.directory, "marker")), false);
+	const { attempt } = await h.run();
+	assert.equal(fs.readFileSync(path.join(h.directory, "marker"), "utf8"), "ran");
+	const first = attempt.iaioRuns![0]!;
+	assert.deepEqual(first.metrics, { accuracy: 0.9, F1: 0, custom_score: -1.2 });
+	assert.equal(first.process.stderr.length, 1024);
+	assert.ok(first.process.stderrTruncated);
+	h.write('console.log(JSON.stringify({loss:0.04}))');
+	await h.run();
+	assert.equal(h.agents.sendCalls.length, 0);
+	const reopened = createHarness({ dataDirectory: h.dataDirectory, clock: new FakeClock() });
+	t.after(() => reopened.deactivate());
+	const stored = (await reopened.call<StudioState>("get-state")).attempts[0]!;
+	assert.deepEqual(stored.iaioRuns?.map(run => run.metrics), [first.metrics, { loss: 0.04 }]);
+	assert.equal(stored.iaioWorkspace?.directory, h.directory);
+});
+
+test("rejects missing paths, traversal and a script replaced by an escaping symlink", async (t) => {
+	const h = await fixture(t);
+	await assert.rejects(h.bind("", path.join(h.directory, "missing")), /directory/i);
+	await assert.rejects(h.bind("", "relative"), /absolute/i);
+	await assert.rejects(h.bind("../outside.js"), /relative|inside/i);
+	await assert.rejects(h.bind(path.join(h.directory, "eval.js")), /relative/i);
+	await assert.rejects(h.bind("missing.js"), /script/i);
+	h.write("console.log(1)");
+	await h.bind("eval.js");
+	fs.unlinkSync(path.join(h.directory, "eval.js"));
+	await assert.rejects(h.run(), /script/i);
+	if (process.platform !== "win32") {
+		const outside = path.join(h.dataDirectory, "outside.js");
+		fs.writeFileSync(outside, "throw Error()");
+		fs.symlinkSync(outside, path.join(h.directory, "eval.js"));
+		await assert.rejects(h.run(), /inside|symlink/i);
+	}
+});
+
+test("reports missing runtimes, datasets, invalid metrics, truncation and timeout", async (t) => {
+	const missing = await fixture(t, "missing-iaio-runtime");
+	missing.write("");
+	await missing.bind("eval.js");
+	assert.match((await missing.run()).attempt.iaioRuns![0]!.diagnostic, /runtime/i);
+	const h = await fixture(t);
+	h.write('console.error("dataset not found"); process.exit(1)');
+	await h.bind("eval.js");
+	const last = async () => (await h.run()).attempt.iaioRuns!.at(-1)!;
+	assert.match((await last()).process.stderr, /dataset not found/);
+	h.write('console.log(JSON.stringify({loss:"NaN"}))');
+	assert.match((await last()).diagnostic, /JSON/);
+	h.write('console.log("x".repeat(2048))');
+	assert.match((await last()).diagnostic, /truncat/i);
+	h.write('setInterval(() => {}, 100)');
+	assert.equal((await last()).process.status, "timed_out");
+});
+
+test("only the matching request can cancel an active evaluation and no partial metrics are saved", async (t) => {
+	const h = await fixture(t);
+	h.write('require("node:fs").writeFileSync("started", "yes"); setInterval(() => {}, 100)');
+	await h.bind("eval.js");
+	const pending = assert.rejects(h.run(), { name: "AbortError" });
+	for (let i = 0; i < 100 && !fs.existsSync(path.join(h.directory, "started")); i++) await wait(10);
+	assert.ok(fs.existsSync(path.join(h.directory, "started")));
+	await assert.rejects(h.run(), /already in progress/);
+	const cancel = (requestId: string) => h.call("cancel-iaio-evaluation", { attemptId: h.attemptId, requestId });
+	assert.deepEqual(await cancel("other"), { cancelled: false });
+	assert.deepEqual(await cancel("eval_1"), { cancelled: true });
+	await pending;
+	assert.equal((await h.call<StudioState>("get-state")).attempts[0]!.iaioRuns, undefined);
+});
