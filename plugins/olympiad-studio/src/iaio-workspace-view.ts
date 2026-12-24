@@ -2,7 +2,7 @@ import type { PluginFrontendContext } from "learnharness-plugin-api";
 import type { AttemptRecord } from "./attempts.ts";
 import { IAIO_LIMITS, matchesWorkspace, type IaioRun, type IaioWorkspace } from "./iaio.ts";
 import { MAX_WORKSPACE_PATH_LENGTH } from "./media.ts";
-import type { AttemptMutationOutput, StudioState } from "./protocol.ts";
+import type { AttemptMutationOutput, RunIaioEvaluationOutput, StudioState } from "./protocol.ts";
 import { createClientRequestId, el, errorMessage, mountButton, wrapField } from "./ui-helpers.ts";
 
 function renderRun(run: IaioRun, binding: IaioWorkspace | undefined, latest: boolean) {
@@ -114,7 +114,7 @@ export function mountIaioWorkspace(options: {
 			const state = options.getSnapshot();
 			if (!state) throw new Error("Olympiad Studio state is not loaded.");
 			const input = { attemptId: initialAttempt.id, expectedRevision: state.revisions.attempts };
-			let result: AttemptMutationOutput;
+			let result: RunIaioEvaluationOutput;
 			if (action === "binding") {
 				result = await ctx.call<AttemptMutationOutput>("bind-iaio-workspace", {
 					...input, directory: directory.value.trim(), script: script.value.trim(),
@@ -122,9 +122,13 @@ export function mountIaioWorkspace(options: {
 			} else {
 				if (!matchesBinding()) throw new Error("Bind the updated workspace first.");
 				requestId = createClientRequestId("iaio");
-				result = await ctx.call<AttemptMutationOutput>("run-iaio-evaluation", { ...input, requestId });
+				result = await ctx.call<RunIaioEvaluationOutput>("run-iaio-evaluation", { ...input, requestId });
 			}
 			if (!signal.aborted) {
+				if ("cancelled" in result) {
+					status.textContent = "Run cancelled.";
+					return;
+				}
 				options.publish(result);
 				status.textContent = action === "binding" ? "Workspace bound." : "Evaluation finished.";
 			}

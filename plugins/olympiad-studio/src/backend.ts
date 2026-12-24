@@ -98,6 +98,7 @@ import type {
 	AddAttemptObservationOutput,
 	AddNodeOutput,
 	AttemptMutationOutput,
+	RunIaioEvaluationOutput,
 	CancelAttemptCritiqueOutput,
 	CancelStagedHintOutput,
 	CommitParserDraftOutput,
@@ -2010,7 +2011,7 @@ export function activate(
 				...attempt, updatedAt: nowIso, iaioWorkspace,
 			}));
 		}),
-		ctx.handle("run-iaio-evaluation", async (input): Promise<AttemptMutationOutput> => {
+		ctx.handle("run-iaio-evaluation", async (input): Promise<RunIaioEvaluationOutput> => {
 			assertActive();
 			const op = "run-iaio-evaluation";
 			const record = requireInputObject(input, ["attemptId", "expectedRevision", "requestId"], op);
@@ -2038,6 +2039,9 @@ export function activate(
 					const runs = [...(attempt.iaioRuns ?? []), { ...run, createdAt: nowIso }];
 					return { ...attempt, updatedAt: nowIso, iaioWorkspace: run.workspace, iaioRuns: runs.slice(-MAX_IAIO_RUNS) };
 				});
+			} catch (error) {
+				if (controller.signal.aborted) return { cancelled: true };
+				throw error;
 			} finally {
 				localRuns.delete(attemptId);
 			}

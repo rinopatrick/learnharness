@@ -149,13 +149,13 @@ test("only the matching request can cancel an active evaluation and no partial m
 	const h = await fixture(t);
 	h.write('require("node:fs").writeFileSync("started", "yes"); setInterval(() => {}, 100)');
 	await h.bind("eval.js");
-	const pending = assert.rejects(h.run(), { name: "AbortError" });
+	const pending = h.run();
 	for (let i = 0; i < 100 && !fs.existsSync(path.join(h.directory, "started")); i++) await wait(10);
 	assert.ok(fs.existsSync(path.join(h.directory, "started")));
 	await assert.rejects(h.run(), /already in progress/);
 	const cancel = (requestId: string) => h.call("cancel-iaio-evaluation", { attemptId: h.attemptId, requestId });
 	assert.deepEqual(await cancel("other"), { cancelled: false });
 	assert.deepEqual(await cancel("eval_1"), { cancelled: true });
-	await pending;
+	assert.deepEqual(await pending, { cancelled: true });
 	assert.equal((await h.call<StudioState>("get-state")).attempts[0]!.iaioRuns, undefined);
 });
