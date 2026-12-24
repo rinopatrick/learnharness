@@ -224,6 +224,95 @@ function assertNoSpoilerLeak(payload: unknown): void {
 }
 
 describe("Olympiad Studio Solo Attempt backend RPCs", () => {
+	test("IOI saves code and samples with notes and timer without using any AI service", async (t) => {
+		const dataDirectory = makeTempDir();
+		const clock = new FakeClock(T0_ISO);
+		const first = createHarness({ dataDirectory, clock });
+		t.after(() => cleanupDir(dataDirectory));
+		const { call } = first;
+		const initial = await call<StudioState>("get-state");
+		const created = await call<CreateTaskOutput>("create-task", {
+			title: "Echo", statement: "Echo one line.", trackId: "IOI", tier: "T3",
+			sourceKind: "curated_external", originFormat: "markdown",
+			workspaceLinks: { ioiTestdataPath: dataDirectory },
+			expectedRevision: initial.revisions.tasks,
+		});
+		const started = await call<StartAttemptOutput>("start-attempt", {
+			taskId: created.task.id, expectedRevision: created.state.revisions.attempts,
+		});
+		const attemptId = started.attempt.id;
+		const expectedRevision = started.state.revisions.attempts;
+		const ioiDraft = {
+			language: "python", source: "process.stdin.pipe(process.stdout)",
+			samples: [{ input: "42", expected: "42" }, { input: "0", expected: "1" }],
+		};
+		await assert.rejects(call("save-attempt-draft", {
+			attemptId, expectedRevision, ioiDraft: { ...ioiDraft, language: "shell" },
+		}), /ioiDraft/);
+		await call("save-attempt-draft", {
+			attemptId, expectedRevision, ioiDraft, notes: "Try zero", scratchpad: "constant space",
+		});
+		await first.deactivate();
+		clock.advanceMinutes(5);
+		const second = createHarness({ dataDirectory, clock });
+		t.after(second.deactivate);
+		const restored = await second.call<GetAttemptOutput>("get-attempt", { attemptId });
+		assert.deepEqual(restored.attempt.ioiDraft, ioiDraft);
+		assert.equal(restored.attempt.notes, "Try zero");
+		assert.equal(restored.attempt.scratchpad, "constant space");
+		assert.equal(restored.timerSnapshot.activeTimeMs, 5 * MINUTE_MS);
+
+		const configured = await second.call<StudioState>("get-state");
+		assert.equal(configured.settings.localVerifier?.enabled, false);
+		await second.call("save-settings", {
+			localVerifier: { pythonExecutable: process.execPath },
+			expectedRevision: configured.revisions.settings,
+		});
+		const run = (mode: string, revision: number) => second.call<AttemptMutationOutput>("run-ioi-tests", {
+			attemptId, mode, requestId: "test_run", expectedRevision: revision,
+			expectedTasksRevision: created.state.revisions.tasks,
+		});
+		const running = run("sample", restored.attemptsRevision);
+		await second.call("save-attempt-draft", {
+			attemptId, expectedRevision: restored.attemptsRevision, notes: "Remember empty input",
+		});
+		const sample = await running;
+		assert.equal(sample.attempt.notes, "Remember empty input");
+		assert.deepEqual(sample.attempt.ioiRuns?.[0]?.cases.map((c) => c.passed), [true, false]);
+		await assert.rejects(run("sample", restored.attemptsRevision), VersionConflictError);
+		fs.writeFileSync(path.join(dataDirectory, "01.in"), "12\n");
+		fs.writeFileSync(path.join(dataDirectory, "01.ans"), "12");
+		const local = await run("local", sample.state.revisions.attempts);
+		assert.equal(local.attempt.ioiRuns?.[1]?.cases[0]?.passed, true);
+		assert.ok(local.attempt.ioiRuns?.every((r) => r.cases.every((c) => c.elapsedMs > 0)));
+		const revised = await second.call<AttemptMutationOutput>("save-attempt-draft", {
+			attemptId, expectedRevision: local.state.revisions.attempts,
+			ioiDraft: { ...ioiDraft, samples: [{ input: "", expected: "" }] },
+		});
+		assert.deepEqual(revised.attempt.ioiRuns?.map((r) => r.stale), [true, false]);
+		const changed = await second.call<AttemptMutationOutput>("save-attempt-draft", {
+			attemptId, expectedRevision: revised.state.revisions.attempts,
+			ioiDraft: { ...ioiDraft, source: "setInterval(() => {}, 1000)" },
+		});
+		const pending = run("sample", changed.state.revisions.attempts);
+		const cancelled = (requestId: string) => second.call<{ cancelled: boolean }>(
+			"cancel-ioi-tests", { attemptId, requestId },
+		);
+		await assert.rejects(run("sample", changed.state.revisions.attempts), /in progress/);
+		assert.equal((await cancelled("wrong_id")).cancelled, false);
+		assert.equal((await cancelled("test_run")).cancelled, true);
+		await assert.rejects(pending, { name: "AbortError" });
+		const saved = await second.call<GetAttemptOutput>("get-attempt", { attemptId });
+		assert.equal(saved.attemptsRevision, changed.state.revisions.attempts);
+		assert.deepEqual(saved.attempt.ioiRuns?.map((r) => r.stale), [true, true]);
+		assert.match(saved.attempt.ioiRuns![0]!.disclaimer, /machine-dependent.*Online Judge.*TL\/ML/);
+		assert.deepEqual(fs.readdirSync(path.join(dataDirectory, "local-verifier-runs")), []);
+		await second.call("update-task", {
+			taskId: created.task.id, expectedRevision: created.state.revisions.tasks, workspaceLinks: null,
+		});
+		await assert.rejects(run("stress", saved.attemptsRevision), VersionConflictError);
+	});
+
 	test("enters silent solo stage with zero AI calls, enforces provenance and single active attempt per task, and never leaks spoilerVault", async () => {
 		const dataDir = makeTempDir();
 		const clock = new FakeClock(T0_ISO);

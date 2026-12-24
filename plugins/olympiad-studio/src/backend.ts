@@ -1,3 +1,5 @@
+import { IOI_TIMING_DISCLAIMER, ioiInputsChanged, isIoiDraft, isIoiMode, type IoiRun } from "./ioi.ts";
+import { runIoiTests } from "./ioi-runner.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import type {
 	PluginBackendContext,
@@ -277,7 +279,10 @@ function requireExpectedRevision(record: Record<string, unknown>, operation: str
 }
 
 function parseAttemptWork(record: Record<string, unknown>, operation: string) {
-	const { scratchpad, notes, subpartAnswers } = record;
+	const { ioiDraft, scratchpad, notes, subpartAnswers } = record;
+	if (ioiDraft !== undefined && !isIoiDraft(ioiDraft)) {
+		throw new Error(`Invalid input for "${operation}": invalid ioiDraft.`);
+	}
 	if (scratchpad !== undefined && typeof scratchpad !== "string") {
 		throw new Error(`Invalid input for "${operation}": scratchpad must be a string.`);
 	}
@@ -287,7 +292,7 @@ function parseAttemptWork(record: Record<string, unknown>, operation: string) {
 	if (subpartAnswers !== undefined && !Array.isArray(subpartAnswers)) {
 		throw new Error(`Invalid input for "${operation}": subpartAnswers must be an array.`);
 	}
-	return { scratchpad, notes, subpartAnswers: subpartAnswers as SubpartAnswerPatch[] | undefined };
+	return { ioiDraft, scratchpad, notes, subpartAnswers: subpartAnswers as SubpartAnswerPatch[] | undefined };
 }
 
 function findAttemptAndTask(current: LoadedOlympiadStores, attemptId: string) {
@@ -553,6 +558,7 @@ export function activate(
 	const unlockTokens = new Map<string, PendingSpoilerUnlockToken>();
 	const activeDraftWatchers = new Map<string, () => void>();
 	const inFlightDraftStarts = new Map<string, Promise<StartParserDraftOutput>>();
+	const inFlightIoi = new Map<string, { requestId: string; controller: AbortController }>();
 	const inFlightHints = new Set<string>();
 	const inFlightCritiques = new Set<string>();
 	const inFlightPlacement = new Set<string>();
@@ -1974,11 +1980,84 @@ export function activate(
 	);
 
 	unregisters.push(
+		ctx.handle("run-ioi-tests", async (input): Promise<AttemptMutationOutput> => {
+			assertActive();
+			const op = "run-ioi-tests";
+			const record = requireInputObject(input, ["attemptId", "expectedRevision", "expectedTasksRevision", "requestId", "mode"], op);
+			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", op);
+			const expectedRevision = requireExpectedRevision(record, op);
+			const { mode, requestId } = record;
+			if (!isIoiMode(mode) || !isValidCritiqueRequestId(requestId)) {
+				throw new Error("Invalid IOI run mode or requestId.");
+			}
+			if (inFlightIoi.has(attemptId) || inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
+				throw new Error("A local run, hint or critique is already in progress for this attempt.");
+			}
+			const current = stores.loadAll();
+			if (current.attempts.revision !== expectedRevision) {
+				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
+			}
+			const { attempt, task } = findAttemptAndTask(current, attemptId);
+			if (task.trackId !== "IOI" || attempt.trackId !== "IOI" ||
+				(attempt.stage !== "solo" && attempt.stage !== "hinting") || !attempt.ioiDraft) {
+				throw new Error("Save code in an active IOI attempt before running tests.");
+			}
+			if (mode !== "sample") {
+				const expectedTasks = requireRevisionField(record, "expectedTasksRevision", op);
+				if (current.tasks.revision !== expectedTasks) {
+					throw new VersionConflictError("tasks.json", expectedTasks, current.tasks.revision);
+				}
+			}
+			const draft = attempt.ioiDraft;
+			const controller = new AbortController();
+			inFlightIoi.set(attemptId, { requestId, controller });
+			try {
+				const cases = await runIoiTests({
+					draft: attempt.ioiDraft,
+					mode,
+					testdataPath: task.workspaceLinks?.ioiTestdataPath,
+					settings: current.settings.value.localVerifier ?? defaultLocalVerifierSettings(),
+					tempRoot: tempRootForDataDirectory(ctx.dataDirectory),
+					signal: controller.signal,
+				});
+				controller.signal.throwIfAborted();
+				assertActive();
+				const revision = stores.loadAll().attempts.revision;
+				return mutateAttempt(attemptId, revision, ({ attempt, task: latestTask, nowIso }) => {
+					if (!attempt.ioiDraft || (attempt.stage !== "solo" && attempt.stage !== "hinting")) {
+						throw new Error("The IOI attempt is no longer active.");
+					}
+					const testdataPath = mode === "sample" ? undefined : task.workspaceLinks?.ioiTestdataPath;
+					const run: IoiRun = {
+						mode, cases, disclaimer: IOI_TIMING_DISCLAIMER,
+						...(testdataPath && { testdataPath }),
+						stale: ioiInputsChanged(mode, draft, attempt.ioiDraft) ||
+							(mode !== "sample" && testdataPath !== latestTask.workspaceLinks?.ioiTestdataPath),
+					};
+					const runs = (attempt.ioiRuns ?? []).filter((prior) => prior.mode !== mode);
+					return { ...attempt, updatedAt: nowIso, ioiRuns: [...runs, run] };
+				});
+			} finally {
+				inFlightIoi.delete(attemptId);
+			}
+		}),
+		ctx.handle("cancel-ioi-tests", (input) => {
+			assertActive();
+			const op = "cancel-ioi-tests";
+			const record = requireInputObject(input, ["attemptId", "requestId"], op);
+			const run = inFlightIoi.get(requireNonEmptyId(record.attemptId, "attemptId", op));
+			if (!run || run.requestId !== record.requestId) return { cancelled: false };
+			run.controller.abort();
+			return { cancelled: true };
+		}),
+	);
+
+	unregisters.push(
 		ctx.handle("save-attempt-draft", (input): AttemptMutationOutput => {
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["attemptId", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
+				["attemptId", "ioiDraft", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
 				"save-attempt-draft",
 			);
 			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "save-attempt-draft");
@@ -2156,6 +2235,7 @@ export function activate(
 				requestId = `hint_${randomUUID().replace(/-/g, "")}`;
 			}
 
+			if (inFlightIoi.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
 			if (inFlightCritiques.has(attemptId)) {
 				throw new Error(`Rubric critique already in progress for attempt "${attemptId}".`);
 			}
@@ -2352,7 +2432,7 @@ export function activate(
 			const operation = "submit-attempt-critique";
 			const record = requireInputObject(
 				input,
-				["attemptId", "expectedRevision", "requestId", "scratchpad", "notes", "subpartAnswers"],
+				["attemptId", "expectedRevision", "requestId", "ioiDraft", "scratchpad", "notes", "subpartAnswers"],
 				operation,
 			);
 			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", operation);
@@ -2362,6 +2442,7 @@ export function activate(
 				throw new Error("Invalid critique requestId. Use 1-96 letters, digits, underscores or hyphens.");
 			}
 			const requestId = record.requestId ?? `critique_${randomUUID()}`;
+			if (inFlightIoi.has(attemptId)) throw new Error("Cancel the local run or wait for it to finish.");
 			if (inFlightHints.has(attemptId) || inFlightCritiques.has(attemptId)) {
 				throw new Error(`A hint or critique is already in progress for attempt "${attemptId}".`);
 			}
@@ -2383,7 +2464,7 @@ export function activate(
 				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
 			}
 			if (!isCritiqueTrackId(task.trackId)) {
-				throw new Error("Rubric critique is only supported for IMO and IPhO.");
+				throw new Error("Rubric critique is only supported for IMO, IPhO and IOI.");
 			}
 			if (attempt.status !== "in_progress" || attempt.critique) {
 				throw new Error(`Attempt "${attemptId}" was already submitted or finalized.`);
@@ -2412,6 +2493,8 @@ export function activate(
 					throw new Error(`Attempt "${attemptId}" no longer exists.`);
 				}
 				const learnerWorkChanged =
+					JSON.stringify(latestAttempt.ioiDraft) !== JSON.stringify(attempt.ioiDraft) ||
+					JSON.stringify(latestAttempt.ioiRuns) !== JSON.stringify(attempt.ioiRuns) ||
 					latestAttempt.scratchpad !== attempt.scratchpad ||
 					latestAttempt.notes !== attempt.notes ||
 					JSON.stringify(latestAttempt.subpartAnswers) !== JSON.stringify(attempt.subpartAnswers) ||
@@ -2578,7 +2661,7 @@ export function activate(
 			assertActive();
 			const record = requireInputObject(
 				input,
-				["attemptId", "outcome", "hintsUsed", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
+				["attemptId", "outcome", "hintsUsed", "ioiDraft", "scratchpad", "notes", "subpartAnswers", "expectedRevision"],
 				"complete-attempt",
 			);
 			const attemptId = requireNonEmptyId(record.attemptId, "attemptId", "complete-attempt");
@@ -2607,6 +2690,7 @@ export function activate(
 					}),
 			);
 			searchCoach.cancelAttemptHint(attemptId);
+			inFlightIoi.get(attemptId)?.controller.abort();
 			if (inFlightCritiques.has(attemptId)) searchCoach.cancelAttemptCritique(attemptId);
 			return result;
 		}),
@@ -3739,6 +3823,8 @@ export function activate(
 		searchCoach.dispose();
 		verificationGate.dispose();
 		activeWarmupController?.abort();
+		for (const run of inFlightIoi.values()) run.controller.abort();
+		inFlightIoi.clear();
 		inFlightHints.clear();
 		inFlightCritiques.clear();
 		unlockTokens.clear();

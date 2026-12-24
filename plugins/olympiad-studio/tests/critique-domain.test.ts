@@ -651,9 +651,29 @@ describe("IMO 0-7 and IPhO subpart+ECF critique boundary parser and validators",
 			/must be a string/,
 		);
 		assert.throws(
-			() => parseCritiqueAgentOutput(JSON.stringify(validBase), makeIoiTask()),
-			/only supported for Tracks IMO and IPhO/,
+			() => parseCritiqueAgentOutput(JSON.stringify(validBase), { ...makeIoiTask(), trackId: "IAIO" }),
+			/only supported for Tracks IMO, IPhO and IOI/,
 		);
+	});
+
+	test("IOI critique requires a qualitative audit and limits suggestions to IOI tags", () => {
+		const audit = {
+			summary: "Use a set for distinct values.",
+			timeComplexity: "O(n²) pair comparisons",
+			spaceComplexity: "O(1) extra space",
+			edgeCases: "The empty input accesses the first element.",
+			subtaskProgress: "Only the small positive-length cases pass.",
+			suggestedOutcome: "partial",
+			suggestedErrorTags: ["complexity_tle", "physics_modeling", "implementation_bug"],
+		};
+		const parse = (value: unknown) => parseCritiqueAgentOutput(JSON.stringify(value), makeIoiTask());
+		const parsed = parse(audit);
+		assert.equal(parsed.trackId, "IOI");
+		assert.equal(parsed.timeComplexity, audit.timeComplexity);
+		assert.deepEqual(parsed.suggestedErrorTags, ["complexity_tle", "implementation_bug"]);
+		for (const key of ["timeComplexity", "spaceComplexity", "edgeCases", "subtaskProgress", "suggestedOutcome"]) {
+			assert.throws(() => parse({ ...audit, [key]: "" }), new RegExp(key));
+		}
 	});
 
 	test("parses IPhO per-subpart critique with ECF matching, canonical ordering, and whole-task fallback", () => {

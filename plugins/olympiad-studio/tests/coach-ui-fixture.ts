@@ -585,9 +585,18 @@ async function createHintsUiHarness(options: {
 	completeResponder?: (request: PluginInferenceRequest) => Promise<string> | string;
 	graph?: GraphSnapshot | (() => GraphSnapshot);
 	onBeforeCall?: (operation: string, input: unknown) => Promise<void> | void;
+	onAfterCall?: (operation: string) => Promise<void> | void;
 }) {
 	const { document } = parseHTML("<html><body></body></html>");
 	(globalThis as unknown as { document: Document }).document = document;
+	const win = document.defaultView!;
+	Object.assign(globalThis, {
+		window: win,
+		MutationObserver: win.MutationObserver,
+		requestAnimationFrame: () => 1,
+		cancelAnimationFrame: () => {},
+	});
+	Object.assign(document, { getSelection: () => null, hasFocus: () => false });
 
 	const prevCreateObjectUrl = URL.createObjectURL;
 	let createObjectUrlCalls = 0;
@@ -1007,6 +1016,7 @@ async function createHintsUiHarness(options: {
 			}
 			const result = (await handler(input)) as T;
 			record.result = result;
+			if (options.onAfterCall) await options.onAfterCall(operation);
 			return result;
 		},
 		onNotification(listener: (event: PluginNotification) => void) {

@@ -103,6 +103,89 @@ async function readWork(turn: FakeAgentTurnContext) {
 	return { attemptId, grounding: JSON.stringify(grounding.content), work: JSON.stringify(work.content) };
 }
 
+test("IOI critiques current code and local evidence without granting the coach execution tools", async (t) => {
+	const source = "process.stdout.write('42')";
+	const { call, agents, dataDirectory } = setup(t, async (turn) => {
+		assert.ok(!turn.definition.tools?.some((tool) => tool.name === "run_local_verification"));
+		if (turn.definition.id.startsWith(PRESOLVER_AGENT_PREFIX)) {
+			await turn.callTool("read_task_for_presolve", { taskId: extractTaskIdFromPrompt(turn.prompt) });
+			return "Confidence: high\nCaveats:\n- Check empty input.\n\n" + SECRET_PRESOLVE_BODY;
+		}
+		const { grounding, work } = await readWork(turn);
+		assert.ok(grounding.includes(SECRET_PRESOLVE_BODY));
+		assert.ok(work.includes(source));
+		assert.match(work, /elapsedMs/);
+		assert.match(work, /machine-dependent estimates/);
+		assert.doesNotMatch(work, /sample/);
+		assert.match(work, /stress/);
+		assert.match(work, /counterexample-input/);
+		assert.match(work, /counterexample-output/);
+		assert.doesNotMatch(work, /private-file|private-sample/);
+		assert.ok(!work.includes(path.basename(dataDirectory)));
+		assert.match(turn.prompt, /timeComplexity/);
+		assert.match(turn.prompt, /spaceComplexity/);
+		assert.match(turn.prompt, /edgeCases/);
+		assert.match(turn.prompt, /subtaskProgress/);
+		return JSON.stringify({
+			summary: "A constant output fails for variable input.",
+			timeComplexity: "O(1) time",
+			spaceComplexity: "O(1) space",
+			edgeCases: "The first generated case fails.",
+			subtaskProgress: "Only fixed input works.",
+			suggestedOutcome: "partial",
+			suggestedErrorTags: ["implementation_bug"],
+		});
+	});
+	const state = await call<StudioState>("get-state");
+	const node = state.syllabi.IOI[0]!;
+	await call("save-settings", {
+		localVerifier: { enabled: true, pythonExecutable: process.execPath },
+		expectedRevision: state.revisions.settings,
+	});
+	const directory = path.join(dataDirectory, "private-file");
+	fs.mkdirSync(directory);
+	fs.writeFileSync(path.join(directory, "generator.py"), "process.stdout.write('counterexample-input')");
+	fs.writeFileSync(path.join(directory, "brute.py"), "process.stdout.write('counterexample-output')");
+	fs.writeFileSync(path.join(directory, "private-file.in"), "private-file-input");
+	fs.writeFileSync(path.join(directory, "private-file.out"), "private-file-answer");
+	const created = await call<CreateTaskOutput>("create-task", {
+		trackId: "IOI", tier: node.tier, syllabusNodeIds: [node.id], title: "Distinct values",
+		statement: "Count distinct values.", sourceKind: "curated_external", originFormat: "markdown",
+		workspaceLinks: { ioiTestdataPath: directory }, expectedRevision: state.revisions.tasks,
+	});
+	const started = await call<StartAttemptOutput>("start-attempt", {
+		taskId: created.task.id, expectedRevision: created.state.revisions.attempts,
+	});
+	const attemptId = started.attempt.id;
+	const draft = { language: "python", source, samples: [{ input: "private-sample", expected: "42" }] };
+	let current = await call<AttemptMutationOutput>("save-attempt-draft", {
+		attemptId, ioiDraft: draft, expectedRevision: started.state.revisions.attempts,
+	});
+	for (const mode of ["sample", "local", "stress"]) {
+		current = await call<AttemptMutationOutput>("run-ioi-tests", {
+			attemptId, mode, requestId: "run_" + mode, expectedRevision: current.state.revisions.attempts,
+			expectedTasksRevision: current.state.revisions.tasks,
+		});
+	}
+	assert.equal(agents.sendCalls.length, 0);
+	const result = await call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
+		attemptId, expectedRevision: current.state.revisions.attempts, ioiDraft: { ...draft, samples: [] },
+	});
+	assert.equal(result.attempt.ioiRuns?.find((run) => run.mode === "sample")?.stale, true);
+	assert.equal(result.critique.trackId, "IOI");
+	assert.equal(result.critique.edgeCases, "The first generated case fails.");
+	assert.equal(result.critique.groundingSource, "ai_presolve");
+	assert.equal(result.attempt.stage, "postmortem");
+	assert.equal(result.attempt.verificationObservations.length, 0);
+	assertNoSecretLeak(result);
+	const saved = await call<SaveAttemptPostmortemOutput>("save-attempt-postmortem", {
+		attemptId, errorTags: result.critique.suggestedErrorTags, finalize: true,
+		expectedAttemptsRevision: result.state.revisions.attempts,
+	});
+	assert.deepEqual(saved.postmortem.errorTags, ["implementation_bug"]);
+	assert.equal(saved.attempt.stage, "completed");
+});
+
 test("IMO submission grades the submitted work against the locked rubric and persists one critique across replay and restart", async (t) => {
 	const scratchpad = "Line 4. Apply descent to the smaller candidate.";
 	const { call, clock, agents, open, deactivate } = setup(t, async (turn) => {

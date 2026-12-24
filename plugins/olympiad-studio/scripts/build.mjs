@@ -48,13 +48,24 @@ const backend = await build({
 	platform: "node",
 });
 
+const licenses = new Map();
 for (const result of [frontend, backend]) {
 	for (const input of Object.keys(result.metafile.inputs)) {
-		if (!input.startsWith("src/")) {
+		if (input.startsWith("src/")) continue;
+		if (result !== frontend || !input.startsWith("node_modules/")) {
 			throw new Error(`Unexpected runtime input: ${input}`);
 		}
+		const [, name] = input.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\//u);
+		if (licenses.has(name)) continue;
+		const directory = path.join(root, "node_modules", name);
+		const pkg = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
+		const files = fs.readdirSync(directory).filter(file => /^(license|licence|copying)(\.|$)/i.test(file));
+		if (!files.length) throw new Error(`Missing license for ${name}`);
+		const texts = files.map(file => fs.readFileSync(path.join(directory, file), "utf8"));
+		licenses.set(name, [`${name}@${pkg.version} (${pkg.license})`, ...texts].join("\n"));
 	}
 }
+fs.writeFileSync(path.join(output, "THIRD-PARTY-LICENSES.txt"), [...licenses.values()].join("\n\n"));
 
 for (const file of ["manifest.json", "README.md", "LICENSE"]) {
 	fs.copyFileSync(path.join(root, file), path.join(output, file));

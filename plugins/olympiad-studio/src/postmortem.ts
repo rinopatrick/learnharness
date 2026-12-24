@@ -868,6 +868,9 @@ export function buildAttemptHandoffContext(params: {
 			for (const gap of attempt.critique.logicalGaps.slice(0, 4)) {
 				gapHighlights.push(`[${gap.severity}] ${gap.location}: ${gap.description}`);
 			}
+		} else if (attempt.critique.trackId === "IOI") {
+			const { timeComplexity, spaceComplexity, edgeCases, subtaskProgress } = attempt.critique;
+			gapHighlights.push(timeComplexity, spaceComplexity, edgeCases, subtaskProgress);
 		} else {
 			const ecfSuffix =
 				attempt.critique.ecfCreditTotal > 0

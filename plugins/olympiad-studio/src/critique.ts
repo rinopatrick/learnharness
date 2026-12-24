@@ -10,12 +10,13 @@ import {
 import { hasExactKeys, isValidIsoTimestamp } from "./media.ts";
 import {
 	MAX_POSTMORTEM_ERROR_TAGS,
+	getErrorTaxonomyForTrack,
 	isErrorTaxonomyTag,
 	type ErrorTaxonomyTag,
 } from "./postmortem.ts";
 import type { StoredTaskRecord } from "./tasks.ts";
 
-export const CRITIQUE_TRACK_IDS = ["IMO", "IPhO"] as const;
+export const CRITIQUE_TRACK_IDS = ["IMO", "IPhO", "IOI"] as const;
 export type CritiqueTrackId = (typeof CRITIQUE_TRACK_IDS)[number];
 
 export const CRITIQUE_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
@@ -142,9 +143,21 @@ export interface IphoAttemptCritiqueRecord extends AttemptCritiqueRecordBase {
 	readonly subpartScores: readonly IphoSubpartCritique[];
 }
 
-export type AttemptCritiqueRecord = ImoAttemptCritiqueRecord | IphoAttemptCritiqueRecord;
+const IOI_AUDIT_FIELDS = ["timeComplexity", "spaceComplexity", "edgeCases", "subtaskProgress"] as const;
+const IOI_TAGS = new Set(getErrorTaxonomyForTrack("IOI").map(({ tag }) => tag));
+
+interface IoiAudit extends Readonly<Record<(typeof IOI_AUDIT_FIELDS)[number], string>> {
+	readonly trackId: "IOI";
+	readonly rubricKind: "ioi_complexity";
+}
+
+export type AttemptCritiqueRecord =
+	| ImoAttemptCritiqueRecord
+	| IphoAttemptCritiqueRecord
+	| (AttemptCritiqueRecordBase & IoiAudit);
 
 export interface DeriveCritiqueUncertaintyNoticesInput {
+	readonly trackId?: CritiqueTrackId;
 	readonly groundingSource: HintGroundingSource;
 	readonly localVerification: CritiqueLocalVerificationState;
 	readonly visionMode: HintVisionMode;
@@ -181,7 +194,12 @@ export interface ParsedIphoCritiqueOutput {
 	readonly modelUncertaintyNotes: readonly string[];
 }
 
-export type ParsedCritiqueOutput = ParsedImoCritiqueOutput | ParsedIphoCritiqueOutput;
+interface ParsedIoiCritiqueOutput extends IoiAudit,
+	Pick<AttemptCritiqueRecordBase, "summary" | "suggestedOutcome" | "suggestedErrorTags"> {
+	readonly modelUncertaintyNotes: readonly string[];
+}
+
+export type ParsedCritiqueOutput = ParsedImoCritiqueOutput | ParsedIphoCritiqueOutput | ParsedIoiCritiqueOutput;
 
 const CRITIQUE_TRACK_SET: ReadonlySet<string> = new Set(CRITIQUE_TRACK_IDS);
 const LOCAL_VERIFICATION_SET: ReadonlySet<string> = new Set(CRITIQUE_LOCAL_VERIFICATION_STATES);
@@ -239,6 +257,10 @@ const CRITIQUE_BASE_REQUIRED_KEYS = [
 ] as const;
 
 const CRITIQUE_BASE_OPTIONAL_KEYS = ["requestId", "presolveId", "warnings"] as const;
+
+const IOI_CRITIQUE_ALLOWED_KEYS = new Set<string>([
+	...CRITIQUE_BASE_REQUIRED_KEYS, ...CRITIQUE_BASE_OPTIONAL_KEYS, "trackId", "rubricKind", ...IOI_AUDIT_FIELDS,
+]);
 
 const IMO_CRITIQUE_REQUIRED_KEYS = [
 	...CRITIQUE_BASE_REQUIRED_KEYS,
@@ -359,7 +381,7 @@ export function deriveCritiqueUncertaintyNotices(
 		});
 	}
 
-	if (params.localVerification === "disabled") {
+	if (params.localVerification === "disabled" && params.trackId !== "IOI") {
 		notices.push({
 			code: "local_verifier_disabled",
 			message:
@@ -993,16 +1015,37 @@ function parseIphoCritiquePayload(
 	};
 }
 
+function parseIoiCritiquePayload(raw: Record<string, unknown>): ParsedIoiCritiqueOutput {
+	if (raw.suggestedOutcome !== "partial" && raw.suggestedOutcome !== "solved") {
+		throw new Error("IOI suggestedOutcome must be partial or solved.");
+	}
+	const audit = (field: (typeof IOI_AUDIT_FIELDS)[number]) =>
+		requireTrimmedBoundedString(raw[field], field, MAX_CRITIQUE_TEXT_FIELD_LENGTH);
+	return {
+		trackId: "IOI",
+		rubricKind: "ioi_complexity",
+		summary: requireTrimmedBoundedString(raw.summary, "summary", MAX_CRITIQUE_SUMMARY_LENGTH),
+		timeComplexity: audit("timeComplexity"),
+		spaceComplexity: audit("spaceComplexity"),
+		edgeCases: audit("edgeCases"),
+		subtaskProgress: audit("subtaskProgress"),
+		suggestedOutcome: raw.suggestedOutcome,
+		suggestedErrorTags: parseOptionalSuggestedErrorTags(raw.suggestedErrorTags).filter((tag) => IOI_TAGS.has(tag)),
+		modelUncertaintyNotes: parseOptionalModelUncertaintyNotes(raw.uncertaintyNotes),
+	};
+}
+
 export function parseCritiqueAgentOutput(
 	rawText: string,
 	task: Pick<StoredTaskRecord, "id" | "trackId" | "subparts">,
 ): ParsedCritiqueOutput {
 	if (!isCritiqueTrackId(task.trackId)) {
 		throw new Error(
-			`Rubric critique is only supported for Tracks IMO and IPhO (received Track ${String(task.trackId)}).`,
+			`Rubric critique is only supported for Tracks IMO, IPhO and IOI (received Track ${String(task.trackId)}).`,
 		);
 	}
 	const parsed = extractCritiqueJsonObject(rawText);
+	if (task.trackId === "IOI") return parseIoiCritiquePayload(parsed);
 	return task.trackId === "IMO"
 		? parseImoCritiquePayload(parsed)
 		: parseIphoCritiquePayload(parsed, task);
@@ -1201,6 +1244,15 @@ export function isValidAttemptCritiqueRecord(value: unknown): value is AttemptCr
 	if (!isPlainObject(value)) return false;
 	const { trackId } = value;
 
+	if (trackId === "IOI") {
+		return value.rubricKind === "ioi_complexity" &&
+			Object.keys(value).every((key) => IOI_CRITIQUE_ALLOWED_KEYS.has(key)) &&
+			hasValidCritiqueBaseFields(value) &&
+			Array.isArray(value.suggestedErrorTags) &&
+			value.suggestedErrorTags.every((tag) => IOI_TAGS.has(tag)) &&
+			IOI_AUDIT_FIELDS.every((key) => isNonBlankBoundedString(value[key], MAX_CRITIQUE_TEXT_FIELD_LENGTH));
+	}
+
 	if (trackId === "IMO") {
 		for (const key of Object.keys(value)) {
 			if (!IMO_CRITIQUE_ALLOWED_KEYS.has(key)) return false;
@@ -1315,6 +1367,9 @@ export function cloneAttemptCritiqueRecord(critique: AttemptCritiqueRecord): Att
 }
 
 export function formatCritiqueScoreLabel(critique: AttemptCritiqueRecord): string {
+	if (critique.trackId === "IOI") {
+		return critique.suggestedOutcome === "solved" ? "Solved" : "Partial progress";
+	}
 	if (critique.trackId === "IMO") {
 		return `${critique.score} / ${critique.maxScore}`;
 	}
