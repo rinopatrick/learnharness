@@ -29,8 +29,10 @@ the contest to start grading. **Retry grading** skips saved critiques.
 leaves readiness and due Re-attempts unchanged.
 
 The scorecard shows points for IMO and IPhO, Tasks solved for IOI, and
-theory points alongside experiment feedback for IAIO. Unanswered Tasks
-earn zero credit. Review each Task to edit error tags and schedule a
+theory points alongside experiment feedback for IAIO. For IOI, the scorecard
+and contest drafts use the coach’s verdict until you save your post-mortem.
+They then use your saved outcome. Unanswered Tasks earn zero credit.
+Review each Task to edit error tags and schedule a
 Re-attempt. Use the contest post-mortem to open an editable **Teach** or
 **Practice** draft about your pacing and priority gaps.
 

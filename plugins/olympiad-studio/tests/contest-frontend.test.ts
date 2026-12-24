@@ -210,16 +210,53 @@ test("reviewing a task updates the contest's priority gaps and editable handoff 
 	assert.equal(h.agents.sendCalls.length, 2);
 });
 
+const ioiRubric = {
+	summary: "Linear scan.", suggestedOutcome: "solved", timeComplexity: "O(n)",
+	spaceComplexity: "O(1)", edgeCases: "Covers zero.", subtaskProgress: "Complete.",
+};
+
+for (const [suggestedOutcome, finalOutcome, before, after] of [
+	["solved", "partial", "1 / 2 solved", "0 / 2 solved"],
+	["partial", "solved", "0 / 2 solved", "1 / 2 solved"],
+] as const) {
+	test(`IOI uses the coach's ${suggestedOutcome} verdict until the learner saves ${finalOutcome}`, async t => {
+		const { h, scratch } = await startContest(t, "IOI");
+		h.agents.setTurnHandler(async turn => {
+			const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+			await turn.callTool("read_task_grounding", { attemptId });
+			await turn.callTool("read_learner_work", { attemptId });
+			return JSON.stringify({ ...ioiRubric, suggestedOutcome });
+		});
+		setFieldValue(scratch(), "My approach");
+		clickButton(h.app, "Submit contest");
+		const card = () => h.app.querySelector<HTMLElement>('[aria-label="Contest scorecard"]')!;
+		await waitFor(() => !!card(), "IOI scorecard");
+		setFieldValue(h.app.querySelector<HTMLSelectElement>('[name="postmortemOutcome"]')!, finalOutcome);
+		assert.ok(card().textContent!.includes(before));
+		clickButton(card(), "Review contest in Teach");
+		assert.ok(h.drafts[0]!.text.includes(before));
+		clickButton(h.app, "Save post-mortem");
+		await waitFor(() => !!h.app.querySelector(".os-postmortem-saved"), "saved IOI review");
+		assert.ok(card().textContent!.includes(after), card().textContent!);
+		const verdict = finalOutcome === "solved" ? "Solved" : "Unsolved";
+		assert.ok(card().querySelector(".os-timer-inline")!.textContent!.startsWith(verdict));
+		for (const mode of ["Teach", "Practice"]) {
+			clickButton(card(), `Review contest in ${mode}`);
+			const draft = h.drafts.at(-1)!.text;
+			assert.ok(draft.includes(after));
+			assert.ok(draft.includes(`Proof 1 · ${verdict}`));
+		}
+		assert.equal(h.agents.sendCalls.length, 2);
+	});
+}
+
 for (const [trackId, expected, rubric] of [
 	["IPhO", "1.5 / 6 points", {
 		summary: "Missing units.", subpartScores: [
 			{ subpartId: "whole", awardedPoints: 1.5, maxPoints: 3, status: "partial", feedback: "Check dimensions." },
 		],
 	}],
-	["IOI", "1 / 2 solved", {
-		summary: "Linear scan.", suggestedOutcome: "solved", timeComplexity: "O(n)",
-		spaceComplexity: "O(1)", edgeCases: "Covers zero.", subtaskProgress: "Complete.",
-	}],
+	["IOI", "1 / 2 solved", ioiRubric],
 	["IAIO", "2 / 6 theory points", {
 		summary: "Check the split.", suggestedOutcome: "partial",
 		theory: [{ title: "Risk", awardedPoints: 2, maxPoints: 3, evidence: "Check independence." }],

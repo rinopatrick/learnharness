@@ -3,14 +3,14 @@ import { contestMembers } from "./contest.ts";
 import type { AttemptCritiqueRecord } from "./critique.ts";
 import { ERROR_TAXONOMY_BY_TAG } from "./postmortem.ts";
 
-function points(critique: AttemptCritiqueRecord) {
+function points(critique: AttemptCritiqueRecord, outcome: "solved" | "partial") {
 	switch (critique.trackId) {
 		case "IMO":
 			return { score: critique.score, max: critique.maxScore };
 		case "IPhO":
 			return { score: critique.totalScore, max: critique.maxScore };
 		case "IOI":
-			return { score: critique.suggestedOutcome === "solved" ? 1 : 0, max: 1 };
+			return { score: outcome === "solved" ? 1 : 0, max: 1 };
 		case "IAIO":
 			return {
 				score: round(critique.theory.reduce((sum, criterion) => sum + criterion.awardedPoints, 0)),
@@ -43,7 +43,7 @@ export function contestScorecard(attempts: readonly AttemptRecord[], contestId: 
 			unanswered: !hasSubmittableAttemptWork(attempt),
 			experiments: critique.trackId === "IAIO" ? critique.experiments : undefined,
 			gap: [...labels, postmortem?.keyGapSummary].filter(Boolean).join(" · "),
-			...points(critique),
+			...points(critique, attempt.status === "completed" ? attempt.outcome : critique.suggestedOutcome),
 		};
 	});
 	return {
