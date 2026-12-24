@@ -136,6 +136,10 @@ export interface StateMutationOutput {
 	state: StudioState;
 }
 
+export interface ContestOutput extends StateMutationOutput {
+	contestId: string;
+}
+
 export interface ModelRoutingCatalogModel {
 	readonly id: string;
 	readonly name: string;

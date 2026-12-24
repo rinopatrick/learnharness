@@ -217,6 +217,45 @@ interface ParsedAuditBase extends Pick<AttemptCritiqueRecordBase, "summary" | "s
 export type ParsedCritiqueOutput = ParsedImoCritiqueOutput | ParsedIphoCritiqueOutput |
 	(ParsedAuditBase & (IoiAudit | IaioAudit));
 
+export function scoreUnansweredContestTask(rubric: ParsedCritiqueOutput): ParsedCritiqueOutput {
+	const missing = "Unanswered. No work was submitted for this task.";
+	const result = {
+		summary: missing,
+		suggestedOutcome: "partial",
+		suggestedErrorTags: ["time_management"],
+		modelUncertaintyNotes: rubric.modelUncertaintyNotes,
+	} as const;
+	switch (rubric.trackId) {
+		case "IMO":
+			return {
+				...result, trackId: "IMO", rubricKind: rubric.rubricKind,
+				score: 0, maxScore: 7, alternativeStrategyAccepted: false, logicalGaps: [],
+				milestones: rubric.milestones.map(({ id, title, maxPoints }) => ({
+					id, title, maxPoints, awardedPoints: 0, status: "missed", evidence: missing,
+				})),
+			};
+		case "IPhO":
+			return {
+				...result, trackId: "IPhO", rubricKind: rubric.rubricKind,
+				totalScore: 0, maxScore: rubric.maxScore, ecfCreditTotal: 0,
+				subpartScores: rubric.subpartScores.map(({ subpartId, label, maxPoints }) => ({
+					subpartId, label, maxPoints, awardedPoints: 0, status: "missed", feedback: missing,
+				})),
+			};
+		case "IOI":
+			return {
+				...result, trackId: "IOI", rubricKind: rubric.rubricKind,
+				timeComplexity: missing, spaceComplexity: missing, edgeCases: missing, subtaskProgress: missing,
+			};
+		case "IAIO":
+			return {
+				...result, trackId: "IAIO", rubricKind: rubric.rubricKind,
+				theory: rubric.theory.map(({ title, maxPoints }) => ({ title, maxPoints, awardedPoints: 0, evidence: missing })),
+				modeling: missing, leakage: missing, validation: missing, experiments: missing,
+			};
+	}
+}
+
 const CRITIQUE_TRACK_SET: ReadonlySet<string> = new Set(CRITIQUE_TRACK_IDS);
 const LOCAL_VERIFICATION_SET: ReadonlySet<string> = new Set(CRITIQUE_LOCAL_VERIFICATION_STATES);
 const UNCERTAINTY_CODE_SET: ReadonlySet<string> = new Set(CRITIQUE_UNCERTAINTY_CODES);

@@ -415,7 +415,7 @@ export function computeReadinessByTrack(
 ): ReadinessByTrack {
 	const attemptsByTaskId = new Map<string, FinalizedAttemptRecord[]>();
 	for (const attempt of attempts) {
-		if (!isFinalizedAttempt(attempt)) continue;
+		if (!isFinalizedAttempt(attempt) || attempt.contest?.status === "aborted") continue;
 		const bucket = attemptsByTaskId.get(attempt.taskId);
 		if (bucket) {
 			bucket.push(attempt);
