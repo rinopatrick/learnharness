@@ -1,3 +1,4 @@
+import { isIoiDraft, isIoiRunList, updateIoiDraft, type IoiDraft, type IoiRun } from "./ioi.ts";
 import {
 	cloneAttemptCritiqueRecord,
 	isCritiqueTrackId,
@@ -220,6 +221,8 @@ export interface AttemptRecordBase {
 	coachSessionId?: string;
 	critique?: AttemptCritiqueRecord;
 	postmortem?: AttemptPostmortemRecord;
+	ioiDraft?: IoiDraft;
+	ioiRuns?: IoiRun[];
 	scratchpad: string;
 	notes: string;
 	observations: AttemptObservation[];
@@ -330,6 +333,7 @@ export interface CreateAttemptRecordInput {
 }
 
 export interface SaveAttemptDraftInput {
+	ioiDraft?: IoiDraft;
 	scratchpad?: string;
 	notes?: string;
 	subpartAnswers?: readonly SubpartAnswerPatch[];
@@ -393,6 +397,7 @@ export interface RecordAttemptPostmortemInput {
 export interface CompleteAttemptRecordInput {
 	outcome: "solved" | "partial" | "abandoned";
 	hintsUsed?: number;
+	ioiDraft?: IoiDraft;
 	scratchpad?: string;
 	notes?: string;
 	subpartAnswers?: readonly SubpartAnswerPatch[];
@@ -460,6 +465,8 @@ const ATTEMPT_CURRENT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	"coachSessionId",
 	"critique",
 	"postmortem",
+	"ioiDraft",
+	"ioiRuns",
 	"verificationObservations",
 ]);
 
@@ -615,6 +622,8 @@ function cloneAttemptBase(attempt: AttemptRecord): AttemptRecordBase {
 		...(attempt.postmortem !== undefined
 			? { postmortem: cloneAttemptPostmortemRecord(attempt.postmortem) }
 			: {}),
+		...(attempt.ioiDraft && { ioiDraft: structuredClone(attempt.ioiDraft) }),
+		...(attempt.ioiRuns && { ioiRuns: structuredClone(attempt.ioiRuns) }),
 		scratchpad: attempt.scratchpad,
 		notes: attempt.notes,
 		observations: attempt.observations.map(cloneObservation),
@@ -1016,11 +1025,12 @@ export function saveAttemptDraft(
 		throw new Error("Attempt updatedAt must be a valid ISO-8601 timestamp.");
 	}
 	if (
+		input.ioiDraft === undefined &&
 		input.scratchpad === undefined &&
 		input.notes === undefined &&
 		input.subpartAnswers === undefined
 	) {
-		throw new Error("Provide at least one of scratchpad, notes, or subpartAnswers.");
+		throw new Error("Provide at least one of scratchpad, notes, subpartAnswers, or ioiDraft.");
 	}
 
 	let scratchpad = attempt.scratchpad;
@@ -1047,6 +1057,7 @@ export function saveAttemptDraft(
 			: attempt.subpartAnswers.map(cloneSubpartAnswer);
 
 	const base = cloneAttemptBase(attempt);
+	if (input.ioiDraft !== undefined) updateIoiDraft(base, input.ioiDraft);
 	return {
 		...base,
 		scratchpad,
@@ -1504,9 +1515,10 @@ export function recordAttemptHint(
 export function hasSubmittableAttemptWork(
 	attempt: Pick<
 		AttemptRecord,
-		"scratchpad" | "notes" | "observations" | "attachments" | "subpartAnswers"
+		"ioiDraft" | "scratchpad" | "notes" | "observations" | "attachments" | "subpartAnswers"
 	>,
 ): boolean {
+	if (attempt.ioiDraft?.source.trim()) return true;
 	if (attempt.scratchpad.trim().length > 0) return true;
 	if (attempt.notes.trim().length > 0) return true;
 	if (attempt.observations.length > 0) return true;
@@ -1544,7 +1556,7 @@ export function recordAttemptCritique(
 	}
 	if (!isCritiqueTrackId(task.trackId) || attempt.trackId !== task.trackId) {
 		throw new Error(
-			`Rubric critique is only supported for Tracks IMO and IPhO (received Track ${task.trackId}).`,
+			`Rubric critique is only supported for Tracks IMO, IPhO and IOI (received Track ${task.trackId}).`,
 		);
 	}
 	if (attempt.status !== "in_progress") {
@@ -1590,6 +1602,7 @@ export function recordAttemptCritique(
 
 	if (
 		!hasSubmittableAttemptWork({
+			ioiDraft: attempt.ioiDraft,
 			scratchpad,
 			notes,
 			observations: attempt.observations,
@@ -1795,7 +1808,7 @@ export function completeAttemptRecord(
 	}
 	if (
 		attempt.stage === "postmortem" &&
-		(input.scratchpad !== undefined || input.notes !== undefined || input.subpartAnswers !== undefined)
+		(input.ioiDraft !== undefined || input.scratchpad !== undefined || input.notes !== undefined || input.subpartAnswers !== undefined)
 	) {
 		throw new Error(
 			`Attempt "${attempt.id}" has already been submitted for critique and its solving work is frozen.`,
@@ -1819,6 +1832,7 @@ export function completeAttemptRecord(
 	const stoppedTimer = stopSolvingTimer(attempt.timer, input.completedAt);
 
 	const base = cloneAttemptBase(attempt);
+	if (input.ioiDraft !== undefined) updateIoiDraft(base, input.ioiDraft);
 	const provenance: AttemptProvenance =
 		task.solutionViewedAt !== null ? "re_attempt_after_solution" : attempt.provenance;
 
@@ -2070,6 +2084,10 @@ export function isValidAttemptRecord(value: unknown): value is AttemptRecord {
 		return false;
 	}
 	if (
+		(value.ioiDraft !== undefined && (value.trackId !== "IOI" || !isIoiDraft(value.ioiDraft))) ||
+		(value.ioiRuns !== undefined && (!value.ioiDraft || !isIoiRunList(value.ioiRuns)))
+	) return false;
+	if (
 		value.verificationObservations !== undefined &&
 		!isValidVerificationObservationList(value.verificationObservations)
 	) {
@@ -2149,10 +2167,15 @@ export function isValidStoredAttemptList(value: unknown): value is StoredAttempt
 
 export function normalizeStoredAttemptRecord(
 	record: StoredAttemptRecord,
-	task?: Pick<StoredTaskRecord, "soloMinutes">,
+	task?: Pick<StoredTaskRecord, "soloMinutes" | "workspaceLinks">,
 ): AttemptRecord {
 	if (isValidAttemptRecord(record)) {
 		const cloned = cloneAttemptRecord(record);
+		if (task && cloned.status === "in_progress" && !cloned.critique) {
+			for (const run of cloned.ioiRuns ?? []) {
+				if (run.mode !== "sample" && run.testdataPath !== task.workspaceLinks?.ioiTestdataPath) run.stale = true;
+			}
+		}
 		if (cloned.verificationObservations === undefined) {
 			return { ...cloned, verificationObservations: [] };
 		}
@@ -2307,9 +2330,9 @@ export function recordAttemptVerificationObservation(
 
 export function normalizeStoredAttemptList(
 	records: readonly StoredAttemptRecord[],
-	tasks: readonly Pick<StoredTaskRecord, "id" | "soloMinutes">[],
+	tasks: readonly Pick<StoredTaskRecord, "id" | "soloMinutes" | "workspaceLinks">[],
 ): AttemptRecord[] {
-	const taskById = new Map<string, Pick<StoredTaskRecord, "id" | "soloMinutes">>();
+	const taskById = new Map<string, Pick<StoredTaskRecord, "id" | "soloMinutes" | "workspaceLinks">>();
 	for (const task of tasks) {
 		taskById.set(task.id, task);
 	}

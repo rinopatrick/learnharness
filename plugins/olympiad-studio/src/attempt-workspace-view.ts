@@ -22,6 +22,8 @@ import type { TrackId } from "./domain.ts";
 import { HINT_LADDER } from "./hints.ts";
 import { mountHintPanel } from "./hint-panel-view.ts";
 import { checkIcon, pauseIcon, penIcon, playIcon, uploadIcon } from "./icon.ts";
+import type { IoiDraft } from "./ioi.ts";
+import { mountIoiWorkspace } from "./ioi-workspace-view.ts";
 import { ALLOWED_DIAGRAM_MIME_TYPES, isValidCspImageSrc } from "./media.ts";
 import type {
 	AddAttemptAttachmentOutput,
@@ -234,6 +236,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	let activeShell: ActiveShellHandles | null = null;
 
 	let scratchpadDraft: ScratchpadDraft = { value: "", dirty: false, localRev: 0 };
+	let dirtyIoiDraft: IoiDraft | undefined;
 	const subpartDrafts = new Map<string, SubpartDraft>();
 
 	let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -331,7 +334,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 	}
 
 	function hasDirtyEdits(): boolean {
-		if (scratchpadDraft.dirty) return true;
+		if (scratchpadDraft.dirty || dirtyIoiDraft) return true;
 		for (const draft of subpartDrafts.values()) {
 			if (draft.dirty) return true;
 		}
@@ -358,6 +361,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const capturedShell = activeShell;
 		const targetAttemptId = capturedShell.attemptId;
+		const ioiSnap = dirtyIoiDraft;
 		const scratchSnap = scratchpadDraft.dirty
 			? { value: scratchpadDraft.value, rev: scratchpadDraft.localRev }
 			: null;
@@ -380,7 +384,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			}
 		}
 
-		if (!scratchSnap && subpartSnaps.length === 0) {
+		if (!scratchSnap && !ioiSnap && subpartSnaps.length === 0) {
 			if (!signal.aborted && activeShell === capturedShell) {
 				activeShell.setDraftStatus("Saved");
 			}
@@ -399,7 +403,8 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				activeShell === capturedShell
 					? subpartSnaps.filter((snap) => subpartDrafts.get(snap.subpartId)?.dirty)
 					: subpartSnaps;
-			if (!effectiveScratch && effectiveSubparts.length === 0) {
+			const ioiDraft = activeShell === capturedShell && !dirtyIoiDraft ? undefined : ioiSnap;
+			if (!effectiveScratch && !ioiDraft && effectiveSubparts.length === 0) {
 				return;
 			}
 
@@ -421,12 +426,14 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 			const result = await ctx.call<AttemptMutationOutput>("save-attempt-draft", {
 				attemptId: targetAttemptId,
+				...(ioiDraft ? { ioiDraft } : {}),
 				...(effectiveScratch ? { scratchpad: effectiveScratch.value } : {}),
 				...(subpartPatches.length > 0 ? { subpartAnswers: subpartPatches } : {}),
 				expectedRevision: latest.revisions.attempts,
 			});
 
 			if (activeShell === capturedShell) {
+				if (dirtyIoiDraft === ioiDraft) dirtyIoiDraft = undefined;
 				if (effectiveScratch && scratchpadDraft.localRev === effectiveScratch.rev) {
 					scratchpadDraft.dirty = false;
 				}
@@ -476,6 +483,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 			activeShell = null;
 		}
 		scratchpadDraft = { value: "", dirty: false, localRev: 0 };
+		dirtyIoiDraft = undefined;
 		subpartDrafts.clear();
 	}
 
@@ -628,7 +636,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 					el(
 						"p",
 						"os-muted",
-						`Completing stops the timer permanently and saves your current scratchpad${task.subparts.length > 0 ? " and sub-part answers" : ""}.`,
+						"Completing stops the timer permanently and saves your current work.",
 					),
 				);
 
@@ -669,6 +677,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 								const result = await ctx.call<CompleteAttemptOutput>("complete-attempt", {
 									attemptId: attempt.id,
 									outcome: rawOutcome,
+									...(dirtyIoiDraft ? { ioiDraft: dirtyIoiDraft } : {}),
 									...(scratchpadPatch !== undefined ? { scratchpad: scratchpadPatch } : {}),
 									notes: finalNotes,
 									...(subpartPatches.length > 0 ? { subpartAnswers: subpartPatches } : {}),
@@ -678,6 +687,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 								syncClockOffset(result.serverNow);
 								if (activeShell === capturedShell) {
 									scratchpadDraft.dirty = false;
+									dirtyIoiDraft = undefined;
 									subpartDrafts.clear();
 								}
 								publish(result.state);
@@ -1832,6 +1842,28 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 
 		const shellRoot = el("div", "os-attempt-shell");
 		shellRoot.append(headerCard);
+		const ioi = initialTask.trackId === "IOI" ? mountIoiWorkspace({
+			ctx, signal: shellSignal, initialAttempt, readOnly,
+			onChange: (draft) => {
+				dirtyIoiDraft = draft;
+				draftStatusEl.textContent = "Unsaved changes";
+				scheduleAutosave();
+			},
+			async run(mode, requestId, cancelled) {
+				await flushDirtyDraftsInternal(true);
+				if (shellSignal.aborted || cancelled()) return;
+				if (dirtyIoiDraft) throw new Error("Your code changed during save. Run it again.");
+				const state = getSnapshot();
+				if (!state) throw new Error("Olympiad Studio state is not loaded.");
+				const result = await ctx.call<AttemptMutationOutput>("run-ioi-tests", {
+					attemptId: initialAttempt.id, expectedRevision: state.revisions.attempts, mode, requestId,
+					expectedTasksRevision: state.revisions.tasks,
+				});
+				if (shellSignal.aborted) return;
+				syncClockOffset(result.serverNow);
+				publish(result.state);
+			},
+		}) : null;
 		if (!readOnly && isCritiqueTrackId(initialTask.trackId)) {
 			const pending = el("div", "os-actions");
 			pending.hidden = true;
@@ -1858,6 +1890,10 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				}
 			}, { once: true });
 			mountButton(ctx.ui, attemptActionsSlot, "Submit for critique", async () => {
+				if (ioi?.running) {
+					setWorkspaceError("Wait for the local run or cancel it before submitting.");
+					return;
+				}
 				if (hintPanel.pending) {
 					setWorkspaceError("Wait for the current hint or cancel it before submitting.");
 					return;
@@ -1910,6 +1946,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 		if (subpartsSection) {
 			shellRoot.append(subpartsSection);
 		}
+		if (ioi) shellRoot.append(ioi.element);
 		shellRoot.append(scratchpadSection, observationsSection, verificationSection, hintPanel.element, mediaSection);
 		contentHost.append(shellRoot);
 
@@ -1941,6 +1978,7 @@ export function mountAttemptWorkspaceView(deps: AttemptWorkspaceDeps): AttemptWo
 				statementPreview.update({ text: task.statement });
 			}
 			renderReferenceDiagrams(task);
+			ioi?.sync(attempt, task.workspaceLinks?.ioiTestdataPath, dirtyIoiDraft);
 
 			if (!scratchpadDraft.dirty && scratchpadTextarea.value !== attempt.scratchpad) {
 				scratchpadDraft.value = attempt.scratchpad;

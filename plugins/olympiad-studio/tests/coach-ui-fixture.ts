@@ -588,6 +588,14 @@ async function createHintsUiHarness(options: {
 }) {
 	const { document } = parseHTML("<html><body></body></html>");
 	(globalThis as unknown as { document: Document }).document = document;
+	const win = document.defaultView!;
+	Object.assign(globalThis, {
+		window: win,
+		MutationObserver: win.MutationObserver,
+		requestAnimationFrame: () => 1,
+		cancelAnimationFrame: () => {},
+	});
+	Object.assign(document, { getSelection: () => null, hasFocus: () => false });
 
 	const prevCreateObjectUrl = URL.createObjectURL;
 	let createObjectUrlCalls = 0;

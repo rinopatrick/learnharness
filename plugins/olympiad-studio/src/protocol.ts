@@ -1,3 +1,4 @@
+import type { IoiDraft } from "./ioi.ts";
 import type { GraphCoverageByTrack } from "./coverage.ts";
 import type {
 	OlympiadModelOverrides,
@@ -294,6 +295,7 @@ export interface CompleteAttemptInput {
 	attemptId: string;
 	outcome: "solved" | "partial" | "abandoned";
 	hintsUsed?: number;
+	ioiDraft?: IoiDraft;
 	scratchpad?: string;
 	notes?: string;
 	subpartAnswers?: SubpartAnswerPatch[];
@@ -326,6 +328,7 @@ export interface ResumeAttemptInput {
 
 export interface SaveAttemptDraftInput {
 	attemptId: string;
+	ioiDraft?: IoiDraft;
 	scratchpad?: string;
 	notes?: string;
 	subpartAnswers?: SubpartAnswerPatch[];
@@ -395,6 +398,7 @@ export interface CancelStagedHintOutput {
 export interface SubmitAttemptCritiqueInput {
 	attemptId: string;
 	expectedRevision: number;
+	ioiDraft?: IoiDraft;
 	scratchpad?: string;
 	notes?: string;
 	subpartAnswers?: SubpartAnswerPatch[];

@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { runIoiTests } from "../src/ioi-runner.ts";
+import { defaultLocalVerifierSettings } from "../src/local-verifier.ts";
+
+async function fixture(t: TestContext) {
+	const tempRoot = await mkdtemp(path.join(os.tmpdir(), "ioi-runs-"));
+	const testdataPath = await mkdtemp(path.join(os.tmpdir(), "ioi-tests-"));
+	t.after(async () => {
+		await rm(testdataPath, { recursive: true, force: true });
+		await rm(tempRoot, { recursive: true, force: true });
+	});
+	return {
+		tempRoot, testdataPath,
+		signal: new AbortController().signal,
+		settings: { ...defaultLocalVerifierSettings(), pythonExecutable: process.execPath, gppExecutable: process.execPath },
+	};
+}
+
+const echo = "process.stdin.pipe(process.stdout)";
+
+test("sample runs compare tokens and report each verdict in an isolated workspace while AI is off", async (t) => {
+	const options = await fixture(t);
+	const cases = await runIoiTests({
+		...options,
+		mode: "sample",
+		draft: {
+			language: "python",
+			source: `require("node:fs").writeFileSync("marker", "", { flag: "wx" }); ${echo}`,
+			samples: [
+				{ input: "a  b\n", expected: "a\tb" },
+				{ input: "c", expected: "d" },
+				{ input: "e", expected: "e" },
+			],
+		},
+	});
+	assert.deepEqual(cases.map(c => c.passed), [true, false, true]);
+	assert.ok(cases.every(c => c.elapsedMs > 0));
+	assert.equal(cases[1]?.actual, "c");
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("compiler failures, timeouts and truncated prefixes never count as successful tests", async (t) => {
+	const options = await fixture(t);
+	const mode = "sample";
+	const samples = [{ input: "", expected: "a".repeat(1024) }];
+	const [compilation] = await runIoiTests({
+		...options, mode,
+		draft: { language: "cpp", samples, source: "console.error('compile error'); process.exitCode = 2;" },
+	});
+	assert.equal(compilation?.passed, false);
+	assert.equal(compilation?.elapsedMs, 0);
+	assert.match(compilation!.detail, /Compilation failed.*\ncompile error/u);
+	const [truncated] = await runIoiTests({
+		...options, mode,
+		settings: { ...options.settings, stdoutCapBytes: 1024 },
+		draft: { language: "python", samples, source: "process.stdout.write('a'.repeat(2048))" },
+	});
+	assert.equal(truncated?.passed, false);
+	assert.match(truncated!.detail, /byte limit/u);
+	const [timeout] = await runIoiTests({
+		...options, mode,
+		settings: { ...options.settings, timeoutMs: 1_000 },
+		draft: { language: "python", samples, source: "setInterval(() => {}, 1000)" },
+	});
+	assert.equal(timeout?.passed, false);
+	assert.match(timeout!.detail, /timeout/u);
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("cancellation stops the active test and skips the remaining cases", async (t) => {
+	const options = await fixture(t);
+	const controller = new AbortController();
+	const marker = path.join(options.testdataPath, "running");
+	const running = runIoiTests({
+		...options, signal: controller.signal, mode: "sample",
+		draft: {
+			language: "python", samples: [{ input: "a", expected: "" }, { input: "b", expected: "" }],
+			source: `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "x"); setInterval(() => {}, 1000);`,
+		},
+	});
+	const rejected = assert.rejects(running, { name: "AbortError" });
+	try {
+		for (let i = 0; i < 250 && !(await readdir(options.testdataPath)).includes("running"); i++) {
+			await new Promise(resolve => setTimeout(resolve, 20));
+		}
+	} finally {
+		controller.abort();
+	}
+	await rejected;
+	assert.equal(await readFile(marker, "utf8"), "x");
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("local tests match .out and .ans in filename order and invoke a compiler per input", async (t) => {
+	const options = await fixture(t);
+	const { testdataPath } = options;
+	for (const [file, text] of Object.entries({
+		"b.in": "console.log(7)", "b.ans": "8", "a.in": "console.log(6)", "a.out": "6",
+		"generator.py": "throw Error('not part of Run Local Tests')",
+	})) await writeFile(path.join(testdataPath, file), text);
+	const marker = path.join(testdataPath, "compiled");
+	const cases = await runIoiTests({
+		...options,
+		mode: "local",
+		draft: {
+			language: "cpp", samples: [],
+			source: `const fs = require("node:fs");
+				fs.appendFileSync(${JSON.stringify(marker)}, "x");
+				fs.copyFileSync(process.execPath, process.argv[process.argv.indexOf("-o") + 1]);`,
+		},
+	});
+	assert.deepEqual(cases.map(c => [c.name, c.passed]), [["a.in", true], ["b.in", false]]);
+	assert.ok(cases.every(c => c.elapsedMs > 0));
+	assert.deepEqual(await readdir(options.tempRoot), []);
+	assert.equal(await readFile(marker, "utf8"), "xx");
+});
+
+test("testdata rejects redirects and incomplete pairs without launching the solution", async (t) => {
+	const options = await fixture(t);
+	const run = (testdataPath: string) => runIoiTests({
+		...options, testdataPath, mode: "local", draft: { language: "python", samples: [], source: echo },
+	});
+	const redirected = path.join(options.testdataPath, "link");
+	await symlink(options.tempRoot, redirected, "junction");
+	await assert.rejects(run(redirected), /testdata directory/);
+	await writeFile(path.join(options.testdataPath, "a.in"), "unpaired");
+	await assert.rejects(run(options.testdataPath), /a\.out or a\.ans/);
+	await mkdir(path.join(options.testdataPath, "a.out"));
+	await assert.rejects(run(options.testdataPath), /regular file/);
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("a truncated generator cannot create a false counterexample", async (t) => {
+	const options = await fixture(t);
+	await writeFile(path.join(options.testdataPath, "generator.py"), "console.log('x'.repeat(2048));");
+	await writeFile(path.join(options.testdataPath, "brute.py"), echo);
+	await assert.rejects(runIoiTests({
+		...options,
+		mode: "stress",
+		settings: { ...options.settings, stdoutCapBytes: 1024 },
+		draft: { language: "python", samples: [], source: "console.log(1)" },
+	}), /generator\.py failed.+byte limit/);
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("stress runs generator.py with a seed and brute.py with stdin until the first counterexample", async (t) => {
+	const options = await fixture(t);
+	await writeFile(path.join(options.testdataPath, "generator.py"), "process.stdout.write(process.argv[2]);");
+	await writeFile(path.join(options.testdataPath, "brute.py"), echo);
+	const cases = await runIoiTests({
+		...options,
+		mode: "stress",
+		draft: { language: "python", samples: [], source: "console.log(1)" },
+	});
+	assert.deepEqual(cases.map(c => c.passed), [true, false]);
+	assert.equal(cases[1]?.input, "2");
+	assert.equal(cases[1]?.expected, "2");
+	assert.equal(cases[1]?.actual?.trim(), "1");
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});

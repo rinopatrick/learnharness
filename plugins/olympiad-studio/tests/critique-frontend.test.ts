@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { EditorView } from "@codemirror/view";
 import type { RequestTaskSpoilerUnlockOutput, StudioState } from "../src/protocol.ts";
 import { PRESOLVER_AGENT_PREFIX } from "../src/search-coach.ts";
 import {
@@ -38,7 +39,7 @@ const proof = {
 	suggestedErrorTags: ["proof_rigor_gap"],
 };
 
-async function start(t: TestContext, trackId: "IMO" | "IPhO", response: unknown) {
+async function start(t: TestContext, trackId: "IMO" | "IPhO" | "IOI", response: unknown) {
 	const dataDirectory = makeTempDir();
 	const clock = new FakeClock();
 	const agentService = new FakePluginAgentService(async (turn) => {
@@ -57,16 +58,19 @@ async function start(t: TestContext, trackId: "IMO" | "IPhO", response: unknown)
 		cleanupDir(dataDirectory);
 	});
 	const state = await h.callBackend<StudioState>("get-state");
+	if (trackId === "IOI") {
+		await h.callBackend("save-settings", { defaultTrack: trackId, expectedRevision: state.revisions.settings });
+	}
 	const topic = state.syllabi[trackId][0]!;
 	await h.callBackend("create-task", {
 		trackId,
 		tier: topic.tier,
-		title: trackId === "IMO" ? "Bound the sum" : "Oscillator",
-		statement: trackId === "IMO" ? "Prove the bound and find equality." : "Study an oscillator.",
+		title: { IMO: "Bound the sum", IPhO: "Oscillator", IOI: "Distinct values" }[trackId],
+		statement: { IMO: "Prove the bound and find equality.", IPhO: "Study an oscillator.", IOI: "Count distinct values." }[trackId],
 		syllabusNodeIds: [topic.id],
 		sourceKind: "curated_external",
 		originFormat: "manual",
-		...(trackId === "IMO"
+		...(trackId !== "IPhO"
 			? { spoilerVault: { referenceSolution: SECRET_REF_SOLUTION, markingScheme: SECRET_MARKING_SCHEME } }
 			: { subparts: [
 				{ id: "force", label: "A.1", prompt: "Find the force.", maxPoints: 2 },
@@ -100,6 +104,40 @@ test("submits the latest proof, shows an alternative strategy, milestones and ga
 	assert.equal(scratchpad().value, "Use the tangent at x = 1.");
 	assert.equal(scratchpad().readOnly, true);
 	assert.doesNotMatch(h.app.querySelector(".os-section-attempt")!.textContent!, /Request H1 hint|Complete attempt|Submit for critique/);
+	assertNoSecretsInDomOrRpc(h.document, h.calls);
+});
+
+test("IOI shows the complexity audit and lets the learner revise suggested post-mortem tags", async (t) => {
+	const audit = {
+		summary: "Scan a sorted copy.",
+		timeComplexity: "O(n²) pair checks",
+		spaceComplexity: "O(n) array",
+		edgeCases: "Check duplicate zeroes.",
+		subtaskProgress: "Small inputs only.",
+		suggestedOutcome: "partial",
+		suggestedErrorTags: ["complexity_tle", "implementation_bug"],
+	};
+	const h = await start(t, "IOI", audit);
+	const editor = EditorView.findFromDOM(h.app);
+	assert.ok(editor, h.app.textContent?.slice(-250));
+	editor.dispatch({ changes: { from: 0, insert: "int main() { return 0; }" } });
+	clickButton(h.app, "Submit for critique");
+	await waitFor(() => !!h.app.querySelector(".os-critique"), "IOI critique");
+	const result = h.app.querySelector(".os-critique")!.textContent!;
+	assert.equal(EditorView.findFromDOM(h.app)?.state.readOnly, true);
+	for (const note of [audit.timeComplexity, audit.spaceComplexity, audit.edgeCases, audit.subtaskProgress]) {
+		assert.ok(result.includes(note));
+	}
+	assert.match(result, /Partial progress/);
+	assert.doesNotMatch(result, /dimensional verification|Sub-part scores/);
+	const checks = [...h.app.querySelectorAll<HTMLInputElement>('input[name="errorTags"]')];
+	assert.deepEqual(checks.filter((c) => c.checked).map((c) => c.value), audit.suggestedErrorTags);
+	checks.find((c) => c.value === "implementation_bug")!.checked = false;
+	clickButton(h.app, "Save post-mortem");
+	await waitFor(() => !!h.app.querySelector(".os-postmortem-saved"), "IOI post-mortem");
+	const tags = h.app.querySelector(".os-postmortem-saved")!.textContent!;
+	assert.match(tags, /Complexity \/ TLE/);
+	assert.doesNotMatch(tags, /Implementation bug/);
 	assertNoSecretsInDomOrRpc(h.document, h.calls);
 });
 

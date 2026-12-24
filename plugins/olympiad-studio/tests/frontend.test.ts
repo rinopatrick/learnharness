@@ -1208,7 +1208,7 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 		}
 	});
 
-	test("defaults AI Local Verifier OFF with a non-sandbox notice and keeps path rows disabled until enabled", async () => {
+	test("defaults AI Local Verifier OFF with a non-sandbox notice and editable IOI runtime settings", async () => {
 		const dataDir = makeTempDir();
 		const first = await createEndToEndHarness({ dataDirectory: dataDir });
 		try {
@@ -1234,7 +1234,7 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 			]) {
 				const row = getSettingsRows(first.handles).find((entry) => entry.key === key);
 				assert.ok(row, `Expected settings row ${key} while verifier is OFF`);
-				assert.equal(row.disabled, true, `${key} must stay visible and disabled while OFF`);
+				assert.equal(Boolean(row.disabled), key === "localVerifier.approvalMode", key);
 			}
 
 			await verifierToggle.onChange(true);
@@ -1245,7 +1245,7 @@ describe("Olympiad Studio frontend DOM fixture", () => {
 			assert.match(String(enabledToggle.description ?? ""), /not sandboxed/i);
 			const pythonRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.pythonExecutable");
 			assert.ok(pythonRow && pythonRow.type === "text");
-			assert.equal(pythonRow.disabled, false);
+			assert.ok(!pythonRow.disabled);
 			await pythonRow.onChange(process.execPath);
 			await flush();
 			const modeRow = getSettingsRows(first.handles).find((row) => row.key === "localVerifier.approvalMode");

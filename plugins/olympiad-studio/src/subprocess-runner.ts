@@ -25,6 +25,7 @@ export interface RunLocalProcessStep {
 	readonly executable: string;
 	readonly args: readonly string[];
 	readonly stdinUtf8?: string;
+	readonly onElapsed?: (elapsedMs: number) => void;
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -73,6 +74,7 @@ function errorMessage(error: unknown): string {
 async function observeProcess(
 	cwd: string,
 	input: RunLocalProcessInput,
+	onElapsed?: RunLocalProcessStep["onElapsed"],
 ): Promise<LocalProcessObservation> {
 	const { signal } = input;
 	checkAbort(signal);
@@ -93,6 +95,7 @@ async function observeProcess(
 	});
 
 	let child;
+	const startedAt = performance.now();
 	try {
 		child = spawn(input.executable, [...input.args], {
 			cwd,
@@ -114,8 +117,10 @@ async function observeProcess(
 		let finishing = false;
 		let exitCode: number | null = null;
 		let exitSignal: NodeJS.Signals | null = null;
+		let endedAt: number | undefined;
 		let termination: Promise<void> | undefined;
 		const terminate = (): Promise<void> => {
+			endedAt ??= performance.now();
 			if (termination) return termination;
 			if (child.pid === undefined) return Promise.resolve();
 			if (process.platform !== "win32") {
@@ -152,6 +157,7 @@ async function observeProcess(
 				try {
 					await terminate();
 					checkAbort(signal);
+					onElapsed?.(Math.ceil((endedAt ?? performance.now()) - startedAt));
 					if (timedOut) {
 						resolve(result("timed_out", exitCode, `Process exceeded the ${input.timeoutMs}ms timeout`));
 					} else if (launchError) {
@@ -282,7 +288,7 @@ export async function runLocalProcessSequence(
 				executable: step.executable,
 				args: step.args,
 				stdinUtf8: step.stdinUtf8,
-			});
+			}, step.onElapsed);
 			observations.push(observation);
 			if (observation.status !== "exited" || observation.exitCode !== 0) break;
 		}

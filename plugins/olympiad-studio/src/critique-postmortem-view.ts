@@ -68,6 +68,15 @@ function renderCritique(
 			);
 			panel.append(row);
 		}
+	} else if (critique.trackId === "IOI") {
+		for (const [label, feedback] of [
+			["Time complexity", critique.timeComplexity],
+			["Space complexity", critique.spaceComplexity],
+			["Edge cases", critique.edgeCases],
+			["Subtask progress", critique.subtaskProgress],
+		]) {
+			panel.append(el("h5", "os-section-heading", label), el("p", "os-notes-body", feedback));
+		}
 	} else {
 		panel.append(el("h5", "os-section-heading", "Sub-part scores"));
 		for (const part of critique.subpartScores) {

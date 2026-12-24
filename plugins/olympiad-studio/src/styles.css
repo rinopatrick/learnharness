@@ -1350,6 +1350,79 @@ textarea.os-input {
 }
 
 .os-subpart-derivation-grid,
+.os-ioi .os-attempt-section-header select {
+	width: auto;
+	min-width: 8rem;
+}
+
+.os-ioi .cm-editor {
+	border: 1px solid var(--border, #8886);
+	border-radius: 6px;
+	background: #fff;
+	color: #20242a;
+	overflow: hidden;
+	font-size: 14px;
+}
+
+.os-ioi .cm-editor.cm-focused {
+	outline: 2px solid var(--ring, #3385c4);
+}
+
+.os-ioi .cm-scroller {
+	min-height: 14rem;
+	max-height: 60vh;
+	overflow: auto;
+	font-family: var(--font-mono, monospace);
+}
+
+.os-ioi-samples,
+.os-ioi-results,
+.os-ioi-run {
+	display: grid;
+	gap: 10px;
+	grid-template-columns: minmax(0, 1fr);
+}
+
+.os-ioi-pair {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+	gap: 10px;
+	align-items: center;
+}
+
+.os-ioi-pair textarea,
+.os-ioi-run pre {
+	font: 13px/1.5 var(--font-mono, monospace);
+}
+
+.os-ioi-run {
+	border-top: 1px solid var(--border, #8886);
+	padding-top: 12px;
+	font-size: 13px;
+}
+
+.os-ioi-run summary {
+	cursor: pointer;
+	font-variant-numeric: tabular-nums;
+}
+
+.os-ioi-run pre {
+	white-space: pre-wrap;
+	max-height: 12rem;
+	overflow: auto;
+	padding: 8px;
+	background: var(--muted, #8881);
+}
+
+.os-ioi {
+	overflow-wrap: anywhere;
+}
+
+.os-ioi .os-muted:empty,
+.os-ioi-results:empty {
+	display: none;
+}
+
 .os-scratchpad-grid {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -119,7 +119,8 @@ export function mountSettingsView(
 	body.hidden = true;
 
 	const generalSection = el("section", "os-settings-section");
-	const verifierNotice = el("p", "os-local-verifier-notice", LOCAL_VERIFIER_NON_SANDBOX_NOTICE);
+	const verifierNotice = el("p", "os-local-verifier-notice",
+		`${LOCAL_VERIFIER_NON_SANDBOX_NOTICE} IOI runs use the same executables and limits when you click Run, even with the AI verifier off.`);
 	verifierNotice.setAttribute("role", "note");
 	const settingsRowsHost = el("div", "os-settings-rows");
 	generalSection.append(verifierNotice, settingsRowsHost);
@@ -282,7 +283,6 @@ export function mountSettingsView(
 		}
 
 		const verifier = settings.localVerifier ?? defaultLocalVerifierSettings();
-		const verifierDisabled = !verifier.enabled;
 		rows.push(
 			{
 				key: "localVerifier.enabled",
@@ -297,10 +297,10 @@ export function mountSettingsView(
 			{
 				key: "localVerifier.approvalMode",
 				label: "Local verifier approval mode",
-				description: "Confirm pauses before every run. Auto runs approved scripts immediately.",
+				description: "Confirm pauses before each AI verification. Auto runs AI scripts immediately.",
 				type: "dropdown",
 				value: verifier.approvalMode,
-				disabled: verifierDisabled,
+				disabled: !verifier.enabled,
 				options: [
 					{ value: "confirm", label: "Confirm" },
 					{ value: "auto", label: "Auto" },
@@ -317,7 +317,6 @@ export function mountSettingsView(
 				label: "Python executable",
 				type: "text",
 				value: verifier.pythonExecutable,
-				disabled: verifierDisabled,
 				onChange: async (value) => {
 					await save({ localVerifier: { pythonExecutable: value } });
 				},
@@ -327,7 +326,6 @@ export function mountSettingsView(
 				label: "g++ executable",
 				type: "text",
 				value: verifier.gppExecutable,
-				disabled: verifierDisabled,
 				onChange: async (value) => {
 					await save({ localVerifier: { gppExecutable: value } });
 				},
@@ -340,7 +338,6 @@ export function mountSettingsView(
 				min: MIN_LOCAL_VERIFIER_TIMEOUT_MS,
 				max: MAX_LOCAL_VERIFIER_TIMEOUT_MS,
 				step: 1000,
-				disabled: verifierDisabled,
 				onChange: async (value) => {
 					await save({ localVerifier: { timeoutMs: Number(value) } });
 				},
@@ -353,7 +350,6 @@ export function mountSettingsView(
 				min: MIN_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
 				max: MAX_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
 				step: 1024,
-				disabled: verifierDisabled,
 				onChange: async (value) => {
 					await save({ localVerifier: { stdoutCapBytes: Number(value) } });
 				},
@@ -366,7 +362,6 @@ export function mountSettingsView(
 				min: MIN_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
 				max: MAX_LOCAL_VERIFIER_OUTPUT_CAP_BYTES,
 				step: 1024,
-				disabled: verifierDisabled,
 				onChange: async (value) => {
 					await save({ localVerifier: { stderrCapBytes: Number(value) } });
 				},
