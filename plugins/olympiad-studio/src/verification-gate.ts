@@ -310,10 +310,10 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 		const executable = executableForRuntime(settings, proposal.runtime);
 		const args = plannedArgs(proposal.runtime);
 
-		if (!settings.enabled) {
+		function refuse(approval: "refused_off" | "denied") {
 			const observation = makeObservation({
 				proposal,
-				approval: "refused_off",
+				approval,
 				executable,
 				args,
 				requestedAt,
@@ -324,6 +324,7 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 			return observation;
 		}
 
+		if (!settings.enabled) return refuse("refused_off");
 		let approval: VerificationApproval = "auto";
 		if (settings.approvalMode === "confirm") {
 			const pending: PendingLocalVerification = {
@@ -338,18 +339,17 @@ export function createVerificationGate(deps: VerificationGateDeps): Verification
 				requestedAt,
 			};
 			const decision = await waitForConfirm(pending, signal, clock);
-			if (decision === "denied") {
-				const observation = makeObservation({
-					proposal,
-					approval: "denied",
-					executable,
-					args,
-					requestedAt,
-					spawned: false,
-					process: null,
-				});
-				deps.persistObservation(proposal.owner, observation);
-				return observation;
+			if (decision === "denied") return refuse("denied");
+			const current = deps.readSettings().localVerifier;
+			if (!current?.enabled) return refuse("refused_off");
+			if (
+				current.approvalMode !== settings.approvalMode ||
+				executableForRuntime(current, proposal.runtime) !== executable ||
+				current.timeoutMs !== settings.timeoutMs ||
+				current.stdoutCapBytes !== settings.stdoutCapBytes ||
+				current.stderrCapBytes !== settings.stderrCapBytes
+			) {
+				throw createAbortError("Local verifier settings changed. Request a new verification.");
 			}
 			approval = "approved";
 		}
