@@ -1564,7 +1564,7 @@ export function recordAttemptCritique(
 	}
 	if (!isCritiqueTrackId(task.trackId) || attempt.trackId !== task.trackId) {
 		throw new Error(
-			`Rubric critique is only supported for Tracks IMO, IPhO and IOI (received Track ${task.trackId}).`,
+			`Invalid critique Track ${task.trackId} for attempt ${attempt.id}.`,
 		);
 	}
 	if (attempt.status !== "in_progress") {

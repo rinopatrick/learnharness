@@ -68,6 +68,18 @@ function renderCritique(
 			);
 			panel.append(row);
 		}
+	} else if (critique.trackId === "IAIO") {
+		for (const item of critique.theory) {
+			addScore(item.title, item.awardedPoints, item.maxPoints, item.evidence);
+		}
+		for (const [label, feedback] of [
+			["Modeling assumptions", critique.modeling],
+			["Data leakage", critique.leakage],
+			["Validation", critique.validation],
+			["Experiment discipline", critique.experiments],
+		]) {
+			panel.append(el("h5", "os-section-heading", label), el("p", "os-notes-body", feedback));
+		}
 	} else if (critique.trackId === "IOI") {
 		for (const [label, feedback] of [
 			["Time complexity", critique.timeComplexity],

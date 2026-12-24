@@ -4,9 +4,9 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type {
-	AttemptMutationOutput, CreateTaskOutput, StartAttemptOutput, StudioState,
+	AttemptMutationOutput, CreateTaskOutput, StartAttemptOutput, StudioState, SubmitAttemptCritiqueOutput,
 } from "../src/protocol.ts";
-import { cleanupDir, createHarness, FakeClock, makeTempDir } from "./coach-harness.ts";
+import { cleanupDir, createHarness, FakeClock, makeTempDir, extractAttemptIdFromPrompt } from "./coach-harness.ts";
 
 async function fixture(t: TestContext, executable = process.execPath) {
 	const dataDirectory = makeTempDir();
@@ -24,6 +24,7 @@ async function fixture(t: TestContext, executable = process.execPath) {
 	});
 	const task = await h.call<CreateTaskOutput>("create-task", {
 		trackId: "IAIO", tier: "T3", title: "Validation", statement: "Estimate F1.",
+		spoilerVault: { markingScheme: "Justify the objective and validate on unseen data." },
 		sourceKind: "curated_external", originFormat: "manual", expectedRevision: state.revisions.tasks,
 	});
 	const { attempt } = await h.call<StartAttemptOutput>("start-attempt", {
@@ -38,11 +39,48 @@ async function fixture(t: TestContext, executable = process.execPath) {
 	}
 	return {
 		...h, directory, dataDirectory, attemptId,
+		invoke,
 		bind: (script = "", folder = directory) => invoke("bind-iaio-workspace", { directory: folder, script }),
 		run: () => invoke("run-iaio-evaluation", { requestId: "eval_1" }),
 		write: (source: string) => fs.writeFileSync(path.join(directory, "eval.js"), source),
 	};
 }
+
+test("IAIO critique combines theory and bounded code with current metrics, excluding logs and stale evidence", async (t) => {
+	const h = await fixture(t);
+	fs.writeFileSync(path.join(h.directory, "model.py"), "model.fit(X, y)\n".repeat(2000) + "test_secret = 3");
+	fs.writeFileSync(path.join(h.directory, "work.ipynb"), JSON.stringify({
+		cells: [{ cell_type: "code", source: ["train_test_split(X)"], outputs: ["private-output"] }],
+	}));
+	h.write('console.log(JSON.stringify({stale_score:0.25}))');
+	await h.bind("eval.js");
+	await h.run();
+	fs.writeFileSync(path.join(h.directory, "new.js"), 'console.error("private-log");console.log(JSON.stringify({f1:0.75}))');
+	await h.bind("new.js");
+	await h.run();
+	h.agents.setTurnHandler(async turn => {
+		assert.ok(!turn.definition.tools?.some(tool => tool.name === "run_local_verification"));
+		assert.match(turn.prompt, /leakage/i);
+		const attemptId = extractAttemptIdFromPrompt(turn.prompt);
+		await turn.callTool("read_task_grounding", { attemptId });
+		const work = JSON.stringify((await turn.callTool("read_learner_work", { attemptId })).content);
+		for (const evidence of ["Bayes risk", "model.fit", "train_test_split", "f1", "0.75"]) assert.ok(work.includes(evidence));
+		assert.doesNotMatch(work, /private-output|private-log|test_secret|stale_score|my project/);
+		return JSON.stringify({
+			summary: "Split before fitting.",
+			theory: [{ title: "Risk", awardedPoints: 1, maxPoints: 2, evidence: "Missing proof." }],
+			modeling: "Explain linearity.", leakage: "Check fit order.", validation: "Hold out a test split.",
+			experiments: "Report search ranges and F1.", suggestedOutcome: "partial",
+			suggestedErrorTags: ["experiment_metric_flaw", "missing_lemma", "physics_modeling"],
+		});
+	});
+	const result = await h.invoke("submit-attempt-critique", { scratchpad: "Bayes risk" }) as SubmitAttemptCritiqueOutput;
+	assert.equal(result.critique.trackId, "IAIO");
+	assert.equal(result.critique.theory[0]!.awardedPoints, 1);
+	assert.match(result.critique.uncertaintyNotices[0]!.message, /local metrics/i);
+	assert.deepEqual(result.critique.suggestedErrorTags, ["experiment_metric_flaw", "missing_lemma"]);
+	assert.equal(result.attempt.stage, "postmortem");
+});
 
 test("binding alone never executes code, local metrics and bounded logs survive reload without AI", async (t) => {
 	const h = await fixture(t);

@@ -651,8 +651,8 @@ describe("IMO 0-7 and IPhO subpart+ECF critique boundary parser and validators",
 			/must be a string/,
 		);
 		assert.throws(
-			() => parseCritiqueAgentOutput(JSON.stringify(validBase), { ...makeIoiTask(), trackId: "IAIO" }),
-			/only supported for Tracks IMO, IPhO and IOI/,
+			() => parseCritiqueAgentOutput(JSON.stringify({ ...validBase, suggestedOutcome: "partial" }), { ...makeIoiTask(), trackId: "IAIO" }),
+			/theory/i,
 		);
 	});
 

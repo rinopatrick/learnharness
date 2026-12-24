@@ -2523,7 +2523,7 @@ export function activate(
 				throw new VersionConflictError("attempts.json", expectedRevision, current.attempts.revision);
 			}
 			if (!isCritiqueTrackId(task.trackId)) {
-				throw new Error("Rubric critique is only supported for IMO, IPhO and IOI.");
+				throw new Error("Unknown rubric critique Track.");
 			}
 			if (attempt.status !== "in_progress" || attempt.critique) {
 				throw new Error(`Attempt "${attemptId}" was already submitted or finalized.`);

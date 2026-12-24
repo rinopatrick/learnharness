@@ -1,4 +1,5 @@
-import { isPlainObject, isValidNodeId } from "./domain.ts";
+import { isPlainObject, isValidNodeId, TRACK_IDS } from "./domain.ts";
+import { IAIO_LIMITS } from "./iaio.ts";
 import {
 	isHintGroundingSource,
 	isHintVisionMode,
@@ -16,7 +17,7 @@ import {
 } from "./postmortem.ts";
 import type { StoredTaskRecord } from "./tasks.ts";
 
-export const CRITIQUE_TRACK_IDS = ["IMO", "IPhO", "IOI"] as const;
+export const CRITIQUE_TRACK_IDS = TRACK_IDS;
 export type CritiqueTrackId = (typeof CRITIQUE_TRACK_IDS)[number];
 
 export const CRITIQUE_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
@@ -27,6 +28,7 @@ export type CritiqueLocalVerificationState = (typeof CRITIQUE_LOCAL_VERIFICATION
 export const CRITIQUE_UNCERTAINTY_CODES = [
 	"ungrounded_presolve",
 	"local_verifier_disabled",
+	"local_evaluation_limits",
 	"vision_fallback",
 	"visual_uninspected",
 	"model_uncertainty",
@@ -151,13 +153,27 @@ interface IoiAudit extends Readonly<Record<(typeof IOI_AUDIT_FIELDS)[number], st
 	readonly rubricKind: "ioi_complexity";
 }
 
+const IAIO_AUDIT_FIELDS = ["modeling", "leakage", "validation", "experiments"] as const;
+const IAIO_TAGS = new Set(getErrorTaxonomyForTrack("IAIO").map(({ tag }) => tag));
+
+type TheoryCriterion = Pick<ImoCritiqueMilestone, "title" | "awardedPoints" | "maxPoints" | "evidence">;
+
+interface IaioAudit extends Readonly<Record<(typeof IAIO_AUDIT_FIELDS)[number], string>> {
+	readonly trackId: "IAIO";
+	readonly rubricKind: "iaio_theory_experiment";
+	readonly theory: readonly TheoryCriterion[];
+}
+
 export type AttemptCritiqueRecord =
 	| ImoAttemptCritiqueRecord
 	| IphoAttemptCritiqueRecord
+	| (AttemptCritiqueRecordBase & IaioAudit)
 	| (AttemptCritiqueRecordBase & IoiAudit);
 
 export interface DeriveCritiqueUncertaintyNoticesInput {
 	readonly trackId?: CritiqueTrackId;
+	readonly hasLocalMetrics?: boolean;
+	readonly hasCodeSummary?: boolean;
 	readonly groundingSource: HintGroundingSource;
 	readonly localVerification: CritiqueLocalVerificationState;
 	readonly visionMode: HintVisionMode;
@@ -194,12 +210,12 @@ export interface ParsedIphoCritiqueOutput {
 	readonly modelUncertaintyNotes: readonly string[];
 }
 
-interface ParsedIoiCritiqueOutput extends IoiAudit,
-	Pick<AttemptCritiqueRecordBase, "summary" | "suggestedOutcome" | "suggestedErrorTags"> {
+interface ParsedAuditBase extends Pick<AttemptCritiqueRecordBase, "summary" | "suggestedOutcome" | "suggestedErrorTags"> {
 	readonly modelUncertaintyNotes: readonly string[];
 }
 
-export type ParsedCritiqueOutput = ParsedImoCritiqueOutput | ParsedIphoCritiqueOutput | ParsedIoiCritiqueOutput;
+export type ParsedCritiqueOutput = ParsedImoCritiqueOutput | ParsedIphoCritiqueOutput |
+	(ParsedAuditBase & (IoiAudit | IaioAudit));
 
 const CRITIQUE_TRACK_SET: ReadonlySet<string> = new Set(CRITIQUE_TRACK_IDS);
 const LOCAL_VERIFICATION_SET: ReadonlySet<string> = new Set(CRITIQUE_LOCAL_VERIFICATION_STATES);
@@ -258,6 +274,9 @@ const CRITIQUE_BASE_REQUIRED_KEYS = [
 
 const CRITIQUE_BASE_OPTIONAL_KEYS = ["requestId", "presolveId", "warnings"] as const;
 
+const IAIO_CRITIQUE_ALLOWED_KEYS = new Set<string>([
+	...CRITIQUE_BASE_REQUIRED_KEYS, ...CRITIQUE_BASE_OPTIONAL_KEYS, "trackId", "rubricKind", "theory", ...IAIO_AUDIT_FIELDS,
+]);
 const IOI_CRITIQUE_ALLOWED_KEYS = new Set<string>([
 	...CRITIQUE_BASE_REQUIRED_KEYS, ...CRITIQUE_BASE_OPTIONAL_KEYS, "trackId", "rubricKind", ...IOI_AUDIT_FIELDS,
 ]);
@@ -381,7 +400,12 @@ export function deriveCritiqueUncertaintyNotices(
 		});
 	}
 
-	if (params.localVerification === "disabled" && params.trackId !== "IOI") {
+	if (params.trackId === "IAIO") {
+		const limitations = [IAIO_LIMITS];
+		if (!params.hasLocalMetrics) limitations.push("No valid local metrics for this workspace snapshot.");
+		if (!params.hasCodeSummary) limitations.push("No workspace code excerpts available.");
+		notices.push({ code: "local_evaluation_limits", message: limitations.join(" ") });
+	} else if (params.localVerification === "disabled" && params.trackId !== "IOI") {
 		notices.push({
 			code: "local_verifier_disabled",
 			message:
@@ -1015,23 +1039,45 @@ function parseIphoCritiquePayload(
 	};
 }
 
-function parseIoiCritiquePayload(raw: Record<string, unknown>): ParsedIoiCritiqueOutput {
+function isTheoryBreakdown(value: unknown): value is TheoryCriterion[] {
+	return Array.isArray(value) && value.length > 0 && value.length <= MAX_CRITIQUE_MILESTONES &&
+		value.every(item => isPlainObject(item) && hasExactKeys(item, ["title", "awardedPoints", "maxPoints", "evidence"]) &&
+			isNonBlankBoundedString(item.title, MAX_CRITIQUE_TEXT_FIELD_LENGTH) &&
+			isNonBlankBoundedString(item.evidence, MAX_CRITIQUE_TEXT_FIELD_LENGTH) &&
+			typeof item.maxPoints === "number" && item.maxPoints > 0 && item.maxPoints <= MAX_CRITIQUE_SUBPART_POINTS &&
+			typeof item.awardedPoints === "number" && item.awardedPoints >= 0 && item.awardedPoints <= item.maxPoints);
+}
+
+function parseAuditPayload(raw: Record<string, unknown>, trackId: "IOI" | "IAIO"): ParsedAuditBase & (IoiAudit | IaioAudit) {
 	if (raw.suggestedOutcome !== "partial" && raw.suggestedOutcome !== "solved") {
-		throw new Error("IOI suggestedOutcome must be partial or solved.");
+		throw new Error(`${trackId} suggestedOutcome must be partial or solved.`);
 	}
-	const audit = (field: (typeof IOI_AUDIT_FIELDS)[number]) =>
+	const audit = (field: string) =>
 		requireTrimmedBoundedString(raw[field], field, MAX_CRITIQUE_TEXT_FIELD_LENGTH);
-	return {
-		trackId: "IOI",
-		rubricKind: "ioi_complexity",
+	const tags = trackId === "IOI" ? IOI_TAGS : IAIO_TAGS;
+	const base: ParsedAuditBase = {
 		summary: requireTrimmedBoundedString(raw.summary, "summary", MAX_CRITIQUE_SUMMARY_LENGTH),
+		suggestedOutcome: raw.suggestedOutcome,
+		suggestedErrorTags: parseOptionalSuggestedErrorTags(raw.suggestedErrorTags).filter(tag => tags.has(tag)),
+		modelUncertaintyNotes: parseOptionalModelUncertaintyNotes(raw.uncertaintyNotes),
+	};
+	if (trackId === "IAIO") {
+		if (!isTheoryBreakdown(raw.theory)) {
+			throw new Error("IAIO theory requires a rubric breakdown with valid points and evidence.");
+		}
+		return {
+			...base, trackId, rubricKind: "iaio_theory_experiment", theory: raw.theory,
+			modeling: audit("modeling"), leakage: audit("leakage"),
+			validation: audit("validation"), experiments: audit("experiments"),
+		};
+	}
+	return {
+		...base, trackId,
+		rubricKind: "ioi_complexity",
 		timeComplexity: audit("timeComplexity"),
 		spaceComplexity: audit("spaceComplexity"),
 		edgeCases: audit("edgeCases"),
 		subtaskProgress: audit("subtaskProgress"),
-		suggestedOutcome: raw.suggestedOutcome,
-		suggestedErrorTags: parseOptionalSuggestedErrorTags(raw.suggestedErrorTags).filter((tag) => IOI_TAGS.has(tag)),
-		modelUncertaintyNotes: parseOptionalModelUncertaintyNotes(raw.uncertaintyNotes),
 	};
 }
 
@@ -1041,11 +1087,11 @@ export function parseCritiqueAgentOutput(
 ): ParsedCritiqueOutput {
 	if (!isCritiqueTrackId(task.trackId)) {
 		throw new Error(
-			`Rubric critique is only supported for Tracks IMO, IPhO and IOI (received Track ${String(task.trackId)}).`,
+			`Unknown rubric critique Track ${String(task.trackId)}.`,
 		);
 	}
 	const parsed = extractCritiqueJsonObject(rawText);
-	if (task.trackId === "IOI") return parseIoiCritiquePayload(parsed);
+	if (task.trackId === "IOI" || task.trackId === "IAIO") return parseAuditPayload(parsed, task.trackId);
 	return task.trackId === "IMO"
 		? parseImoCritiquePayload(parsed)
 		: parseIphoCritiquePayload(parsed, task);
@@ -1244,6 +1290,14 @@ export function isValidAttemptCritiqueRecord(value: unknown): value is AttemptCr
 	if (!isPlainObject(value)) return false;
 	const { trackId } = value;
 
+	if (trackId === "IAIO") {
+		return value.rubricKind === "iaio_theory_experiment" && isTheoryBreakdown(value.theory) &&
+			Object.keys(value).every(key => IAIO_CRITIQUE_ALLOWED_KEYS.has(key)) &&
+			hasValidCritiqueBaseFields(value) && Array.isArray(value.suggestedErrorTags) &&
+			value.suggestedErrorTags.every(tag => IAIO_TAGS.has(tag)) &&
+			IAIO_AUDIT_FIELDS.every(key => isNonBlankBoundedString(value[key], MAX_CRITIQUE_TEXT_FIELD_LENGTH));
+	}
+
 	if (trackId === "IOI") {
 		return value.rubricKind === "ioi_complexity" &&
 			Object.keys(value).every((key) => IOI_CRITIQUE_ALLOWED_KEYS.has(key)) &&
@@ -1367,6 +1421,11 @@ export function cloneAttemptCritiqueRecord(critique: AttemptCritiqueRecord): Att
 }
 
 export function formatCritiqueScoreLabel(critique: AttemptCritiqueRecord): string {
+	if (critique.trackId === "IAIO") {
+		const score = critique.theory.reduce((sum, item) => sum + item.awardedPoints, 0);
+		const max = critique.theory.reduce((sum, item) => sum + item.maxPoints, 0);
+		return `ML theory · ${roundPoints(score)} / ${roundPoints(max)}`;
+	}
 	if (critique.trackId === "IOI") {
 		return critique.suggestedOutcome === "solved" ? "Solved" : "Partial progress";
 	}
