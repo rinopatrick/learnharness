@@ -277,6 +277,8 @@ const mimeTypes: Record<string, string> = {
 /** Injectable, trusted-local-code host. Importing this module does no IO. */
 export function createPluginHost(deps: PluginHostDependencies) {
 	// Installed packages/state are runtime inputs, not build-time dependencies.
+	// Keep the runtime dist joins annotated too: a dynamic root plus a literal
+	// "dist" otherwise picks up test fixture builds in the standalone trace.
 	const directory = path.resolve(/* turbopackIgnore: true */ deps.directory);
 	const stateFile = path.resolve(/* turbopackIgnore: true */ directory, "..", "plugins-state.json");
 	const updates = createCommunityUpdateStore(directory);
@@ -1295,7 +1297,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 				// Capture the retained directory itself, not just its pathname, at
 				// queued admission. No-live publication rechecks it after attesting.
 				const retained = update ? undefined : fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
-				if (retained && (!retained.isDirectory() || state.catalog[id]?.repository !== listing.repository || exists(path.join(root, "dist")))) throw new PluginHostError(409, "Plugin availability changed. Refresh Browse.");
+				if (retained && (!retained.isDirectory() || state.catalog[id]?.repository !== listing.repository || exists(path.join(/* turbopackIgnore: true */ root, "dist")))) throw new PluginHostError(409, "Plugin availability changed. Refresh Browse.");
 				if (update && state.enabled[id] !== false) { state.enabled[id] = false; writeState(stateFile, state); }
 				let candidate: Package | undefined;
 				const attest = (stagedRoot: string, tree: string) => {
@@ -1315,7 +1317,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 						// Revision and contents are path-independent; only retarget the
 						// in-memory package after the staged bytes become live.
 						candidate!.rootDirectory = root;
-						candidate!.directory = path.join(root, "dist");
+						candidate!.directory = path.join(/* turbopackIgnore: true */ root, "dist");
 					}
 				} catch (error) {
 					const pkg = packages.get(listing.id);

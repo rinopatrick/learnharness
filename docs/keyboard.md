@@ -20,13 +20,17 @@ in-app cheat sheet. See [Getting started](getting-started.md) for setup.
 | New session | Mod+N |
 | Rename current session | F2 |
 | Toggle all your thinking in the session | Mod+T |
-| Toggle all Why explanations in the session | Mod+Y |
+| Toggle all Why explanations and Recall/Explain Answer disclosures in the session | Mod+Y |
 | Toggle all agent thinking in the session | Unbound |
+| Open Session Structure | Unbound |
 | Find in session / search graph or chains view | Mod+F |
 | Shortcut cheat sheet | ? |
 
-Surface-specific actions require their surface to be mounted. Bare shortcuts
-such as **?** and **F2** do not fire while typing; modifier shortcuts still do.
+Surface-specific actions require their surface to be mounted. Any action can
+be rebound to a single key such as **/**. Whatever is focused goes first:
+shortcuts without Mod or Alt, such as **?** and **F2**, do not fire while typing,
+a Space shortcut leaves Space to a focused button, and dialogs and menus block
+them. Modifier shortcuts still work while typing.
 
 In an active lesson, **Mod+J** opens the side-question editor. Reopening remembers
 your last Pin or Unpin choice in browser storage. The desktop app may forget this
@@ -37,9 +41,17 @@ In an active chat, **Mod+Y** also toggles Why from the composer. **Mod+Shift+Z**
 redoes a composer edit. Rebinding Why frees **Mod+Y** for composer redo.
 
 **Settings → Keyboard** displays the registry and offers Rebind, per-action
-Reset, and Reset all controls. Overrides are stored on this device in
-localStorage (`lh:keymap`), not in the learning-data settings file. Contextual
+Reset, and Reset all controls. Only the shortcuts you changed are saved, on this
+device and not in the learning-data settings file. A browser keeps them in
+localStorage (`lh:keymap`). The desktop app keeps them in
+`ui-preferences-shortcuts.json` in its profile folder, because its localStorage
+starts empty on each launch; if that file is damaged, shortcuts are the defaults
+and the file is left as it is. While the file can't be read or written, Settings →
+Keyboard says that changes will be lost on restart. Contextual
 question keys are shown as **Fixed — part of this screen**, not rebindable.
+While a question is using **1–9**, Space or the arrows, those go to the question
+before any shortcut. **Enter**, **Tab** and **Esc** are reserved; an action can
+only be reset to one that is its default.
 Tab and Esc also have dedicated handling outside ordinary registry dispatch.
 
 ## Right panel shortcuts
@@ -53,6 +65,12 @@ side-question composer). A new press elsewhere leaves the existing window
 shortcut alone.
 Chrome reserves **Mod+W** for closing the browser tab; use the right-panel tab's
 X or rebind the action to an available chord in **Settings → Keyboard**.
+
+Bind **Open Session Structure** in **Settings → Keyboard** to open the tab and
+focus its first control from a teaching session, including from another right-panel tab.
+If the **Session structure** tab itself is focused, **Arrow Down** enters the outline. In the outline,
+**Up/Down** and **Home/End** move between controls, and **Enter/Space** activate
+the focused control. Tab keeps its existing behavior.
 
 ## Keyboard layouts
 
@@ -88,7 +106,9 @@ handling; this is not a guarantee for every OS/IME or layout-specific key.
   server, including for background turns; it also detaches any local stream.
 
 To keep dictated text, stop dictation with **Mod+D** / Stop rather than the
-fallback Esc cancellation.
+fallback Esc cancellation. If the recorder cannot confirm it received the end
+of the audio, it keeps any transcript it recovered in the draft and pauses the
+pending action so you can review the text before continuing.
 
 Tab and Shift+Tab do not move focus in the right panel. A focused host input can
 still use its own Shift+Tab thinking shortcut. Inactive tabs cannot receive focus.
@@ -115,19 +135,25 @@ precedence; focused fields and the right panel retain their own bindings.
 - In the **chat composer**, **question answer/thinking fields**, and **practice
   thinking field**, **Enter submits**; **Shift+Enter** inserts a newline;
   **Mod+Enter** also submits. Select questions still need a valid selection,
-  Other answer or I don't know, as applicable. In-session chat, text answers
-  and native practice thinking can submit text, pasted images, or both.
+  Other answer or I don't know, as applicable. Chat and opening messages,
+  text answers and native practice thinking can submit text, pasted images, or both.
   Submission is disabled during compaction.
 - The composer's action follows its state: send text/images (or steer a running
   turn), Stop when busy with no sendable content, or **Next problem** when empty
   in the practice pause.
 - Plain **Enter outside a typing surface** also submits the active question or
   practice response when valid, or advances from the practice pause. A
-  pointer-clicked transcript button does not steal this submit. Keyboard-focused
-  buttons and buttons in open menus/dialogs retain native Enter activation.
+  pointer-clicked transcript control does not steal this submit. Keyboard-focused
+  buttons and transcript summaries, and buttons in open menus/dialogs, retain
+  native Enter activation. Space also toggles a focused transcript disclosure.
+- From an open, focused tool summary, **→** moves into the first payload box
+  and then to the second if present. **←** returns toward the summary. **↑/↓**
+  scroll within the focused box. Enter in a payload box does not submit or
+  reveal a pending question.
 - When a pending check is closed, **Enter** opens it rather than submitting a
-  hidden answer. In **Thinking while reading**, Enter / Mod+Enter opens that
-  waiting check; otherwise Enter makes a newline and Mod+Enter leaves the field.
+  hidden answer, unless the focused control owns Enter. In **Thinking while
+  reading**, Enter / Mod+Enter opens that waiting check; otherwise Enter makes
+  a newline and Mod+Enter leaves the field.
 - The single-line **Other…** answer submits on Enter, including Shift+Enter.
 - In the chat composer, the question and practice fields, the side-question box
   and **Thinking while reading**, a newline typed in a list item starts the next
@@ -162,15 +188,18 @@ submission conventions above.
 
 ## Pasting learner images
 
-In the in-session chat composer and native question and practice editors,
-paste PNG, JPEG, WebP or GIF clipboard images with **Mod+V**. Remove an
-attachment with its thumbnail's X. A select question's images accompany its
-thinking, not its selection. Accepted submissions clear their captured
-attachments; unaccepted submissions keep them for retry. Images require an
-image-capable model. The attachments are in-memory drafts, not saved across
-navigation or restart. Opening prompts, side questions, reading-thinking and
-plugin editors do not have this clipboard feature. File-path attachment chips
-and drag-and-drop keep their existing behavior.
+In the learner composer (Home, New session and an ongoing session) and in
+native question and practice editors, paste PNG, JPEG, WebP or GIF clipboard
+images with **Mod+V**. Remove an attachment with its thumbnail's X. A select
+question's images accompany its thinking, not its selection. Accepted
+submissions clear their captured attachments; unaccepted submissions keep
+them for retry. Images require an image-capable model. Opening attachments
+travel in memory to the new session with the opening message. If the browser
+loads a new document instead, the composer keeps any opening text and asks
+you to paste the images again; it does not send the incomplete message.
+Unsent images are not saved on reload or restart. Side questions,
+reading-thinking and plugin editors do not have this clipboard feature.
+File-path attachment chips and drag-and-drop keep their existing behavior.
 
 ## Chains view
 

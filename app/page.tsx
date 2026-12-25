@@ -1,4 +1,5 @@
 import { Home } from "@/components/home";
+import { ComposerModelDisplay } from "@/components/model-picker";
 import { readSettingsRecord } from "@/src/server/boot";
 import { resolveSettings, slotsConfigured } from "@/src/core";
 
@@ -16,7 +17,12 @@ export default function HomePage() {
 	// the chains view. Resolved through the one core resolver (missing
 	// section / absent key → factory default on); re-read per navigation.
 	const rendering = resolveSettings(record ?? null).graph.rendering;
+	// Home stays off the model catalog at first paint (src/server/boot.ts), so
+	// this seed names the saved model and leaves its levels to the client.
+	const strong = record?.models?.strong;
 	return (
-		<Home initialConfigured={slotsConfigured(record?.models)} rendering={rendering} />
+		<ComposerModelDisplay seed={{ model: strong?.model, thinkingLevel: strong?.thinkingLevel }}>
+			<Home initialConfigured={slotsConfigured(record?.models)} rendering={rendering} />
+		</ComposerModelDisplay>
 	);
 }

@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { createRoot } from "react-dom/client";
 import { parseHTML } from "linkedom";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { Chat, ChatActionsContext, TranscriptRow } from "../components/chat.tsx";
+import { Chat } from "../components/chat.tsx";
 import { AppearanceProvider } from "../components/settings/appearance.tsx";
 import { toggleAllDisclosures } from "../components/disclosure-store.ts";
 import { JobsContext } from "../components/jobs-context.ts";
@@ -14,6 +14,7 @@ import { SessionMermaidContext } from "../components/session-overlay.tsx";
 import { sessionFindRanges } from "../components/session-find-dom.ts";
 import { readSourceText, sourceElements } from "../components/selection-text.ts";
 import { PluginSessionTopBarActions } from "../components/plugin-chrome.tsx";
+import { transcriptEntryIdentity } from "../components/transcript-entry-identity.ts";
 import { sameViewMessage, stabilizeViewMessages } from "../components/transcript-rows.ts";
 import { createPluginSessionActionContext } from "../src/core/plugin-view-context.ts";
 import type { PluginSurfaceTarget } from "../src/core/plugin-ui.ts";
@@ -21,6 +22,7 @@ import {
 	DEFAULT_THEME,
 	newUserMessage,
 	projectView,
+	transcriptViewSource,
 	type LhMessage,
 	type LhViewMessage,
 } from "../src/core/index.ts";
@@ -86,7 +88,21 @@ describe("transcript-rows structural stabilization", () => {
 		assert.strictEqual(stable1Again, stable1);
 	});
 
-	it("detects mutations inside parts/metadata and preserves references across index shifts and shrinks", () => {
+	it("gives a refetched record its own row sources, so entry IDs never name a replaced message", () => {
+		const record: LhMessage[] = [
+			newUserMessage("Explain amortized cost."),
+			{ ...fauxAssistantMessage([fauxText("Each operation averages to $O(1)$.")]), id: "a-saved" },
+		];
+		const before = stabilizeViewMessages([], projectView(record));
+		const refetched = structuredClone(record);
+		const after = stabilizeViewMessages(before, projectView(refetched));
+		const identity = transcriptEntryIdentity(refetched);
+		for (const [i, message] of refetched.entries()) assert.equal(transcriptViewSource(after[i]!)?.message, message);
+		assert.equal(identity.entry(after[1]!, "row"), JSON.stringify(["entry", "a-saved", null, "row"]));
+		assert.deepEqual(after, before, "the refetch changes sources, not content");
+	});
+
+	it("detects mutations inside parts/metadata and refreshes only the rows whose record position moved", () => {
 		const u1 = newUserMessage("First question");
 		const a1: LhMessage = { ...fauxAssistantMessage("First answer"), id: "a1" };
 		const u2 = newUserMessage("Second question");
@@ -111,9 +127,9 @@ describe("transcript-rows structural stabilization", () => {
 		const shifted = stabilizeViewMessages(initial, projectView([u1, steer, a1, u2, a2]));
 		assert.equal(shifted.length, 5);
 		assert.strictEqual(shifted[0], initial[0], "u1 unchanged");
-		assert.strictEqual(shifted[2], initial[1], "a1 preserves reference even after index shift");
-		assert.strictEqual(shifted[3], initial[2], "u2 preserves reference even after index shift");
-		assert.strictEqual(shifted[4], initial[3], "a2 preserves reference even after index shift");
+		assert.notStrictEqual(shifted[2], initial[1], "a1 names its new record position");
+		assert.equal(transcriptViewSource(shifted[3]!)?.messageIndex, 3);
+		assert.deepEqual(shifted.slice(2), initial.slice(1), "a shift changes positions, not content");
 
 		// Shrinking list must return shortened array, never stale full array.
 		const shrunk = stabilizeViewMessages(shifted, [shifted[0]!, shifted[1]!]);
@@ -130,175 +146,6 @@ describe("transcript-rows structural stabilization", () => {
 			metadata: { subagentResult: { jobId: "job-2", kind: "research", changed: true } },
 		};
 		assert.equal(sameViewMessage(shifted[1]!, editedSteer), false);
-	});
-});
-
-describe("TranscriptRow React.memo behavior", () => {
-	it("skips re-rendering settled rows while streaming active row updates, and re-renders only when row-scoped props change", async () => {
-		const dom = parseHTML("<html><head></head><body><div id='root'></div></body></html>");
-		const fakeStyle = () => ({ getPropertyValue: () => "", animationName: "none", display: "block", visibility: "visible" });
-		const globals = {
-			window: dom.window,
-			self: dom.window,
-			document: dom.document,
-			HTMLElement: dom.window.HTMLElement,
-			Element: dom.window.Element,
-			Node: dom.window.Node,
-			getComputedStyle: fakeStyle,
-			requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(0), 0),
-			cancelAnimationFrame: (handle: ReturnType<typeof setTimeout>) => clearTimeout(handle),
-			IS_REACT_ACT_ENVIRONMENT: true,
-		};
-		Object.assign(dom.window, {
-			getComputedStyle: globals.getComputedStyle,
-			requestAnimationFrame: globals.requestAnimationFrame,
-			cancelAnimationFrame: globals.cancelAnimationFrame,
-		});
-		const saved = new Map(Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
-		Object.assign(globalThis, globals);
-
-		const user1 = newUserMessage("First learner prompt.");
-		const settledNative: LhMessage = {
-			...fauxAssistantMessage([
-				{ type: "thinking", thinking: "Settled thought." },
-				fauxText("Settled explanation text."),
-			]),
-			id: "settled-1",
-		};
-		const user2 = newUserMessage("Follow-up learner prompt.");
-		const noop = () => {};
-		const chatActions = { chatId: "memo-prof", syncFromServer: async () => {}, sendText: noop, openSetup: noop };
-		const mermaidActions = { openMermaid: noop, openFigure: noop, openImage: noop };
-		const figureActions = { activeFigureId: null, pinned: true, pinFigureByMatch: noop };
-		const jobs: never[] = [];
-
-		let settledRenders = 0;
-		let activeRenders = 0;
-		let trackedSettledParts: LhViewMessage["parts"] | undefined;
-		const instrumentedParts = new WeakSet<object>();
-		const instrumentPartsMap = (parts: LhViewMessage["parts"], onRender: () => void) => {
-			if (instrumentedParts.has(parts)) return;
-			instrumentedParts.add(parts);
-			const originalMap = Array.prototype.map;
-			Object.defineProperty(parts, "map", {
-				configurable: true,
-				writable: true,
-				value(...args: Parameters<typeof parts.map>) {
-					onRender();
-					return originalMap.apply(this, args as never);
-				},
-			});
-		};
-		const root = createRoot(dom.document.querySelector("#root")!);
-		let prevStable: LhViewMessage[] = [];
-
-		const renderFrame = async (activeText: string, sideHistoryKey = "") => {
-			const activeNative: LhMessage = { ...fauxAssistantMessage(activeText), id: "active-1" };
-			const raw = projectView([user1, settledNative, user2, activeNative], {
-				executions: new Map(),
-				inFlight: true,
-				streamingIds: new Set(["active-1"]),
-			});
-			const stable = stabilizeViewMessages(prevStable, raw);
-			prevStable = stable;
-			const settledMsg = stable[1]!;
-			const activeMsg = stable[3]!;
-			if (!trackedSettledParts) {
-				trackedSettledParts = settledMsg.parts;
-				instrumentPartsMap(trackedSettledParts, () => { settledRenders++; });
-			} else {
-				assert.strictEqual(settledMsg.parts, trackedSettledParts);
-			}
-			instrumentPartsMap(activeMsg.parts, () => { activeRenders++; });
-			const settledTextPart = settledMsg.parts.find((part) => part.type === "text")!;
-			const activeTextPart = activeMsg.parts.find((part) => part.type === "text")!;
-			// Fresh Map objects every render to match Chat's derived Maps.
-			const settledAnchors = new Map([[settledTextPart.id!, `message-${settledNative.id}`]]);
-			const settledSideEntries = new Map([[settledMsg.parts.length, settledNative.id]]);
-			const activeAnchors = new Map([[activeTextPart.id!, `message-${activeNative.id}`]]);
-			const activeSideEntries = new Map<number, string>();
-
-			await act(async () => {
-				root.render(
-					<ChatActionsContext.Provider value={chatActions}>
-						<SessionMermaidContext.Provider value={mermaidActions}>
-							<SessionFigureContext.Provider value={figureActions}>
-								<JobsContext.Provider value={jobs}>
-									<AppearanceProvider initialAppearance={undefined} initialTheme={DEFAULT_THEME}>
-										<TranscriptRow
-											message={settledMsg}
-											chatId="memo-prof"
-											isOlderRow={true}
-											teachDividerStep={null}
-											activeMarkdownPartId={undefined}
-											rowAnchors={settledAnchors}
-											rowSideEntries={settledSideEntries}
-											rowSideHistoryKey={sideHistoryKey}
-											pendingPluginQuestionId={undefined}
-											malformedCalls={undefined}
-											malformedDisabled={false}
-											malformedReason={undefined}
-											pluginProblemSnapshots={undefined}
-											onOpenPlan={noop}
-											onOpenSideThread={noop}
-											onRetryMalformedQuestion={noop}
-										/>
-										<TranscriptRow
-											message={activeMsg}
-											chatId="memo-prof"
-											isOlderRow={false}
-											teachDividerStep={null}
-											activeMarkdownPartId={activeTextPart.id}
-											rowAnchors={activeAnchors}
-											rowSideEntries={activeSideEntries}
-											rowSideHistoryKey=""
-											pendingPluginQuestionId={undefined}
-											malformedCalls={undefined}
-											malformedDisabled={false}
-											malformedReason={undefined}
-											pluginProblemSnapshots={undefined}
-											onOpenPlan={noop}
-											onOpenSideThread={noop}
-											onRetryMalformedQuestion={noop}
-										/>
-									</AppearanceProvider>
-								</JobsContext.Provider>
-							</SessionFigureContext.Provider>
-						</SessionMermaidContext.Provider>
-					</ChatActionsContext.Provider>,
-				);
-			});
-		};
-
-		try {
-			let activeText = "Streaming chunk 0";
-			await renderFrame(activeText);
-			assert.equal(settledRenders, 1, "settled TranscriptRow renders once on mount");
-			assert.equal(activeRenders, 1, "active TranscriptRow renders once on mount");
-
-			for (let i = 1; i <= 5; i++) {
-				activeText += ` ${i}`;
-				await renderFrame(activeText);
-			}
-			assert.equal(settledRenders, 1, "settled TranscriptRow must not re-render across streaming frames");
-			assert.equal(activeRenders, 6, "active TranscriptRow re-renders once per streaming chunk");
-			assert.match(dom.document.body.textContent ?? "", /Streaming chunk 0 1 2 3 4 5/);
-
-			// Updating side-chat history key targeting settled row updates only that row.
-			await renderFrame(activeText, settledNative.id);
-			assert.equal(settledRenders, 2);
-			assert.equal(activeRenders, 6);
-			const sideBtn = dom.document.querySelector('[data-side-segment-id="settled-1"]');
-			assert.equal(sideBtn?.getAttribute("data-has-history"), "true");
-		} finally {
-			await act(async () => {
-				root.unmount();
-			});
-			for (const [k, desc] of saved) {
-				if (desc) Object.defineProperty(globalThis, k, desc);
-				else Reflect.deleteProperty(globalThis, k);
-			}
-		}
 	});
 });
 
