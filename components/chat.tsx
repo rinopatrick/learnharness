@@ -128,6 +128,7 @@ import type { SessionInputViewReader, SessionViewTargets, NativeQuestionViewStat
 import type { DispatchJobStatus, Phase3, QuestionAnswerData, QuestionFormDraft, TurnUsage, SessionPricing } from "@/src/core";
 import { isSubagentSteer, newestLearnerTurnFrom, stabilizeViewMessages, transcriptTeachingCut } from "./transcript-rows";
 import { renderTranscriptFlow, type TranscriptEntry, type TranscriptEntryKind, type TranscriptGroup } from "./transcript-flow";
+import { createTranscriptGroupCache, type TranscriptGroupSource } from "./transcript-group-cache";
 import { TranscriptNote, TranscriptWorkingNote, transcriptLearnerSurfaceClass } from "./transcript-entry";
 import { TRANSCRIPT_QUIET_ACTION_INK, TranscriptEntryActions, transcriptActionAnchor } from "./transcript-entry-actions";
 import { transcriptEntryIdentity } from "./transcript-entry-identity";
@@ -1246,14 +1247,19 @@ export function Chat({
 			toggle: () => recording.toggleFor({ id: destinationId, append: (text) => sideThread.saveDraft(id, joinDictation(sideThread.draftFor(id), text), true) }),
 			finish: () => recording.finishFor(destinationId) };
 	};
+	// Rows outlive this render in the group cache, so they open through a ref.
+	const openSideThreadRef = useRef(openSideThread);
+	openSideThreadRef.current = openSideThread;
+	const openSideThreadFromRow = useCallback((args: SideThreadOpenArgs) => openSideThreadRef.current(args), []);
+	const hasSideHistory = (sourceMessageId: string) => sideThread.threads.some((thread) => thread.anchor.messageId === sourceMessageId && thread.messages.length > 0);
 	const dockActionPrefix = useId();
 	const renderSideAction = (sourceMessageId: string, id?: string) => {
-		const hasHistory = sideThread.threads.some((thread) => thread.anchor.messageId === sourceMessageId && thread.messages.length > 0);
+		const hasHistory = hasSideHistory(sourceMessageId);
 		return <Button id={id} type="button" variant="ghost" size="icon-xs" data-testid="side-conversation-button" data-side-segment-id={sourceMessageId}
 			data-has-history={hasHistory} aria-label={hasHistory ? "Open side conversation" : "Ask a side question"}
 			title={hasHistory ? "Open side conversation" : "Ask a side question"}
 			className={hasHistory ? "border border-border/60 text-muted-foreground focus-visible:text-foreground" : TRANSCRIPT_QUIET_ACTION_INK}
-			onClick={(event) => openSideThread({ sourceMessageId, anchor: { kind: "element", element: transcriptActionAnchor(event.currentTarget) } })}>
+			onClick={(event) => openSideThreadFromRow({ sourceMessageId, anchor: { kind: "element", element: transcriptActionAnchor(event.currentTarget) } })}>
 			<MessageCircleQuestionIcon aria-hidden className="size-3.5" fill="currentColor" fillOpacity={hasHistory ? 0.12 : 0} />
 		</Button>;
 	};
@@ -2340,7 +2346,7 @@ export function Chat({
 			else {
 				const id = `${dockActionPrefix}-dock-action-${encodeURIComponent(JSON.stringify([groupKey, segment]))}`;
 				entries.push({ key: `side:${segment}`, kind: "attached", dockOnlyAction: {
-					id, open: (element) => openSideThread({ sourceMessageId: segment, anchor: { kind: "element", element } }),
+					id, open: (element) => openSideThreadFromRow({ sourceMessageId: segment, anchor: { kind: "element", element } }),
 				}, node: <div className="relative" data-transcript-anchor="">
 					<TranscriptEntryActions atAnchor>{renderSideAction(segment, id)}</TranscriptEntryActions>
 				</div> });
@@ -2447,6 +2453,31 @@ export function Chat({
 		return learner;
 	};
 
+	const [reuseTranscriptGroups] = useState(createTranscriptGroupCache);
+	// List EVERY changing value renderTranscriptMessage reads, here or in the
+	// row's own inputs below. A missing one leaves a stale row on screen.
+	const sharedRowInputs = [transcriptIds, canonicalSourceIds, overviewId, transcriptPluginActions, surfaceTarget, chatId, dockActionPrefix,
+		busy, compacting, !!pending, pendingPlugin?.questionId, openPlan, send, openSideThreadFromRow, reportDemoOpen];
+	const transcriptGroupSource = (m: LhViewMessage, index?: number): TranscriptGroupSource => {
+		const mi = index ?? -1;
+		const own: unknown[] = [m, index === undefined, mi < newestTurnFrom];
+		if (m.role === "assistant") {
+			const segments = [...sideEntries.get(m.id) ?? []].map(([at, segment]) => [at, segment, hasSideHistory(segment)]);
+			const anchors = m.parts.map(part => part.type === "text" ? sourceTextJumpId(part, sourceTextParts)
+				: part.type === "step-start" && part.sourceMessageId ? sourceTextParts.has(part.sourceMessageId) : null);
+			own.push(transcriptTeachingCut(m, mi, phases), status === "streaming" && mi === messages.length - 1,
+				m.parts.some(part => part.id !== undefined && part.id === activeMarkdownPartId) ? activeMarkdownPartId : undefined,
+				malformedQuestions.some(call => m.parts.some(part => part.sourceMessageId === call.messageId)) ? malformedQuestions : undefined,
+				JSON.stringify([segments, anchors]));
+		} else {
+			own.push(restoredDemos.has(m.id), ...m.parts.map(part => {
+				const submitted = part.type === "data-plugin-problem-submission" ? readPluginProblemSubmission(part.data) : null;
+				return submitted ? pluginProblemById(nativeMessages, submitted.problemId) : null;
+			}));
+		}
+		return { key: transcriptIds.group(m, mi), inputs: [...sharedRowInputs, ...own], render: () => renderTranscriptMessage(m, index) };
+	};
+
 	const transcriptTail: TranscriptEntry[] = [];
 	if (messages.length === 0 && !busy) transcriptTail.push({ key: "empty", kind: "block", node: <ConversationEmptyState
 		title="New session" description="The teacher will open by probing what you already know." /> });
@@ -2513,7 +2544,7 @@ export function Chat({
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent scrollClassName="relative" className="min-h-full gap-0 p-0" style={dockExitFloor ? { minHeight: `max(100%, ${dockExitFloor}px)` } : undefined}>
 						<div ref={transcriptColumnRef} data-session-find-root="" className={`${COLUMN} lh-transcript-flow flex ${dockExitFloor ? "flex-none" : "flex-1"} flex-col pt-4`}>
-							{renderTranscriptFlow([...transcriptRows.map(({ message, index }) => renderTranscriptMessage(message, index)), { key: "session-tail:", entries: transcriptTail }], transcriptPluginActions)}
+							{renderTranscriptFlow([...reuseTranscriptGroups(transcriptRows.map(({ message, index }) => transcriptGroupSource(message, index))), { key: "session-tail:", entries: transcriptTail }], transcriptPluginActions)}
 						</div>
 
 						{/* The dock's reserved tail (DockOverlay reports its height):

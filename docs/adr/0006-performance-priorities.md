@@ -32,6 +32,7 @@ Adopt **three ordered, migration-free in-memory waves** (zero on-disk storage fo
    - **Scope:** `components/chat.tsx`.
    - **Design:** Wrap settled transcript rows (`<SubagentSteerCard>`, `<PhaseDivider>`, marker cards, and settled message bubbles) in `React.memo` so streaming `message_update` frames do not re-render earlier rows, while preserving Find-in-chat, disclosure state, text selection, and streaming behavior.
    - **Target (#8 synthetic profile):** `streamChunkUpdate200 < 16 ms` median (within the 60 fps frame budget; initial mount virtualization deferred).
+   - **Amended 2026-12-26:** upstream now draws the transcript through `renderTranscriptFlow`, which replaced the memoized row component. Settled rows are reused by `components/transcript-group-cache.ts` instead. Measured on the same benchmark: `57 ms` median without reuse, `9-11 ms` with it.
 
 3. **P2 — Store `(mtimeMs, size)` caches + `getGraph()` memoization on `graphRevision()`** ([#39](https://github.com/rinopatrick/learnharness/issues/39))
    - **Scope:** `src/store/chats.ts`, `src/server/graph.ts`, `src/store/graph.ts`, `src/core/graph.ts`.

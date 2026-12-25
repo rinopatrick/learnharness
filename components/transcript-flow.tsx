@@ -35,6 +35,10 @@ export interface TranscriptGroup {
 	wrap?: (entries: ReactNode, visible: boolean) => ReactNode;
 }
 
+/** The last drawing of a group, with the neighbours its seams depended on.
+ * Only a group object kept by the row cache can come back for it. */
+const drawn = new WeakMap<TranscriptGroup, { before: readonly unknown[]; after: { previous?: VisibleKind; dockAction?: DockOnlyTranscriptAction; proseSeamKey: string }; element: ReactNode }>();
+
 /** Own the seam between visible entries, regardless of provider steps or
  * message containers. A named cut supplies its own whole seam. Plain rules
  * end one run of tutor prose before the next kind of entry, never going into
@@ -50,7 +54,16 @@ export function renderTranscriptFlow(groups: readonly TranscriptGroup[], pluginA
 	let previous: VisibleKind | undefined;
 	let precedingDockAction: DockOnlyTranscriptAction | undefined;
 	let proseSeamKey = "";
-	return groups.map(({ key: groupKey, entries, actionRail, wrap }) => {
+	return groups.map((group) => {
+		const { key: groupKey, entries, actionRail, wrap } = group;
+		const following = nextCommitted + entries.filter(({ kind, provisional }) => commitsRule(kind, provisional)).length;
+		const before = [pluginActions, previous, precedingDockAction, proseSeamKey, committed[following]];
+		const old = drawn.get(group);
+		if (old && old.before.every((value, i) => value === before[i])) {
+			({ previous, dockAction: precedingDockAction, proseSeamKey } = old.after);
+			nextCommitted = following;
+			return old.element;
+		}
 		let visible = false;
 		const nodes: ReactNode[] = [];
 		for (const { key, kind, node, provisional, rail, descriptor, overviewId, actions, dockOnlyAction } of entries) {
@@ -81,6 +94,8 @@ export function renderTranscriptFlow(groups: readonly TranscriptGroup[], pluginA
 				: node;
 			nodes.push(<Fragment key={`row:${key}`}>{space}{body}</Fragment>);
 		}
-		return <Fragment key={groupKey}>{wrap ? wrap(nodes, visible) : nodes}</Fragment>;
+		const element = <Fragment key={groupKey}>{wrap ? wrap(nodes, visible) : nodes}</Fragment>;
+		drawn.set(group, { before, after: { previous, dockAction: precedingDockAction, proseSeamKey }, element });
+		return element;
 	});
 }
