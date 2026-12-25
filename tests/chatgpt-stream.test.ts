@@ -180,6 +180,16 @@ test("no terminal completed is never success; late quota/incomplete streams are 
 	}
 });
 
+test("a usage limit reported inside an accepted stream names the limit, not the connection", async () => {
+	// Recorded from the live API: HTTP 200, then a nested error event that the SDK throws before any stream hook runs.
+	responseEvents = [{ type: "error", sequence_number: 3, error: { message: "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.", type: "invalid_request_error", param: null, code: "subscription_sharing_usage_limit_exceeded" } }];
+	const engine = piEngineForSpec({ provider: "chatgpt", id: model.id }, false);
+	const result = await engine.streamFn(engine.model, context(), {}).result();
+	assert.equal(result.stopReason, "error");
+	assert.match(result.errorMessage ?? "", /plan usage limit reached.*https:\/\/chatgpt\.com\/settings\/usage/);
+	assert.doesNotMatch(result.errorMessage ?? "", /Check your connection|Subscription Sharing/);
+});
+
 test("request-too-large errors are actionable without echoing provider details", async (t) => {
 	const expected = "ChatGPT request exceeded the size limit (HTTP 413). Start a new session or use smaller images. No API-key fallback was used.";
 	for (const sample of ["413 Payload Too Large", "HTTP status 413", "request too large", "Entity Too Large", "body too large", "error code: request_too_large"]) {
