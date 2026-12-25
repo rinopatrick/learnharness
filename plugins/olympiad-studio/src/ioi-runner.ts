@@ -2,7 +2,9 @@ import { lstat, opendir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { type IoiCaseResult, type IoiDraft, type IoiMode, MAX_IOI_CASES, MAX_IOI_DETAIL } from "./ioi.ts";
 import type { LocalVerifierSettings } from "./local-verifier.ts";
-import { runLocalProcess, runLocalProcessSequence, type LocalProcessObservation } from "./subprocess-runner.ts";
+import {
+	observeProcess, runLocalProcess, runLocalProcessSequence, withTempWorkspace, type LocalProcessObservation,
+} from "./subprocess-runner.ts";
 
 interface IoiRunInput {
 	readonly draft: IoiDraft;
@@ -36,33 +38,42 @@ function tokens(text: string): string {
 	return text.trim().replace(/\s+/gu, " ");
 }
 
-async function runCase(options: IoiRunInput, test: TestCase): Promise<IoiCaseResult> {
-	const { draft, settings, tempRoot, signal } = options;
-	const cpp = draft.language === "cpp";
+/** Compile solution.cpp in `directory` and return the program's absolute path. */
+async function compile(options: IoiRunInput, directory: string): Promise<string> {
+	const { settings, signal } = options;
 	const binary = process.platform === "win32" ? "solution.exe" : "solution";
+	const result = await observeProcess(directory, {
+		...settings, signal,
+		executable: settings.gppExecutable,
+		args: ["solution.cpp", "-o", binary, "-std=c++17", "-O2"],
+	});
+	const issue = failure({ ...result, stdoutTruncated: false });
+	if (issue) throw new Error(bounded(`Compilation failed. ${issue}`));
+	return path.join(directory, binary);
+}
+
+async function runCase(options: IoiRunInput, test: TestCase, program?: string): Promise<IoiCaseResult> {
+	const { draft, settings, tempRoot, signal } = options;
 	const runtimeDirectory = process.platform === "win32" && path.isAbsolute(settings.gppExecutable)
 		? path.dirname(settings.gppExecutable) : undefined;
 	let elapsedMs = 0;
-	const execution = {
-		stdinUtf8: test.input,
-		onElapsed: (ms: number) => { elapsedMs = ms; },
-	};
-	const results = await runLocalProcessSequence({
+	const [result] = await runLocalProcessSequence({
 		...settings, tempRoot, signal,
-		files: { [cpp ? "solution.cpp" : "solution.py"]: draft.source },
-		steps: cpp ? [
-			{ executable: settings.gppExecutable, args: ["solution.cpp", "-o", binary, "-std=c++17", "-O2"] },
-			{ executable: `./${binary}`, args: [], runtimeDirectory, ...execution },
-		] : [{ executable: settings.pythonExecutable, args: ["solution.py"], ...execution }],
+		files: program ? {} : { "solution.py": draft.source },
+		steps: [{
+			...(program ? { executable: program, args: [], runtimeDirectory }
+				: { executable: settings.pythonExecutable, args: ["solution.py"] }),
+			stdinUtf8: test.input,
+			onElapsed: (ms: number) => { elapsedMs = ms; },
+		}],
 	});
-	const last = results[results.length - 1]!;
-	const issue = failure(last);
-	const passed = !issue && tokens(last.stdout) === tokens(test.expected);
-	const detail = cpp && results.length === 1 ? `Compilation failed. ${issue}` : issue ?? (passed ? "Passed" : "Wrong answer");
+	const issue = failure(result!);
+	const passed = !issue && tokens(result!.stdout) === tokens(test.expected);
+	const detail = issue ?? (passed ? "Passed" : "Wrong answer");
 	return {
 		name: test.name, passed, elapsedMs, detail: bounded(detail),
 		...(!passed && !issue ? {
-			input: bounded(test.input), expected: bounded(test.expected), actual: bounded(last.stdout),
+			input: bounded(test.input), expected: bounded(test.expected), actual: bounded(result!.stdout),
 		} : {}),
 	};
 }
@@ -123,26 +134,36 @@ async function* stressCases(directory: string, options: IoiRunInput): AsyncGener
 	}
 }
 
-export async function runIoiTests(options: IoiRunInput): Promise<IoiCaseResult[]> {
+async function* selectCases(options: IoiRunInput): AsyncGenerator<TestCase> {
 	const { draft, mode, testdataPath, signal } = options;
-	signal.throwIfAborted();
-	if (!draft.source.trim()) throw new Error("Enter solution code before running tests.");
-	const results: IoiCaseResult[] = [];
 	if (mode === "sample") {
 		if (!draft.samples.length || draft.samples.length > MAX_IOI_CASES) throw new Error(`Provide 1 to ${MAX_IOI_CASES} samples.`);
-		for (const [i, sample] of draft.samples.entries()) {
-			results.push(await runCase(options, { name: `Sample ${i + 1}`, ...sample }));
-		}
-		return results;
+		for (const [i, sample] of draft.samples.entries()) yield { name: `Sample ${i + 1}`, ...sample };
+		return;
 	}
 	if (!testdataPath || !path.isAbsolute(testdataPath) || !(await lstat(testdataPath)).isDirectory()) {
 		throw new Error("Configure an absolute IOI testdata directory on the Task.");
 	}
-	const cases = mode === "stress" ? stressCases(testdataPath, options) : localCases(testdataPath, signal);
-	for await (const test of cases) {
-		const result = await runCase(options, test);
+	yield* mode === "stress" ? stressCases(testdataPath, options) : localCases(testdataPath, signal);
+}
+
+async function runCases(options: IoiRunInput, buildDirectory?: string): Promise<IoiCaseResult[]> {
+	const results: IoiCaseResult[] = [];
+	let program: string | undefined;
+	for await (const test of selectCases(options)) {
+		if (buildDirectory) program ??= await compile(options, buildDirectory);
+		const result = await runCase(options, test, program);
 		results.push(result);
-		if (mode === "stress" && !result.passed) break;
+		if (options.mode === "stress" && !result.passed) break;
 	}
 	return results;
+}
+
+export async function runIoiTests(options: IoiRunInput): Promise<IoiCaseResult[]> {
+	const { draft, tempRoot, signal } = options;
+	signal.throwIfAborted();
+	if (!draft.source.trim()) throw new Error("Enter solution code before running tests.");
+	if (draft.language !== "cpp") return runCases(options);
+	return withTempWorkspace({ tempRoot, signal, files: { "solution.cpp": draft.source } },
+		(directory) => runCases(options, directory));
 }
