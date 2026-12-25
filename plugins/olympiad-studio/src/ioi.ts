@@ -27,6 +27,7 @@ export interface IoiCaseResult {
 
 export interface IoiRun {
 	mode: IoiMode;
+	/** Always set for local and stress runs. Set for a sample run only when it used a grader. */
 	testdataPath?: string;
 	disclaimer: string;
 	stale: boolean;
@@ -73,7 +74,7 @@ export function isIoiRunList(value: unknown): value is IoiRun[] {
 	const seen = new Set<IoiMode>();
 	for (const run of value) {
 		if (!record(run, ["mode", "testdataPath", "disclaimer", "stale", "cases"]) || !isIoiMode(run.mode) ||
-			(run.mode === "sample" ? run.testdataPath !== undefined : !text(run.testdataPath, MAX_WORKSPACE_PATH_LENGTH)) ||
+			!(text(run.testdataPath, MAX_WORKSPACE_PATH_LENGTH) || (run.mode === "sample" && run.testdataPath === undefined)) ||
 			seen.has(run.mode) || run.disclaimer !== IOI_TIMING_DISCLAIMER || typeof run.stale !== "boolean" ||
 			!Array.isArray(run.cases) || !run.cases.length || run.cases.length > MAX_IOI_CASES ||
 			!run.cases.every(isCaseResult)) return false;

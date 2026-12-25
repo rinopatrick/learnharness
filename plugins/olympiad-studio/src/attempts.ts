@@ -2246,7 +2246,7 @@ export function normalizeStoredAttemptRecord(
 		const cloned = cloneAttemptRecord(record);
 		if (task && cloned.status === "in_progress" && !cloned.critique) {
 			for (const run of cloned.ioiRuns ?? []) {
-				if (run.mode !== "sample" && run.testdataPath !== task.workspaceLinks?.ioiTestdataPath) run.stale = true;
+				if (run.testdataPath !== undefined && run.testdataPath !== task.workspaceLinks?.ioiTestdataPath) run.stale = true;
 			}
 		}
 		if (cloned.verificationObservations === undefined) {
