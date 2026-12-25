@@ -55,9 +55,11 @@ saves the language, source and editable samples with your notes and timer.
   `brute.py` reads that input from stdin and prints the expected output.
   The runner tries seeds 1 through 10 and stops at the first failure.
 
-Each test uses a fresh temporary directory. C++ compilation and execution
-share the timeout for that case. The timer measures execution only. Local
-wall-clock timings depend on your machine and cannot establish an Online
+Each run compiles a C++ solution once, then executes it for every test. Each
+test uses a fresh temporary directory. Compilation and each execution get the
+full configured timeout separately. If compilation fails or times out, the run
+stops with one error and executes no tests. The timer measures execution only.
+Local wall-clock timings depend on your machine and cannot establish an Online
 Judge time or memory limit verdict. **Cancel run** stops the active run.
 
 No local run contacts the coach. The attempt keeps the latest result for each

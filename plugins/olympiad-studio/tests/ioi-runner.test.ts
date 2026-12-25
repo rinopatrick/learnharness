@@ -43,17 +43,10 @@ test("sample runs compare tokens and report each verdict in an isolated workspac
 	assert.deepEqual(await readdir(options.tempRoot), []);
 });
 
-test("compiler failures, timeouts and truncated prefixes never count as successful tests", async (t) => {
+test("solution timeouts and truncated prefixes never count as successful tests", async (t) => {
 	const options = await fixture(t);
 	const mode = "sample";
 	const samples = [{ input: "", expected: "a".repeat(1024) }];
-	const [compilation] = await runIoiTests({
-		...options, mode,
-		draft: { language: "cpp", samples, source: "console.error('compile error'); process.exitCode = 2;" },
-	});
-	assert.equal(compilation?.passed, false);
-	assert.equal(compilation?.elapsedMs, 0);
-	assert.match(compilation!.detail, /Compilation failed.*\ncompile error/u);
 	const [truncated] = await runIoiTests({
 		...options, mode,
 		settings: { ...options.settings, stdoutCapBytes: 1024 },
@@ -95,7 +88,7 @@ test("cancellation stops the active test and skips the remaining cases", async (
 	assert.deepEqual(await readdir(options.tempRoot), []);
 });
 
-test("local tests match .out and .ans in filename order and invoke a compiler per input", async (t) => {
+test("local tests match .out and .ans in filename order and compile the solution once", async (t) => {
 	const options = await fixture(t);
 	const { testdataPath } = options;
 	for (const [file, text] of Object.entries({
@@ -116,7 +109,71 @@ test("local tests match .out and .ans in filename order and invoke a compiler pe
 	assert.deepEqual(cases.map(c => [c.name, c.passed]), [["a.in", true], ["b.in", false]]);
 	assert.ok(cases.every(c => c.elapsedMs > 0));
 	assert.deepEqual(await readdir(options.tempRoot), []);
-	assert.equal(await readFile(marker, "utf8"), "xx");
+	assert.equal(await readFile(marker, "utf8"), "x");
+});
+
+// The fake compiler is Node: it runs solution.cpp as a script, and its "binary" is Node reading a program from stdin.
+const fakeCompiler = "require('node:fs').copyFileSync(process.execPath, process.argv[process.argv.indexOf('-o') + 1]);";
+
+test("C++ cases run in separate directories that contain neither earlier files nor the build", async (t) => {
+	const options = await fixture(t);
+	const input = `const fs = require("node:fs"); console.log(fs.readdirSync(".").length); fs.writeFileSync("left-behind", "");`;
+	const cases = await runIoiTests({
+		...options, mode: "sample",
+		draft: { language: "cpp", source: fakeCompiler, samples: [{ input, expected: "0" }, { input, expected: "0" }] },
+	});
+	assert.deepEqual(cases.map(c => [c.passed, c.detail]), [[true, "Passed"], [true, "Passed"]]);
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("a compile error or timeout is reported once and runs no case", async (t) => {
+	const options = await fixture(t);
+	const samples = [{ input: "", expected: "" }, { input: "", expected: "" }];
+	const run = (source: string, timeoutMs: number) => runIoiTests({
+		...options, mode: "sample", settings: { ...options.settings, timeoutMs },
+		draft: { language: "cpp", samples, source },
+	});
+	await assert.rejects(run("console.error('expected ;'); process.exitCode = 2;", 30_000), /^Error: Compilation failed\. Exit code 2\nexpected ;/u);
+	await assert.rejects(run("setInterval(() => {}, 1000)", 1_000), /^Error: Compilation failed\. Process exceeded the 1000ms timeout/u);
+	assert.deepEqual(await readdir(options.tempRoot), []);
+});
+
+test("slow compilation does not reduce the time a solution may use", async (t) => {
+	const options = await fixture(t);
+	const [result] = await runIoiTests({
+		...options, mode: "sample", settings: { ...options.settings, timeoutMs: 4_000 },
+		draft: {
+			language: "cpp", source: `setTimeout(() => { ${fakeCompiler} }, 2_500);`,
+			samples: [{ input: "setTimeout(() => console.log('done'), 2_500)", expected: "done" }],
+		},
+	});
+	assert.ok(result?.passed, result?.detail);
+});
+
+test("cancelling during compilation stops the compiler and removes the build", async (t) => {
+	const options = await fixture(t);
+	const controller = new AbortController();
+	const marker = path.join(options.testdataPath, "compiling");
+	const rejected = assert.rejects(runIoiTests({
+		...options, signal: controller.signal, mode: "sample",
+		draft: {
+			language: "cpp", samples: [{ input: "", expected: "" }],
+			source: `require("node:fs").writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000);`,
+		},
+	}), { name: "AbortError" });
+	let pid = 0;
+	try {
+		for (let i = 0; i < 250 && !pid; i++) {
+			await new Promise(resolve => setTimeout(resolve, 20));
+			pid = Number(await readFile(marker, "utf8").catch(() => "0"));
+		}
+	} finally {
+		controller.abort();
+	}
+	await rejected;
+	assert.ok(pid);
+	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+	assert.deepEqual(await readdir(options.tempRoot), []);
 });
 
 test("Windows solutions can find the configured compiler's runtime outside PATH", { skip: process.platform !== "win32" }, async (t) => {

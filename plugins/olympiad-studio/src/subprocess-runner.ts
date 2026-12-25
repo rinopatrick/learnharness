@@ -252,6 +252,30 @@ export async function runLocalProcess(input: RunLocalProcessInput): Promise<Loca
 	return results[results.length - 1]!;
 }
 
+/** Give `use` a fresh directory under `tempRoot`, and remove it however `use` ends. */
+export async function withTempWorkspace<T>(
+	input: Pick<RunLocalProcessInput, "tempRoot" | "files" | "signal">,
+	use: (workspace: string) => Promise<T>,
+): Promise<T> {
+	checkAbort(input.signal);
+	let workspace: string | undefined;
+	try {
+		await mkdir(input.tempRoot, { recursive: true });
+		checkAbort(input.signal);
+		workspace = await mkdtemp(path.join(input.tempRoot, "verify-"));
+		checkAbort(input.signal);
+		await writeWorkspaceFiles(workspace, input.files);
+		checkAbort(input.signal);
+		return await use(workspace);
+	} finally {
+		try {
+			if (workspace !== undefined) await rm(workspace, { recursive: true, force: true });
+		} finally {
+			checkAbort(input.signal);
+		}
+	}
+}
+
 export async function runLocalProcessSequence(
 	input: Omit<RunLocalProcessInput, "executable" | "args" | "stdinUtf8"> & {
 		readonly steps: readonly RunLocalProcessStep[];
@@ -261,14 +285,7 @@ export async function runLocalProcessSequence(
 	if (input.steps.length === 0) {
 		throw new Error("At least one process step is required.");
 	}
-	let workspace: string | undefined;
-	try {
-		await mkdir(input.tempRoot, { recursive: true });
-		checkAbort(input.signal);
-		workspace = await mkdtemp(path.join(input.tempRoot, "verify-"));
-		checkAbort(input.signal);
-		await writeWorkspaceFiles(workspace, input.files);
-		checkAbort(input.signal);
+	return withTempWorkspace(input, async (workspace) => {
 		const observations: LocalProcessObservation[] = [];
 		const startedAt = Date.now();
 		for (const step of input.steps) {
@@ -294,11 +311,5 @@ export async function runLocalProcessSequence(
 			if (observation.status !== "exited" || observation.exitCode !== 0) break;
 		}
 		return observations;
-	} finally {
-		try {
-			if (workspace !== undefined) await rm(workspace, { recursive: true, force: true });
-		} finally {
-			checkAbort(input.signal);
-		}
-	}
+	});
 }
