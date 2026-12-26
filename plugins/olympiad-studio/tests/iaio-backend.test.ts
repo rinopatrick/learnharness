@@ -105,7 +105,9 @@ test("binding alone never executes code, local metrics and bounded logs survive 
 	t.after(() => reopened.deactivate());
 	const stored = (await reopened.call<StudioState>("get-state")).attempts[0]!;
 	assert.deepEqual(stored.iaioRuns?.map(run => run.metrics), [first.metrics, { loss: 0.04 }]);
-	assert.equal(stored.iaioWorkspace?.directory, h.directory);
+	// Binding stores the directory from fs.promises.realpath(), which expands Windows 8.3 short names.
+	// fs.realpathSync() keeps the short name, so compare against the native canonical path.
+	assert.equal(stored.iaioWorkspace?.directory, fs.realpathSync.native(h.directory));
 });
 
 test("rejects missing paths, traversal and a script replaced by an escaping symlink", async (t) => {
