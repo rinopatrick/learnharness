@@ -2259,7 +2259,7 @@ export function activate(
 			const controller = new AbortController();
 			localRuns.set(attemptId, { requestId, controller });
 			try {
-				const cases = await runIoiTests({
+				const { cases, testdataPath } = await runIoiTests({
 					draft: attempt.ioiDraft,
 					mode,
 					testdataPath: task.workspaceLinks?.ioiTestdataPath,
@@ -2274,12 +2274,11 @@ export function activate(
 					if (!attempt.ioiDraft || (attempt.stage !== "solo" && attempt.stage !== "hinting")) {
 						throw new Error("The IOI attempt is no longer active.");
 					}
-					const testdataPath = mode === "sample" ? undefined : task.workspaceLinks?.ioiTestdataPath;
 					const run: IoiRun = {
 						mode, cases, disclaimer: IOI_TIMING_DISCLAIMER,
 						...(testdataPath && { testdataPath }),
 						stale: ioiInputsChanged(mode, draft, attempt.ioiDraft) ||
-							(mode !== "sample" && testdataPath !== latestTask.workspaceLinks?.ioiTestdataPath),
+							(testdataPath !== undefined && testdataPath !== latestTask.workspaceLinks?.ioiTestdataPath),
 					};
 					const runs = (attempt.ioiRuns ?? []).filter((prior) => prior.mode !== mode);
 					return { ...attempt, updatedAt: nowIso, ioiRuns: [...runs, run] };
