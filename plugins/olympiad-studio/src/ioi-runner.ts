@@ -15,6 +15,14 @@ interface IoiRunInput {
 	readonly signal: AbortSignal;
 }
 
+export interface IoiRunOutput {
+	readonly cases: IoiCaseResult[];
+	/** The testdata directory, when this run used files from it. */
+	readonly testdataPath?: string;
+}
+
+const MAX_GRADER_FILES = 33;
+
 interface TestCase {
 	name: string;
 	input: string;
@@ -38,14 +46,28 @@ function tokens(text: string): string {
 	return text.trim().replace(/\s+/gu, " ");
 }
 
+/** Read grader.cpp and the top-level headers, or nothing when the directory has no grader. */
+async function readGrader(directory: string, signal: AbortSignal): Promise<Record<string, string> | undefined> {
+	const names: string[] = [];
+	for await (const { name } of await opendir(directory)) {
+		signal.throwIfAborted();
+		if (name === "grader.cpp" || name.endsWith(".h")) names.push(name);
+	}
+	if (!names.includes("grader.cpp")) return undefined;
+	if (names.length > MAX_GRADER_FILES) throw new Error(`Keep at most ${MAX_GRADER_FILES - 1} .h files next to grader.cpp.`);
+	const files: Record<string, string> = {};
+	for (const name of names) files[name] = await readAsset(directory, signal, name);
+	return files;
+}
+
 /** Compile solution.cpp in `directory` and return the program's absolute path. */
-async function compile(options: IoiRunInput, directory: string): Promise<string> {
+async function compile(options: IoiRunInput, directory: string, withGrader: boolean): Promise<string> {
 	const { settings, signal } = options;
 	const binary = process.platform === "win32" ? "solution.exe" : "solution";
 	const result = await observeProcess(directory, {
 		...settings, signal,
 		executable: settings.gppExecutable,
-		args: ["solution.cpp", "-o", binary, "-std=c++17", "-O2"],
+		args: ["solution.cpp", ...(withGrader ? ["grader.cpp"] : []), "-o", binary, "-std=c++17", "-O2"],
 	});
 	const issue = failure({ ...result, stdoutTruncated: false });
 	if (issue) throw new Error(bounded(`Compilation failed. ${issue}`));
@@ -134,6 +156,14 @@ async function* stressCases(directory: string, options: IoiRunInput): AsyncGener
 	}
 }
 
+async function isTestdataDirectory(directory: string): Promise<boolean> {
+	if (!path.isAbsolute(directory)) return false;
+	const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+	return info?.isDirectory() ?? false;
+}
+
 async function* selectCases(options: IoiRunInput): AsyncGenerator<TestCase> {
 	const { draft, mode, testdataPath, signal } = options;
 	if (mode === "sample") {
@@ -141,17 +171,17 @@ async function* selectCases(options: IoiRunInput): AsyncGenerator<TestCase> {
 		for (const [i, sample] of draft.samples.entries()) yield { name: `Sample ${i + 1}`, ...sample };
 		return;
 	}
-	if (!testdataPath || !path.isAbsolute(testdataPath) || !(await lstat(testdataPath)).isDirectory()) {
+	if (!testdataPath || !await isTestdataDirectory(testdataPath)) {
 		throw new Error("Configure an absolute IOI testdata directory on the Task.");
 	}
 	yield* mode === "stress" ? stressCases(testdataPath, options) : localCases(testdataPath, signal);
 }
 
-async function runCases(options: IoiRunInput, buildDirectory?: string): Promise<IoiCaseResult[]> {
+async function runCases(options: IoiRunInput, build?: { directory: string; withGrader: boolean }): Promise<IoiCaseResult[]> {
 	const results: IoiCaseResult[] = [];
 	let program: string | undefined;
 	for await (const test of selectCases(options)) {
-		if (buildDirectory) program ??= await compile(options, buildDirectory);
+		if (build) program ??= await compile(options, build.directory, build.withGrader);
 		const result = await runCase(options, test, program);
 		results.push(result);
 		if (options.mode === "stress" && !result.passed) break;
@@ -159,11 +189,20 @@ async function runCases(options: IoiRunInput, buildDirectory?: string): Promise<
 	return results;
 }
 
-export async function runIoiTests(options: IoiRunInput): Promise<IoiCaseResult[]> {
-	const { draft, tempRoot, signal } = options;
+export async function runIoiTests(options: IoiRunInput): Promise<IoiRunOutput> {
+	const { draft, mode, testdataPath, tempRoot, signal } = options;
 	signal.throwIfAborted();
 	if (!draft.source.trim()) throw new Error("Enter solution code before running tests.");
-	if (draft.language !== "cpp") return runCases(options);
-	return withTempWorkspace({ tempRoot, signal, files: { "solution.cpp": draft.source } },
-		(directory) => runCases(options, directory));
+	const grader = testdataPath && await isTestdataDirectory(testdataPath)
+		? await readGrader(testdataPath, signal) : undefined;
+	const used = grader || mode !== "sample" ? { testdataPath } : {};
+	if (draft.language !== "cpp") {
+		if (grader) throw new Error("This Task provides grader.cpp, which needs a C++ solution. Switch the language to C++.");
+		return { ...used, cases: await runCases(options) };
+	}
+	const cases = await withTempWorkspace(
+		{ tempRoot, signal, files: { ...grader, "solution.cpp": draft.source } },
+		(directory) => runCases(options, { directory, withGrader: !!grader }),
+	);
+	return { ...used, cases };
 }

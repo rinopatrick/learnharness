@@ -313,6 +313,49 @@ describe("Olympiad Studio Solo Attempt backend RPCs", () => {
 		await assert.rejects(run("stress", saved.attemptsRevision), VersionConflictError);
 	});
 
+	test("a sample result that used a grader becomes outdated when the testdata directory changes", async (t) => {
+		const dataDirectory = makeTempDir();
+		const testdata = makeTempDir();
+		fs.writeFileSync(path.join(testdata, "grader.cpp"), "");
+		const harness = createHarness({ dataDirectory, clock: new FakeClock(T0_ISO) });
+		t.after(async () => {
+			await harness.deactivate();
+			cleanupDir(dataDirectory);
+			cleanupDir(testdata);
+		});
+		const { call } = harness;
+		const state = await call<StudioState>("get-state");
+		await call("save-settings", {
+			localVerifier: { gppExecutable: process.execPath }, expectedRevision: state.revisions.settings,
+		});
+		const node = state.syllabi.IOI[0]!;
+		const { task, state: withTask } = await call<CreateTaskOutput>("create-task", {
+			trackId: "IOI", tier: node.tier, title: "Nile", statement: "Implement calculate_costs.",
+			syllabusNodeIds: [node.id], sourceKind: "curated_external", originFormat: "markdown",
+			workspaceLinks: { ioiTestdataPath: testdata }, expectedRevision: state.revisions.tasks,
+		});
+		const started = await call<StartAttemptOutput>("start-attempt", {
+			taskId: task.id, expectedRevision: withTask.revisions.attempts,
+		});
+		const attemptId = started.attempt.id;
+		const drafted = await call<AttemptMutationOutput>("save-attempt-draft", {
+			attemptId, expectedRevision: started.state.revisions.attempts,
+			ioiDraft: {
+				language: "cpp", samples: [{ input: "console.log(1)", expected: "1" }],
+				source: "require('node:fs').copyFileSync(process.execPath, process.argv[process.argv.indexOf('-o') + 1]);",
+			},
+		});
+		const run = await call<AttemptMutationOutput>("run-ioi-tests", {
+			attemptId, mode: "sample", requestId: "grader_run", expectedRevision: drafted.state.revisions.attempts,
+		});
+		assert.deepEqual(run.attempt.ioiRuns?.map((r) => [r.stale, r.cases[0]?.passed]), [[false, true]]);
+		await call("update-task", {
+			taskId: task.id, expectedRevision: withTask.revisions.tasks, workspaceLinks: null,
+		});
+		const reread = await call<GetAttemptOutput>("get-attempt", { attemptId });
+		assert.deepEqual(reread.attempt.ioiRuns?.map((r) => r.stale), [true]);
+	});
+
 	test("enters silent solo stage with zero AI calls, enforces provenance and single active attempt per task, and never leaks spoilerVault", async () => {
 		const dataDir = makeTempDir();
 		const clock = new FakeClock(T0_ISO);

@@ -55,6 +55,23 @@ saves the language, source and editable samples with your notes and timer.
   `brute.py` reads that input from stdin and prints the expected output.
   The runner tries seeds 1 through 10 and stops at the first failure.
 
+For a Task that supplies a grader, put `grader.cpp` and its `.h` files directly
+in the testdata directory, next to any `.in` files:
+
+```text
+nile/
+  grader.cpp
+  nile.h
+  01.in
+  01.out
+```
+
+All three actions then compile `grader.cpp` with your C++ solution. The runner
+copies only `grader.cpp` and up to 32 top-level `.h` files, each up to 16 MiB,
+and never changes the directory. Without `grader.cpp`, your solution must read
+stdin and write stdout itself. Custom checkers and interactive Tasks are not
+supported.
+
 Each run compiles a C++ solution once, then executes it for every test. Each
 test uses a fresh temporary directory. Compilation and each execution get the
 full configured timeout separately. If compilation fails or times out, the run
