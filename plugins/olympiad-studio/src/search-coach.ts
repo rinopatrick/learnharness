@@ -72,7 +72,8 @@ export const CRITIQUE_AGENT_PREFIX = "olympiad-search-coach-critique-v1";
 export const PRESOLVER_AGENT_PREFIX = "olympiad-presolver-v1";
 export const SEARCH_COACH_MAX_TURNS = 6;
 export const PRESOLVER_MAX_TURNS = 4;
-export const DEFAULT_COACH_TIMEOUT_MS = 120_000;
+/** Proof grading at high reasoning effort can take well over a minute, so leave generous headroom. */
+export const DEFAULT_COACH_TIMEOUT_MS = 420_000;
 
 const MAX_PRESOLVE_WRITE_ATTEMPTS = 4;
 const MAX_AGENT_IDENTIFIER_LENGTH = 128;
@@ -632,10 +633,23 @@ function rubricRequirements(task: StoredTaskRecord): string {
 	if (task.trackId === "IMO") {
 		return [
 			...common,
-			"Score on the official IMO 0-7 scale. Award partial credit for established milestones. Accept valid alternative proofs even when they diverge from the reference.",
+			"Score on the official IMO 0-7 scale. Accept valid alternative proofs even when they diverge from the reference.",
+			"Fix the score before writing milestones. First identify the central claim: the step that carries the main difficulty of the problem. Then check whether the learner actually proves it. Grade what is proven, not how complete or polished the text looks.",
+			[
+				"Choose the score from these levels:",
+				"- 7: complete and rigorous.",
+				"- 6: complete except for a minor slip that is easy to repair.",
+				"- 4-5: a correct full strategy whose steps are proven, except that an essential step is incomplete or rests on a true, correctly named theorem or standard technique that does establish it but is not carried out.",
+				"- 2-3: substantial, nontrivial progress on the central claim is proven, but the proof is far from complete.",
+				"- 1: only preliminary progress that a full solution would use.",
+				"- 0: no meaningful progress.",
+			].join("\n"),
+			"Routine work earns at most 1 point in total. This covers restating the problem, small cases, a correct final answer and checking an example.",
+			"When the central claim is not proven, decide why. If the learner names a true theorem or standard technique that does establish it, treat it as an incomplete step and use the 4-5 level when the rest is proven. If the claim is false, cites a result that is wrong or does not apply, is supported only by examples, or is stated with no method at all, then work that depends on it earns nothing: score at most 1, or 2-3 if other substantial progress is proven.",
+			"If the marking scheme in the grounding assigns points explicitly, its allocation overrides these levels.",
 			"Include score (integer 0-7), alternativeStrategyAccepted (boolean) and, if applicable, alternativeStrategyNote (string).",
 			`Include a nonempty milestones array. Each entry needs id, title, integer awardedPoints and maxPoints, status (${IMO_MILESTONE_STATUSES.join("|")}) and evidence from the learner's work.`,
-			"Milestone awardedPoints must sum to score. Milestone maxPoints must sum to 7.",
+			"Use the milestones to explain the score you fixed. Give most of the maxPoints to the central claim and at most 1 in total to routine work. Milestone awardedPoints must sum to score. Milestone maxPoints must sum to 7.",
 			`Include logicalGaps, an array of errors and hidden assumptions, each with id, location, kind (${IMO_GAP_KINDS.join("|")}), severity (${IMO_GAP_SEVERITIES.join("|")}), description and suggestion. Use [] for a complete proof.`,
 			"Use short, unique alphanumeric IDs.",
 		].join("\n");

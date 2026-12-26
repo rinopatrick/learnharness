@@ -103,6 +103,28 @@ async function readWork(turn: FakeAgentTurnContext) {
 	return { attemptId, grounding: JSON.stringify(grounding.content), work: JSON.stringify(work.content) };
 }
 
+test("a careful critique that needs six minutes still reaches the learner", async (t) => {
+	const { call, agents } = setup(t, async (turn) => {
+		if (turn.definition.id.startsWith(PRESOLVER_AGENT_PREFIX)) {
+			await turn.callTool("read_task_for_presolve", { taskId: extractTaskIdFromPrompt(turn.prompt) });
+			return "Confidence: high\nCaveats:\n- Check termination.\n\n" + SECRET_PRESOLVE_BODY;
+		}
+		await readWork(turn);
+		t.mock.timers.tick(6 * MINUTE_MS);
+		return imoResponse;
+	});
+	const { attemptId, expectedRevision } = await start(call);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const result = await call<SubmitAttemptCritiqueOutput>("submit-attempt-critique", {
+		attemptId,
+		expectedRevision,
+		requestId: "slow-critique",
+		scratchpad: "Assume a minimal counterexample and descend.",
+	});
+	assert.equal(result.critique.trackId, "IMO");
+	assert.deepEqual(agents.abortedSessionIds, []);
+});
+
 test("IOI critiques current code and local evidence without granting the coach execution tools", async (t) => {
 	const source = "process.stdout.write('42')";
 	const { call, agents, dataDirectory } = setup(t, async (turn) => {
