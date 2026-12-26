@@ -1,4 +1,11 @@
-import type { LhViewMessage } from "@/src/core";
+import { teachStepIndex, transcriptViewSource, type LhViewMessage, type LhViewPart, type Phase3 } from "@/src/core";
+
+/** Match the transcript's exact Teaching cut, including inside a group
+ * whose earlier provider step is still presenting the Plan. */
+export function transcriptTeachingCut(message: LhViewMessage, index: number, phases: readonly Phase3[]): number | null {
+	return message.role === "assistant" && index > 0 && phases[index] === "teach" && phases[index - 1] !== "teach"
+		? teachStepIndex(message.parts) : null;
+}
 
 export function isSubagentSteer(message: LhViewMessage): boolean {
 	return (message.metadata as { subagentResult?: unknown } | undefined)?.subagentResult != null;
@@ -45,6 +52,14 @@ export function sameViewMessage(a: LhViewMessage, b: LhViewMessage): boolean {
 	return true;
 }
 
+/** A row's identity comes from the exact record message behind it, so equal
+ * content from a refetched or shifted record is not the same row. */
+function sameViewSource(a: LhViewMessage | LhViewPart, b: LhViewMessage | LhViewPart): boolean {
+	const left = transcriptViewSource(a), right = transcriptViewSource(b);
+	return left === right || (left?.message === right?.message
+		&& left?.messageIndex === right?.messageIndex && left?.contentIndex === right?.contentIndex);
+}
+
 /** Reuse previous LhViewMessage references for unchanged transcript rows across
  * projectView() calls so React.memo row wrappers skip re-rendering settled turns. */
 export function stabilizeViewMessages(
@@ -71,7 +86,8 @@ export function stabilizeViewMessages(
 			}
 			candidate = prevById.get(item.id);
 		}
-		if (candidate && sameViewMessage(candidate, item)) {
+		if (candidate && sameViewMessage(candidate, item) && sameViewSource(candidate, item)
+			&& candidate.parts.every((part, at) => sameViewSource(part, item.parts[at]!))) {
 			stabilized[i] = candidate;
 			if (candidate !== positional) allReused = false;
 		} else {
@@ -80,20 +96,4 @@ export function stabilizeViewMessages(
 		}
 	}
 	return allReused ? prev : stabilized;
-}
-
-export function sameFlatMap<K, V>(
-	a: ReadonlyMap<K, V> | undefined,
-	b: ReadonlyMap<K, V> | undefined,
-	eq: (x: V, y: V) => boolean = Object.is,
-): boolean {
-	if (a === b) return true;
-	const sizeA = a?.size ?? 0;
-	const sizeB = b?.size ?? 0;
-	if (sizeA === 0 && sizeB === 0) return true;
-	if (!a || !b || sizeA !== sizeB) return false;
-	for (const [key, value] of a) {
-		if (!b.has(key) || !eq(value, b.get(key)!)) return false;
-	}
-	return true;
 }

@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { DEFAULT_SETTINGS, parseColorChange, parseImageScaleChange, parseSettings, type Settings } from "./settings.ts";
+import { DEFAULT_SETTINGS, parseColorChange, parseImageScaleChange, parseSettings, parseShowQuestionChange, storedSettings,
+  type Settings } from "./settings.ts";
 import { acceptedPoseKeys } from "./poses.ts";
 
 function atomicWriteSync(file: string, content: string): void {
@@ -96,23 +97,24 @@ export function activate(ctx: PluginBackendContext): () => void {
     const record = ctx.learning.getSession(input.sessionId);
     return { sessionId: input.sessionId, poses: record?.kind === "practice" ? acceptedPoseKeys(record.messages) : [] };
   });
-  const persist = (change: Partial<Pick<Settings, "darkInkColor" | "lightInkColor" | "imageScale">>) => {
+  const persist = (change: Partial<Omit<Settings, "revision">>) => {
     assertActive();
     const next = { ...settings, ...change, revision: settings.revision + 1 };
     if (next.darkInkColor === settings.darkInkColor && next.lightInkColor === settings.lightInkColor &&
-      next.imageScale === settings.imageScale) return { ...settings };
+      next.imageScale === settings.imageScale && next.showQuestion === settings.showQuestion) return { ...settings };
     if (settings.revision === Number.MAX_SAFE_INTEGER) throw new Error("Settings revision limit reached.");
     writeRollingBackup(file);
-    atomicWriteSync(file, JSON.stringify(next) + "\n");
+    atomicWriteSync(file, JSON.stringify(storedSettings(next)) + "\n");
     settings = next;
     ctx.events.emit("settings-changed", { ...settings });
     return { ...settings };
   };
   const set = ctx.handle("set-ink-color", input => { assertActive(); return persist(parseColorChange(input)); });
   const scale = ctx.handle("set-image-scale", input => { assertActive(); return persist({ imageScale: parseImageScaleChange(input) }); });
+  const question = ctx.handle("set-show-question", input => { assertActive(); return persist({ showQuestion: parseShowQuestionChange(input) }); });
   return () => {
     if (disposed) return;
     disposed = true;
-    get(); set(); scale(); poses();
+    get(); set(); scale(); question(); poses();
   };
 }

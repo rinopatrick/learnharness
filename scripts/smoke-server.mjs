@@ -71,7 +71,9 @@ function freePort() {
 /** Fetch full HTTP response text + headers for CSP and HTML assertions. */
 function fetchText(url, timeoutMs = 10_000) {
 	return new Promise((resolve, reject) => {
-		const req = http.get(url, (res) => {
+		// A fresh socket per request: right after a build the first route load can
+		// block the server past its 5s keep-alive timeout, which resets a reused one.
+		const req = http.get(url, { agent: false }, (res) => {
 			let body = "";
 			res.setEncoding("utf8");
 			res.on("data", (chunk) => { body += chunk; });

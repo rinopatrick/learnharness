@@ -120,7 +120,7 @@ and publication.
 Browse chooses the highest compatible listed release and refetches the catalog before
 installing. It verifies the pinned public GitHub ZIP against its SHA-256, package
 identity, manifest compatibility and built layout; see the package convention in
-[plugin-authoring.md](plugin-authoring.md). Install leaves the plugin off; updating
+[Get your plugin discovered](plugin-authoring.md#get-your-plugin-discovered). Install leaves the plugin off; updating
 requires a disabled, unchanged catalog build from the same repository, and requires
 restart before explicit Enable. Delisting affects later catalog installs, not existing
 local builds. There is no offline install fallback.
@@ -284,6 +284,8 @@ restored without focusing detached/covered controls. Browser Tab navigation rema
 unchanged. Declarative action shortcuts use `src/core/plugin-shortcuts.ts` for validation,
 static scope-overlap/conflict resolution, and `components/plugin-shortcuts.tsx` for
 route-keyed page readers and eligible dispatch through the existing action runner.
+Registered page windows and side panels carry `data-plugin-shortcut-view`, so a `views`
+scope follows its focused view into floating, pinned and covering placements.
 Shortcut metadata is captured at registration; dynamic disabled state stays live.
 The existing `lh:keymap` store, Keyboard Settings and cheat sheet include plugin actions.
 The interaction controller snapshots original foreground ownership at key capture;
@@ -302,6 +304,11 @@ ordinary stack siblings do not acquire each other's lifetimes. Navigation expire
 boundaries; tokens never revive on return. Dialogs/Settings remain in front regardless
 of opening order. Titles are accessible names, not forced visible headings. See the
 [surface contract](plugin-session-extension-contract.md#8-public-surface-contract).
+Plugin floating windows share the native Side Question's floating chrome and geometry.
+A cover or floating window can opt in to a host Pin control. The original widget
+and its mount lifetime stay intact when it moves between that presentation and a
+live-only companion tab. Native Plan uses the same pinning path; remembered native
+Side Questions and registered plugin panels retain their own restoration contract.
 
 Right-panel entries share the same live page boundary but are not interaction layers.
 Actual sibling layout reflows the page body. Inactive content remains mounted but
@@ -463,7 +470,7 @@ project README instructions consistent when adding a capability or source exampl
 
 ## Non-goals
 
-No sandbox/per-plugin process, automatic community updates, hot replacement,
-programmable core-data writes, generic forms/UI or raw keyboard-event framework, persistent arbitrary
+No sandbox/per-plugin process, hot replacement, programmable core-data writes,
+generic forms/UI or raw keyboard-event framework, persistent arbitrary
 editor drafts, or automatic replay/exactly-once external effects. Host infrastructure
 must not choose plugin product prompts, algorithms, defaults or deletion policy.
