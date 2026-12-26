@@ -256,8 +256,15 @@ it("ctx.ui colors the same source as native code fences in both themes without t
 	let ui!: PluginUi, activation!: AbortSignal;
 	const f = await fixture({ activate(ctx) { ui = ctx.ui; activation = ctx.signal; } });
 	try {
-		// Warm each independent adapter so the assertion isn't timed against
-		// cold grammar compilation or a browser's paint scheduling.
+		// Warm each independent adapter with a separate snippet first so cold
+		// non-ASCII TextMate scanner compilation under CPU load cannot hit Shiki's default
+		// 500ms tokenizeTimeLimit and permanently cache truncated tokens for
+		// `text` inside @streamdown/code's module-level cache.
+		const warmup = "const warmup = 0; // 🎨";
+		await new Promise(resolve => {
+			const ready = nativeCode.highlight({ code: warmup, language: "js", themes: nativeCode.getThemes() }, resolve);
+			if (ready) resolve(ready);
+		});
 		await new Promise(resolve => {
 			const ready = nativeCode.highlight({ code: text, language: "js", themes: nativeCode.getThemes() }, resolve);
 			if (ready) resolve(ready);

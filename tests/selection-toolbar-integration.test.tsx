@@ -21,6 +21,12 @@ import { waitForPluginIcon } from "./helpers/plugin-icon.ts";
 import type { PluginFrontendContext, PluginSelection } from "../src/core/plugins.ts";
 import type { parseHTML } from "linkedom";
 
+async function flushSelectionSchedule() {
+	// observeSelectionActions schedules selectionchange via setTimeout(0) -> requestAnimationFrame.
+	// Wait for both macrotask turns in order instead of racing a single setTimeout(20) under CPU load.
+	await new Promise<void>(resolve => setTimeout(resolve, 0));
+	await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+}
 /** Linkedom supplies actual markup/events, not browser Selection geometry.
  * This shim models offsets in the test's text nodes, never captures preset
  * DTOs: the real captureSelection/readSourceText path still runs. */
@@ -84,7 +90,7 @@ it("the real shared toolbar admits only current selection/page/action, owns loca
 		await act(async () => {
 			dom.select(text(id), start, end);
 			f.document.dispatchEvent(new window.Event("selectionchange"));
-			await new Promise(resolve => setTimeout(resolve, 20));
+			await flushSelectionSchedule();
 		});
 	}
 	async function key(target: EventTarget, value: string, extra: Partial<KeyboardEvent> = {}) {
@@ -148,13 +154,13 @@ it("the real shared toolbar admits only current selection/page/action, owns loca
 		await act(async () => {
 			dom.select(text(), 0, 5, text("m2"));
 			f.document.dispatchEvent(new window.Event("selectionchange"));
-			await new Promise(resolve => setTimeout(resolve, 20));
+			await flushSelectionSchedule();
 		});
 		assert.ok(!toolbar(), "a selection crossing native message identities is ineligible");
 		await act(async () => {
 			dom.select(f.document.querySelector('[data-learner-passage]')!.firstChild!, 0, 5, text());
 			f.document.dispatchEvent(new window.Event("selectionchange"));
-			await new Promise(resolve => setTimeout(resolve, 20));
+			await flushSelectionSchedule();
 		});
 		assert.ok(!toolbar(), "a learner-to-tutor selection is not a single tutor passage");
 		await show(0, 5);
@@ -214,7 +220,7 @@ it("passes the same pasteable block Markdown and selector to real Ask, Cite and 
 			await act(async () => {
 				dom.select(prose("Opening"), 2, 6, prose("Ending"), cell, mermaid, mounted);
 				f.document.dispatchEvent(new window.Event("selectionchange"));
-				await new Promise(resolve => setTimeout(resolve, 20));
+				await flushSelectionSchedule();
 			});
 			const button = [...f.document.querySelectorAll<HTMLButtonElement>('[data-testid="selection-toolbar"] button')].find(button => button.textContent === name);
 			assert.ok(button, name);

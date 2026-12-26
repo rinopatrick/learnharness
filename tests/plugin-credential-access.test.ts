@@ -11,7 +11,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
 
-const DATA = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-credentials-")));
+// fs.realpathSync keeps Windows 8.3 short names; resolveSourcePath returns fs.realpathSync.native.
+const DATA = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "lh-plugin-credentials-")));
 process.env.LH_DATA_DIR = DATA;
 
 // Import AFTER the env redirect.
